@@ -189,9 +189,10 @@ const PERSISTED_QUOTA_FIELDS = [
   // until something next reads the usage endpoint — and the row that says so is the
   // only place an operator sees one at all.
   'resetCredits',
-  // Until when a Claude reset attempt on this account holds the whole Claude
-  // pool (claude-resets.js): a bare timestamp, so a restart minutes after a
-  // claim that may have landed does not spend a sibling's on top of it.
+  // Until when a Claude reset attempt holds the whole Claude pool
+  // (claude-resets.js): a bare timestamp, saved on every Claude account so a
+  // restart minutes after a claim that may have landed does not spend a
+  // sibling's on top of it, even when the claimed account was removed.
   'claudeResetHoldUntil',
   // Whether the last reading stated a 5-hour window at all (see
   // noteSessionWindow), on a Codex or a Claude subscription. A fact about the
