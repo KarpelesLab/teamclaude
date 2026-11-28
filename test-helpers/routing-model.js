@@ -57,13 +57,15 @@ const GONE = 'gone';
  * A `remove` step removes its account from the fleet while a response that
  * account served is still in flight; `pin` places an operator's route pin
  * against it, as a removal machine event names the place. A `late` step is an
- * entitlement denial to a request sent before the account's last one. `who`
- * names a step's account by what the play has made of it: `cursor`, the
- * accounts on either side of it (`under-cursor`, `over-cursor`), or the first
- * account in the hold state it names.
+ * entitlement denial to a request sent before the account's last one, and a
+ * `sign-in` step gives its account new tokens. `who` names a step's account
+ * by what the play has made of it: `cursor`, the accounts on either side of
+ * it (`under-cursor`, `over-cursor`), or the first account in the hold state
+ * it names. A `request` step marked `hold` is routed and stays in flight, and
+ * the removal of its account delivers its response.
  * @typedef {{ at: number, op: string, c?: string, model?: string, id?: string, u7d?: number,
  *   f?: number|null, u5h?: number, fable?: boolean, kind?: string, restart?: boolean, reload?: boolean,
- *   advisor?: string, who?: string, pin?: string }} Step
+ *   advisor?: string, who?: string, pin?: string, hold?: boolean }} Step
  * `events` counts the steps before the closing episodes.
  * @typedef {{ name: string, match: string[], accounts?: string[] }} Route
  * `routeTables` is what the rows with several routes configure: `first` from
@@ -640,7 +642,7 @@ export function routesFor(row, h) {
  * _clearExpiredQuotas does. `billedUntil` and `deniedUntil` are the ends of
  * the billing and entitlement cooldowns, `denials` the entitlement denials
  * since the last completion the account served, and `refused` an account
- * refusal, which nothing in a history lifts.
+ * refusal, which only a `sign-in` step lifts.
  * @typedef {{ id: string, priority: number, org: string|null, maxUsage: any, endsAt: number|null,
  *   barred: Set<string>, disabled: boolean, cordoned: boolean,
  *   billedUntil: number|null, deniedUntil: number|null, denials: number, refused: boolean,
@@ -1198,6 +1200,18 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
   // When each account's per-minute pause ends, which the manager does not save.
   /** @type {Map<string, number>} */
   let pausedUntil = new Map();
+  // The requests held in flight, each with the account it was sent to, its
+  // model and the stamp it selected under.
+  /** @type {Array<{ c: string, acc: any, carried: any, model: string }>} */
+  let holding = [];
+  // endRequest ages the conversation's newest pin to now whether or not the
+  // request was served.
+  const ended = (/** @type {Conv} */ conv, /** @type {number} */ now) => {
+    let newest = null;
+    for (const [b, at] of conv.pinAt) if (newest == null || at > /** @type {number} */ (conv.pinAt.get(newest))) newest = b;
+    if (newest != null) conv.pinAt.set(newest, now);
+    conv.lastSeen = now;
+  };
   const noticeResets = () => {
     for (const f of fed.values()) {
       if (f.r5h != null && Date.now() >= f.r5h) {
@@ -1472,6 +1486,12 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
       // another denial.
       note('hold', stateOf(f), 'entitled-in-flight');
       am.markEntitlementDenied(byId(f.id).index, { detail: DENIAL, epoch: sentUnder.get(f.id) });
+    } else if (s.op === 'sign-in' && f) {
+      // New tokens reach the manager as a reload delivers a sign-in, and bring
+      // a refused account back (docs/accounts.md#why-an-account-is-in-error).
+      note('hold', stateOf(f), 'sign-in');
+      am.updateAccountTokens(byId(f.id).index, { accessToken: `synthetic-${f.id}-${i}`, refreshToken: `synthetic-r-${f.id}-${i}`, expiresAt: h.start + 30 * 24 * H });
+      f.refused = false;
     } else if (s.op === 'remove' && x && f) {
       const acc = byId(x.id);
       const before = cur;
@@ -1533,7 +1553,32 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
       }
       am.removeAccount(acc.index);
       const kept = quotas();
+      // A request held on the removed account gets that response, and the
+      // server makes these calls for a 200 in this order, those through
+      // clearRateLimited before it writes the headers. A throw from any of them
+      // on the removed account fails the row: before the headers the server
+      // would send the answered request again on another account, and after
+      // them it would lose the request's usage or the response, or log an
+      // unhandled error for a served request. One call reports both counts,
+      // which a stream reports in two.
+      const answered = holding.filter(r => r.acc === acc);
+      holding = holding.filter(r => r.acc !== acc);
+      for (const r of answered) {
+        am.release(r.acc.index, { successful: true });
+        am.clearBillingRejected(r.acc.index);
+      }
       am.updateQuota(acc.index, headers, s.model, 200);
+      for (const r of answered) {
+        am.clearRoutingFailed(r.acc.index);
+        am.clearCredentialRejected(r.acc.index);
+        am.clearRateLimited(r.acc.index);
+        am.confirmStay(r.acc, r.carried, r.c, 'anthropic');
+        am.updateUsage(r.acc.index, 1, 1);
+        am.recordTokenUsage(r.acc.index, r.c, r.model, { input_tokens: 1, output_tokens: 1 });
+        am.endActivity(r.acc.index);
+        am.endSession(r.c);
+        note('removal', 'in-flight', 'remove-at');
+      }
       gone.add(x.id);
       for (const m of [truth, fed, lapsed, pausedUntil, released]) m.delete(x.id);
       for (const set of [sessionResets, requalify, probing]) set.delete(x.id);
@@ -1562,6 +1607,9 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
           const left = unname(o);
           if (left) conv.obs.set(b, left); else conv.obs.delete(b);
         }
+      }
+      for (const r of answered) {
+        ended(/** @type {Conv} */ (convs.get(r.c)), now);
       }
       const held = unname(curObs);
       curObs = held ?? newObs();
@@ -1707,6 +1755,7 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
       let sighted = null;
       /** @type {any} */
       let hop = null;
+      const holds = !!(s.hold && s.op === 'request' && acc);
       if (acc) {
         if (tagged) am.recordSession(c, acc.index, model);
         const kept = tagged && conv && [...conv.pins.values()].includes(acc.id) && fed.get(acc.id)?.cordoned;
@@ -1736,6 +1785,8 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
           // The failover is a selection of its own, and the manager records
           // the family's diversion on the account it goes to.
           if (hop) lastRouted.set(key, hop.id);
+        } else if (holds) {
+          holding.push({ c, acc, carried, model });
         } else {
           serve(acc, model, tagged, tagged ? c : null);
           if (tagged) am.confirmStay(acc, carried, c, 'anthropic');
@@ -1753,7 +1804,7 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
           }
         }
       }
-      if (tagged) am.endSession(c);
+      if (tagged && !holds) am.endSession(c);
       /** @type {Decision} */
       const rec = { i, op: s.op, model, d };
       if (hop) rec.to = hop.id;
@@ -1770,12 +1821,8 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
             conv.pins.set(bucket, hop.id);
             /** @type {number[]} */ (routed.get(hop.id)).push(now);
           }
-        } else {
-          // endRequest ages the newest pin to now whether or not it was served.
-          let newest = null;
-          for (const [b, at] of conv.pinAt) if (newest == null || at > /** @type {number} */ (conv.pinAt.get(newest))) newest = b;
-          if (newest != null) conv.pinAt.set(newest, now);
         }
+        if (!acc) ended(conv, now);
         conv.lastSeen = now;
       }
       out.push(rec);
