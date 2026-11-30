@@ -245,7 +245,7 @@ Default rotation is purely quota-driven, so many parallel conversations all pile
 "distributeSessions": true
 ```
 
-When on, TeamClaude routes each **new** conversation to the least-loaded eligible account (fewest active conversations, then fewest in-flight) and **pins** it there for the model family's weekly quota bucket, so it keeps hitting the same account for that family and preserves its prompt cache — while other conversations spread across accounts instead of funnelling onto one. Account **priority still wins** (a higher-priority account is never skipped to balance load), and a conversation whose account becomes exhausted re-routes automatically. Off by default; single-session use is unaffected either way.
+When on, TeamClaude routes each **new** conversation to the least-loaded eligible account (fewest active conversations, then fewest in-flight) and **pins** it there for the model family's weekly quota bucket, so it keeps hitting the same account for that family and preserves its prompt cache — while other conversations spread across accounts instead of funnelling onto one. Account **priority still wins** (a higher-priority account is never skipped to balance load), and a conversation whose account becomes exhausted re-routes automatically. Off by default; single-session use is unaffected either way. [Even-placement order](#even-placement-order) lists every key placement compares, in order.
 
 **What is pinned is a conversation, and one client session may hold many.** Claude Code sends the same session id for its own turns and for every subagent it launches, so a fan-out arrives as N concurrent requests wearing one tag; pinning on that tag alone held all N on one account, queueing behind its concurrency ceiling while equal-priority siblings sat idle — [#109](https://github.com/KarpelesLab/teamclaude/issues/109) again, re-entered through the tag rather than through rotation. Nothing was gained for it, because a subagent given a context of its own shares no prompt cache with its siblings or with its parent. So a request is filed under its session id narrowed by a digest of the conversation's opening — the identity of the cached prefix — and the agents of one session are placed like any other conversations. Both edges of that key are safe by construction: a conversation cannot be separated from its own cache, because a first message that changed is a cached prefix that changed with it; and two conversations that open identically simply share an account, each keeping its own cache.
 
@@ -693,3 +693,15 @@ Read this before turning it on:
 **Session distribution.** With `distributeSessions` off, one account serves the fleet, so the account in question is the current one, and each long conversation on it is asked as it comes in. With it on, each conversation is held to the account it is pinned to, so only conversations on the account near its threshold are asked.
 
 Invalid values are not an error: anything other than `true` or an object is off, and a field that is not a usable number takes its default (`margin` above 0 and below 1, the other two above 0). The setting is read for each request, so `POST /teamclaude/reload` applies an edit to the next one. Each request answered this way writes one log line naming the session, the account and the window, and shows in the activity log with status `400` and `(compact before switch: <account>)` in place of the account. `GET /teamclaude/status` reports the setting as resolved and the count since start under `compactBeforeSwitch`. An error inside the decision forwards the request.
+
+## Even-placement order
+
+Placement compares the eligible accounts on these keys, in this order, and the first key on which two accounts differ decides between them:
+
+1. **Priority**: the lowest `priority` number.
+2. **Nearly spent**: with [expiry-pressure routing](#expiry-pressure-routing) on, an account whose window is unknown and whose reported utilization puts its pressure's lower bound below the top pressure band waits behind one that does not.
+3. **Recent requests**, in [`load` mode](#load-distribution) only: the fewest requests served in the last ten minutes.
+4. **Active conversations**: the fewest.
+5. **In flight**: the fewest requests in flight.
+6. **Expiry pressure**: the highest, with expiry-pressure routing on.
+7. **Deadline**: the soonest [deadline](#an-account-with-an-end-date), an unknown one first.
