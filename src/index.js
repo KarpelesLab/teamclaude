@@ -2395,6 +2395,7 @@ async function chainedStatusLine(stdinText, input) {
 
 async function statuslineCommand() {
   const stdinText = await readStdinText().catch(() => '');
+  /** @type {any} */
   let input = {};
   try { input = stdinText.trim() ? JSON.parse(stdinText) : {}; } catch { /* no session id */ }
   const chained = args.includes('--chain') ? chainedStatusLine(stdinText, input).catch(() => '') : Promise.resolve('');
