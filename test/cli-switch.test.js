@@ -414,6 +414,10 @@ test('statusline --chain prints the configured status line first, fed the same s
     await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'exit 3' } }));
     const failing = await runCli(configPath, ['statusline', '--chain'], env, input);
     assert.deepEqual([failing.code, failing.stdout], [0, 'teamclaude offline\n'], 'a failing status line adds nothing');
+    const wrapper = `${JSON.stringify(process.execPath)} -e "console.log('omc hud');console.log('teamclaude offline')"`;
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: wrapper } }));
+    const wrapped = await runCli(configPath, ['statusline', '--chain'], env, input);
+    assert.equal(wrapped.stdout, 'omc hud\nteamclaude offline\n', 'a script that already prints teamclaude\'s line does not get it twice');
     const slow = `${JSON.stringify(process.execPath)} -e "process.stdout.write('partial');setTimeout(()=>{},8000)"`;
     await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: slow } }));
     const timedOut = await runCli(configPath, ['statusline', '--chain'], env, input);

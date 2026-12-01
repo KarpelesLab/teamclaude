@@ -2410,7 +2410,9 @@ async function statuslineCommand() {
     // The neutral line above.
   }
   const before = await chained;
-  await writeStdout(before ? `${before}\n${line}\n` : `${line}\n`);
+  // A configured script that already runs teamclaude's status line has printed this line itself.
+  const own = before.split('\n').includes(line);
+  await writeStdout(!before ? `${line}\n` : own ? `${before}\n` : `${before}\n${line}\n`);
 }
 
 async function stopHookCommand() {
