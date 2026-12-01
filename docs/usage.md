@@ -133,10 +133,17 @@ The session id is stdin's `session_id`; when the proxy does not know it, `$CLAUD
 
 ### Install the Claude Code surfaces
 
-The status line, the Stop hook and the `/switch` skill are assets of this repository and are not wired up by installing the package. They read the session advice, so the server must have `sessionAdvice` on.
+`teamclaude run` (and so the `claude` alias) wires all three up for the session it launches, with nothing written to Claude Code's settings files. Not on Windows, where `run` starts `claude` through `cmd.exe` and these arguments are not yet quoted for it:
+
+- `--plugin-dir <package>/claude-code` loads the plugin there: the skill, as `/teamclaude:switch`, and the Stop hook, which runs `src/index.js stop-hook` of the same install with `node`. Plugin hooks add to the user's own.
+- `--settings '{"statusLine": …}'` sets the status line for that session only. When the settings files already configure one, teamclaude's runs as `statusline --chain`: it runs that command with the same stdin and prints its output, then its own line. The other fields of that `statusLine` (`padding`, `refreshInterval`) are kept. Nothing is added when the configured status line is already teamclaude's, or when the arguments for `claude` include `--settings`.
+
+The settings files read are `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`), then `.claude/settings.json` and `.claude/settings.local.json` in the project directory, the last that sets `statusLine` winning. Managed settings outrank `--settings`, so a managed `statusLine` stays.
+
+The advice they show needs `sessionAdvice` on in the server (step 4 below). To wire them up for a `claude` launched without `teamclaude run`:
 
 1. Make `teamclaude` run this code: `npm link` in the clone, or `node <clone>/src/index.js` wherever the examples below say `teamclaude`.
-2. Link the skill. `claude-code/` is not in the npm package (`package.json` `files` lists only `src/`), so link it from a clone:
+2. Link the skill from the package or a clone:
 
    ```bash
    mkdir -p ~/.claude/skills
@@ -144,7 +151,7 @@ The status line, the Stop hook and the `/switch` skill are assets of this reposi
    ```
 
    The skill is `/switch`, or `/switch <account>` to move the session without being asked.
-3. Add the status line and the Stop hook to `~/.claude/settings.json`, merging with what is already there:
+3. Add the status line and the Stop hook to `~/.claude/settings.json`, merging with what is already there. A session started with `teamclaude run` then runs the Stop hook twice, once from here and once from the plugin:
 
    ```json
    {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream, existsSync } from 'node:fs';
 import net from 'node:net';
@@ -14,6 +14,7 @@ import { openUsageStore, startTicks, closeUsageStore } from './usage/db.js';
 import { createDrainState, resolveDrainTimeoutSeconds } from './drain.js';
 import { compactBeforeSwitchStatus } from './compact-before-switch.js';
 import { renderStatusLine, moveCommand } from './claude-code-surface.js';
+import { surfaceArgs, configuredStatusLine, isTeamclaudeStatusLine, CHAINED_ENV } from './claude-code-launch.js';
 import { NOTICE_DIR, stopHookTurn } from './advice-notice-state.js';
 import { importCredentials, loginOAuth, loginOAuthWithPastedCode, startOAuthLogin, fetchProfile, profileForCredentials, refreshAccessToken, isTokenExpired, isTokenExpiringSoon } from './oauth.js';
 import {
@@ -1914,7 +1915,7 @@ async function runCommand() {
 
   // Use spawnSync so the Node process blocks entirely — behaves like execvp.
   const startedAt = Date.now();
-  const result = spawnSync('claude', claudeArgs, {
+  const result = spawnSync('claude', [...surfaceArgs(claudeArgs, process.cwd()), ...claudeArgs], {
     stdio: 'inherit',
     shell: process.platform === 'win32',
     env,
@@ -2282,9 +2283,15 @@ async function sessionAdviceReport(port, headers, sessionId) {
  * @returns {Promise<any>}
  */
 async function readStdinJson() {
-  if (process.stdin.isTTY) return {};
+  const text = await readStdinText();
+  return text.trim() ? JSON.parse(text) : {};
+}
+
+/** Stdin as text, under the limits of readStdinJson. @returns {Promise<string>} */
+async function readStdinText() {
+  if (process.stdin.isTTY) return '';
   const maxBytes = 256 * 1024;
-  const text = await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     /** @type {Buffer[]} */
     const chunks = [];
     let size = 0;
@@ -2307,7 +2314,6 @@ async function readStdinJson() {
     process.stdin.once('end', () => done(null));
     process.stdin.once('error', done);
   });
-  return text.trim() ? JSON.parse(text) : {};
 }
 
 /**
@@ -2356,19 +2362,54 @@ async function surfaceAdvice(config, stdinId) {
   return null;
 }
 
+/**
+ * The stdout of the status line the settings files configure, given Claude
+ * Code's stdin; '' when there is none, it is teamclaude's own, or it fails.
+ * @param {string} stdinText
+ * @param {any} input
+ * @returns {Promise<string>}
+ */
+async function chainedStatusLine(stdinText, input) {
+  if (process.env[CHAINED_ENV]) return '';
+  const projectDir = input?.workspace?.project_dir || input?.cwd || process.cwd();
+  const existing = configuredStatusLine(projectDir);
+  if (!existing || isTeamclaudeStatusLine(existing.command)) return '';
+  return new Promise(resolve => {
+    let out = '';
+    const child = spawn(existing.command, {
+      shell: true,
+      cwd: projectDir,
+      env: { ...process.env, [CHAINED_ENV]: '1' },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    const finish = () => { clearTimeout(timer); resolve(out.trimEnd()); };
+    // Commands run before module-level constants below the dispatch are initialised, so the budget is local.
+    const timer = setTimeout(() => { child.kill(); out = ''; finish(); }, 3000);
+    child.stdout.setEncoding('utf8').on('data', chunk => { out += chunk; });
+    child.stdin.on('error', () => {});
+    child.stdin.end(stdinText);
+    child.once('error', () => { out = ''; finish(); });
+    child.once('close', finish);
+  });
+}
+
 async function statuslineCommand() {
+  const stdinText = await readStdinText().catch(() => '');
+  let input = {};
+  try { input = stdinText.trim() ? JSON.parse(stdinText) : {}; } catch { /* no session id */ }
+  const chained = args.includes('--chain') ? chainedStatusLine(stdinText, input).catch(() => '') : Promise.resolve('');
   let line = renderStatusLine(null, null);
   try {
     const config = await loadConfig({ applyProxy: false });
     if (config) {
-      const input = await readStdinJson().catch(() => ({}));
       const [found, quota] = await Promise.all([surfaceAdvice(config, input?.session_id), surfaceGet(config, '/teamclaude/quota')]);
       line = renderStatusLine(found?.advice ?? null, quota);
     }
   } catch {
     // The neutral line above.
   }
-  await writeStdout(`${line}\n`);
+  const before = await chained;
+  await writeStdout(before ? `${before}\n${line}\n` : `${line}\n`);
 }
 
 async function stopHookCommand() {
@@ -3521,7 +3562,8 @@ Commands:
                       --session --stay declines that advice for the cooldown
   statusline          Claude Code status line: reads its JSON on stdin, prints the
                       session's account, weekly usage per account and any move
-                      advice; prints a neutral line when the server is down
+                      advice; prints a neutral line when the server is down.
+                      --chain prints the configured status line's output first
   stop-hook           Claude Code Stop hook: reads its JSON on stdin, prints a
                       notice when the move advice newly applies (nothing while
                       sessionAdvice is off); never fails the turn

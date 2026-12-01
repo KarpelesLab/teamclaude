@@ -397,6 +397,32 @@ test('statusline and stop-hook exit 0 against a server that is down', async () =
   assert.deepEqual([garbage.code, garbage.stdout], [0, '']);
 });
 
+test('statusline --chain prints the configured status line first, fed the same stdin', async () => {
+  const configPath = await writeConfig(await closedPort());
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-chain-'));
+  try {
+    const echoSession = `${JSON.stringify(process.execPath)} -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log('hud '+JSON.parse(s).session_id))"`;
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: echoSession } }));
+    const input = JSON.stringify({ session_id: SID, workspace: { project_dir: dir } });
+    const env = { CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_SESSION_ID: '' };
+    const chained = await runCli(configPath, ['statusline', '--chain'], env, input);
+    assert.deepEqual([chained.code, chained.stdout], [0, `hud ${SID}\nteamclaude offline\n`]);
+    const plain = await runCli(configPath, ['statusline'], env, input);
+    assert.equal(plain.stdout, 'teamclaude offline\n', 'without --chain nothing else runs');
+    const nested = await runCli(configPath, ['statusline', '--chain'], { ...env, TEAMCLAUDE_STATUSLINE_CHAINED: '1' }, input);
+    assert.equal(nested.stdout, 'teamclaude offline\n', 'a chained run does not chain again');
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'exit 3' } }));
+    const failing = await runCli(configPath, ['statusline', '--chain'], env, input);
+    assert.deepEqual([failing.code, failing.stdout], [0, 'teamclaude offline\n'], 'a failing status line adds nothing');
+    const slow = `${JSON.stringify(process.execPath)} -e "process.stdout.write('partial');setTimeout(()=>{},8000)"`;
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: slow } }));
+    const timedOut = await runCli(configPath, ['statusline', '--chain'], env, input);
+    assert.deepEqual([timedOut.code, timedOut.stdout], [0, 'teamclaude offline\n'], 'a status line past its budget adds nothing, not its partial output');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('statusline and stop-hook skip a bad egress proxy setting and still exit 0', async () => {
   const configPath = await writeConfig(await closedPort(), { upstreamProxy: 'socks5://127.0.0.1:1' });
   const line = await runCli(configPath, ['statusline'], { CLAUDE_CODE_SESSION_ID: SID }, JSON.stringify({ session_id: SID }));
