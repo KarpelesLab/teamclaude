@@ -777,11 +777,12 @@ test('update on this git checkout points at the compose timer and does not run n
   assert.doesNotMatch(r.stdout + r.stderr, /Updating|npm install/);
 });
 
-test('help mentions the compose timer', async () => {
+test('help mentions the compose updater and the dashboard button', async () => {
   const r = await runCli(['help']);
   assert.equal(r.code, 0);
   assert.match(r.stdout, /update compose/);
-  assert.match(r.stdout, /git pull, docker compose build, docker compose up -d/);
+  assert.match(r.stdout, /Update button/);
+  assert.match(r.stdout, /--every 1d\|off/);
   assert.match(r.stdout, /--env KEY=VALUE/);
 });
 

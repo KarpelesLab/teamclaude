@@ -1245,7 +1245,7 @@ export async function uninstallComposeUpdate(opts = {}) {
   }
   const reloaded = c.run('systemctl', ['--user', 'daemon-reload']);
   if (reloaded.code !== 0) return { ok: false, error: reloaded.stderr.trim() || reloaded.stdout.trim() || `systemctl daemon-reload exited ${reloaded.code}` };
-  c.log(`[TeamClaude] Compose auto-update removed: ${timer}`);
+  c.log(`[TeamClaude] Compose updater removed from ${dirname(service)}${updater ? `, and ${updater}` : ''}`);
   return { ok: true, file: timer };
 }
 
