@@ -44,7 +44,7 @@ test('the project settings win over the user settings, and invalid files are ski
 }));
 
 test('with no status line configured, run adds the plugin and teamclaude\'s status line', () => withDirs(async ({ project, env }) => {
-  const args = surfaceArgs(['--resume'], project, env);
+  const args = surfaceArgs(['--resume'], project, env, 'linux');
   assert.deepEqual(args.slice(0, 2), ['--plugin-dir', PLUGIN_DIR]);
   const { statusLine } = settingsOf(args);
   assert.equal(statusLine.type, 'command');
@@ -53,16 +53,16 @@ test('with no status line configured, run adds the plugin and teamclaude\'s stat
 
 test('an existing status line is chained, and its other fields kept', () => withDirs(async ({ userDir, project, env }) => {
   await writeFile(join(userDir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'omc-hud', padding: 2 } }));
-  const { statusLine } = settingsOf(surfaceArgs([], project, env));
+  const { statusLine } = settingsOf(surfaceArgs([], project, env, 'linux'));
   assert.match(statusLine.command, / statusline --chain$/);
   assert.equal(statusLine.padding, 2);
 }));
 
 test('no status line is added over teamclaude\'s own or over the user\'s --settings', () => withDirs(async ({ userDir, project, env }) => {
-  assert.deepEqual(surfaceArgs(['--settings', 'x.json'], project, env), ['--plugin-dir', PLUGIN_DIR]);
-  assert.deepEqual(surfaceArgs(['--settings={}'], project, env), ['--plugin-dir', PLUGIN_DIR]);
+  assert.deepEqual(surfaceArgs(['--settings', 'x.json'], project, env, 'linux'), ['--plugin-dir', PLUGIN_DIR]);
+  assert.deepEqual(surfaceArgs(['--settings={}'], project, env, 'linux'), ['--plugin-dir', PLUGIN_DIR]);
   await writeFile(join(userDir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'teamclaude statusline' } }));
-  assert.deepEqual(surfaceArgs([], project, env), ['--plugin-dir', PLUGIN_DIR]);
+  assert.deepEqual(surfaceArgs([], project, env, 'linux'), ['--plugin-dir', PLUGIN_DIR]);
 }));
 
 // On Windows this goes through cmd.exe and a .cmd shim, the way npm installs claude.
