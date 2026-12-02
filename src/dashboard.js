@@ -5081,7 +5081,8 @@ ${SHARED_HELPERS}
   }
 
   // The Quota page's own view state, kept across polls and tab switches: the
-  // sort (one for the page, since a column means the same in every section),
+  // sort and the section it belongs to (a slot is not the same column in every
+  // section: 0 is Fable for Claude and the first budget for a backend),
   // whether each section shows its exhausted accounts once the operator has
   // chosen, and the controls a rebuild must hand keyboard focus back to. No
   // prototype: a group named __proto__ would otherwise set one.
@@ -5194,7 +5195,7 @@ ${SHARED_HELPERS}
     }
     var act = el('div', 'q-dact');
     row.drawerActions.forEach(function (name) {
-      act.appendChild(name === 'refresh' ? quotaRefreshButton(row, 'btn') : quotaSwitchButton(row, 'btn'));
+      act.appendChild(quotaControl('dact:' + row.key + ':' + name, name === 'refresh' ? quotaRefreshButton(row, 'btn') : quotaSwitchButton(row, 'btn')));
     });
     act.appendChild(button('link', 'Manage on Accounts', function () { showPage('accounts'); }));
     inner.appendChild(act);
@@ -5252,9 +5253,8 @@ ${SHARED_HELPERS}
     var act = el('div', 'q-act');
     act.setAttribute('role', 'cell');
     row.actions.forEach(function (name) {
-      if (name === 'refresh') act.appendChild(quotaRefreshButton(row, 'btn'));
-      else if (name === 'switch') act.appendChild(quotaSwitchButton(row, 'btn'));
-      else act.appendChild(resetButton(row.account, row.key));
+      var b = name === 'refresh' ? quotaRefreshButton(row, 'btn') : name === 'switch' ? quotaSwitchButton(row, 'btn') : resetButton(row.account, row.key);
+      act.appendChild(quotaControl('act:' + row.key + ':' + name, b));
     });
     if (row.resetsLeft != null) act.appendChild(el('div', 'q-resets' + (row.resetsLeft ? '' : ' none'), resetsLeftText(row.resetsLeft, row.resetsExpiry)));
     el0.appendChild(act);
@@ -5263,13 +5263,15 @@ ${SHARED_HELPERS}
   }
 
   function quotaHeadEl(section, key, text, cls) {
-    var on = quotaSort && quotaSort.key === key;
-    var dir = on ? quotaSort.dir : 'none';
+    var mine = quotaSort && quotaSort.group === section.group ? quotaSort : null;
+    var on = mine && mine.key === key;
+    var dir = on ? mine.dir : 'none';
     var cell = el('div', 'q-th' + (cls ? ' ' + cls : ''));
     cell.setAttribute('role', 'columnheader');
     cell.setAttribute('aria-sort', dir);
     var b = quotaControl('sort:' + section.group + ':' + key, button('', text + (dir === 'descending' ? ' ↓' : dir === 'ascending' ? ' ↑' : ''), function () {
-      quotaSort = nextQuotaSort(quotaSort, key);
+      var next = nextQuotaSort(mine, key);
+      quotaSort = next ? { group: section.group, key: next.key, dir: next.dir } : null;
       quotaRender();
     }));
     b.title = 'Sort by ' + text.toLowerCase();
@@ -5309,8 +5311,9 @@ ${SHARED_HELPERS}
       bar.appendChild(fill);
       box.appendChild(bar);
     }
-    var foot = p.spent ? p.spent + ' spent' + (p.nextBack != null ? ' · next back in ' + fmtUntil((p.nextBack - Date.now()) / 1000) : '') : 'none spent';
-    if (p.unknown) foot += ' · ' + p.unknown + ' without a reading';
+    // With no account reporting, "none spent" would claim what nobody measured.
+    var foot = !p.count ? '' : p.spent ? p.spent + ' spent' + (p.nextBack != null ? ' · next back in ' + fmtUntil((p.nextBack - Date.now()) / 1000) : '') : 'none spent';
+    if (p.unknown) foot += (foot ? ' · ' : '') + p.unknown + ' without a reading';
     box.appendChild(el('div', 'q-pn', foot));
     return box;
   }
@@ -5418,7 +5421,8 @@ ${SHARED_HELPERS}
         // payload that ever differs from pairing a row with another account's entry.
         entries.push({ account: a, probe: probeAccounts[i] && probeAccounts[i].name === a.name ? probeAccounts[i] : null });
       });
-      acc.appendChild(quotaSectionEl(quotaSection(g, entries, ctx), s));
+      var sort = quotaSort && quotaSort.group === g ? quotaSort : null;
+      acc.appendChild(quotaSectionEl(quotaSection(g, entries, Object.assign({}, ctx, { sort: sort })), s));
     });
     if (typeof had === 'string' && quotaControls[had]) quotaControls[had].focus();
   }

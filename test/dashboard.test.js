@@ -2151,7 +2151,8 @@ test('a column no account reports a reading for is not drawn as full or empty', 
   const text = (/** @type {string} */ cls) => page.built.filter(e => e.className === cls).map(e => e.textContent);
   assert.deepEqual(text('q-pl'), ['5-hour limit', '7-day limit'], 'Claude states a session window that has not reported; Codex has no column at all');
   assert.deepEqual(text('q-pfn'), ['?', '0.7']);
-  assert.deepEqual(text('q-pn'), ['none spent · 1 without a reading', 'none spent', 'no quota reading yet']);
+  // A pool nobody reports measures nothing, so it says only how many have no reading.
+  assert.deepEqual(text('q-pn'), ['1 without a reading', 'none spent', 'no quota reading yet']);
   assert.deepEqual(text('q-mp mono'), ['?', '70%'], 'the row\'s five-hour cell says it has no reading');
   assert.equal(page.built.filter(e => e.className === 'q-mp mono' && e.textContent === '100%').length, 0);
   assert.deepEqual(text('q-text'), ['quota unknown (no traffic observed yet)'], 'the Codex row says why it has no bars');
@@ -2289,6 +2290,46 @@ test('a rebuild hands keyboard focus back to the row that had it', async () => {
   assert.ok(focused, 'something was focused');
   assert.equal(focused.el.textContent, 'ledger-b');
   assert.ok(page.built.indexOf(focused.el) >= from, 'the control built by this render, not the one it replaced');
+});
+
+test('a rebuild hands focus back to a row\'s action, so Reset usage can be confirmed from the keyboard', async () => {
+  const page = bootPage();
+  const fleet = LEDGER_FLEET();
+  await page.answer(200, fleet);
+  const key = cardNoteKey(fleet.accounts[1]);
+  page.document.activeElement = { getAttribute: (/** @type {string} */ attr) => (attr === 'data-q' ? 'act:' + key + ':switch' : null) };
+  const from = page.built.length;
+  page.poll();
+  await page.answer(200, fleet);
+  const focused = page.focused.at(-1);
+  assert.ok(focused, 'something was focused');
+  assert.equal(focused.el.textContent, 'Switch to');
+  assert.ok(page.built.indexOf(focused.el) >= from, 'the button built by this render, not the one it replaced');
+});
+
+test('a sort belongs to the section whose head was clicked', async () => {
+  const page = bootPage();
+  const now = Date.now();
+  await page.answer(200, { accounts: [
+    { name: 'claude-a', provider: 'anthropic', quota: { unified5h: 0.1, unified5hReset: now + 3600_000, unified7d: 0.2, unified7dReset: now + 86_400_000, unified7dFable: 0.3, unified7dFableReset: now + 86_400_000 } },
+    // A backend's first budget is slot 0, the slot Claude's Fable column is.
+    { name: 'backend-a', backend: 'example.test', quota: { tokensLimit: 100, tokensRemaining: 50 } },
+  ] });
+  page.click('7-day Fable');
+  assert.equal(page.labelled('7-day Fable ↓'), 1, 'the clicked head says it sorts');
+  assert.equal(page.labelled('Tokens ↓'), 0, 'the backend section is left in its own order');
+  assert.ok(page.labelled('Tokens') > 0);
+});
+
+test('a pool nobody reports says how many have no reading, not that none are spent', async () => {
+  const page = bootPage();
+  const now = Date.now();
+  await page.answer(200, { accounts: [
+    { name: 'cx', provider: 'codex', quota: { unified5h: NaN, unified7d: 0.2, unified7dReset: now + 86_400_000 } },
+  ] });
+  assert.equal(page.labelled('1 without a reading'), 1, 'the five-hour pool has no reading');
+  assert.equal(page.labelled('none spent · 1 without a reading'), 0);
+  assert.equal(page.labelled('none spent'), 1, 'the weekly pool, which has one, still says it');
 });
 
 test('the Quota page carries the ledger layout and no longer the summary cards', () => {
