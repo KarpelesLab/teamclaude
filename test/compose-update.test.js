@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1204,6 +1204,21 @@ test('installing again in the same place keeps the updater file', async () => {
     assert.equal((await installComposeUpdate(t.base)).ok, true);
     assert.equal((await installComposeUpdate(t.base)).ok, true);
     assert.ok(existsSync(t.files.updater));
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('installing again with the data directory spelled another way keeps the button', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    // The same directory through a link: the earlier units name one spelling, this install another.
+    const alias = join(t.home, 'data-link');
+    await symlink(t.data, alias);
+    t.docker.stdout = JSON.stringify(composeJson(alias));
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    assert.ok(existsSync(t.files.updater), 'the file this install wrote is still there');
   } finally {
     await t.cleanup();
   }

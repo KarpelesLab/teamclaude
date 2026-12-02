@@ -136,9 +136,10 @@ fi
 cd "$(dirname "$0")/.."
 
 # Two overlapping runs would race on the image tags. A run refused here has
-# not started one, so it reports nothing: the status belongs to the run that
-# holds the lock. The re-exec below, and the logging child, inherit fd 9 with
-# the lock still held (TEAMCLAUDE_REDEPLOY_RUN says so), so they only re-check it.
+# not started one: it reports only a click it refused, and never over the
+# status of a holder that reports its own. The re-exec below, and the logging
+# child, inherit fd 9 with the lock still held (TEAMCLAUDE_REDEPLOY_RUN says
+# so), so they only re-check it.
 if command -v flock >/dev/null; then
   [ -n "${TEAMCLAUDE_REDEPLOY_RUN:-}" ] || exec 9>"$(git rev-parse --git-dir)/redeploy.lock"
   if ! flock -n 9; then

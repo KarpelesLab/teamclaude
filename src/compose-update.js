@@ -1107,6 +1107,16 @@ export async function installComposeUpdate(opts = {}) {
     if (busy) return { ok: false, error: busy };
   }
 
+  // The updater file an earlier install wrote goes before this one writes its
+  // own, because a proxy that finds it offers a button: that install's place
+  // may not be watched any more (the button cannot be set up here, or the data
+  // directory moved). Removed first, so that when two spellings name one
+  // file, the write below puts it back.
+  if (c.kind === 'systemd') {
+    const earlierUpdater = await installedUpdaterFile(c);
+    if (earlierUpdater && earlierUpdater !== plan.dashboard?.files.updater) await rm(earlierUpdater, { force: true }).catch(() => {});
+  }
+
   let wroteUpdater = false;
   if (plan.dashboard) {
     const failed = await writeUpdaterFile(c, plan.dashboard.files.updater, plan.everyLabel);
@@ -1129,12 +1139,6 @@ export async function installComposeUpdate(opts = {}) {
     if (wroteUpdater && updaterFile) await rm(updaterFile, { force: true }).catch(() => {});
     return /** @type {{ ok: false, error: string }} */ ({ ok: false, error });
   };
-  // Read before the units are rewritten: the updater file an earlier install
-  // wrote. It goes unless this install wrote that same file, because a proxy
-  // that still finds it offers a button no unit watches: this install could
-  // not set the button up, or the data directory has moved.
-  const earlierUpdater = c.kind === 'systemd' ? await installedUpdaterFile(c) : null;
-  const staleUpdater = earlierUpdater && earlierUpdater !== updaterFile ? earlierUpdater : null;
 
   await mkdir(dirname(units.servicePath), { recursive: true });
   await writeFile(units.servicePath, units.serviceText, { mode: 0o644 });
@@ -1180,7 +1184,6 @@ export async function installComposeUpdate(opts = {}) {
     if (unwatchFailed) return fail(unwatchFailed);
     await rm(units.pathPath, { force: true });
   }
-  if (staleUpdater) await rm(staleUpdater, { force: true }).catch(() => {});
   // A oneshot that has already started keeps running across daemon-reload.
   // Stopping the service would signal it mid-rollback, so this path never does.
   const reloaded = c.run('systemctl', ['--user', 'daemon-reload']);
