@@ -52,8 +52,8 @@ Build it yourself with `docker build -t teamclaude .` from a checkout.
 If your proxy runs with `docker compose` from a git checkout (a `docker-compose.yml` with a `build:` section next to the source), `scripts/redeploy.sh` updates it in one step:
 
 ```bash
-scripts/redeploy.sh            # pull, rebuild, restart, check health
-scripts/redeploy.sh --force    # rebuild and restart even if nothing changed
+scripts/redeploy.sh            # pull, rebuild, switch to the new version, check it
+scripts/redeploy.sh --force    # rebuild and switch even if nothing changed
 scripts/redeploy.sh --no-pull  # rebuild what is checked out, without pulling
 ```
 
@@ -63,8 +63,12 @@ It runs from any directory. It finds the checkout it lives in. What it does:
 2. If the container already runs the checked-out commit, it stops there. Each build is stamped with its commit, so it can tell.
 3. It tags the running image `<name>:previous` (for example `teamclaude:previous`) as the rollback target.
 4. It builds the new image. The old container keeps serving during the build, so Claude Code and Codex keep working. If the build fails, the running proxy is not touched.
-5. It recreates the container. The proxy is down only for these few seconds.
-6. It runs the image's health check until the new container answers. If the container stops or does not answer within 90 seconds (`TEAMCLAUDE_REDEPLOY_TIMEOUT`), the script prints its last log lines, puts the `:previous` image back, and exits with an error.
+5. It switches to the new version in one of two ways:
+   - **Handoff, with no downtime.** This needs `network_mode: host`, and `TEAMCLAUDE_HANDOFF=1` in both the running container and the new image. The image sets it. The script starts the new version as a second container, `<service>-handoff`, on the same port. When that container answers, the script stops the old one. The old proxy stops taking connections at once and finishes the requests it is serving, so new connections reach the new version. The script then recreates the service container on the new image, checks it, and retires the handoff container the same way. If the new version does not start, the old container is never touched.
+   - **Restart, in every other case.** The script recreates the container, and the proxy is down for the few seconds that takes. The first update to a version with handoff is a restart too, because the running container cannot share its port yet.
+6. It checks that the new version answers within 90 seconds (`TEAMCLAUDE_REDEPLOY_TIMEOUT`). If it does not, the script prints its last log lines, puts the `:previous` image back, and exits with an error.
+
+A container that is being retired gets `TEAMCLAUDE_REDEPLOY_GRACE` seconds (default 900) to finish its open requests before Docker stops it. During a handoff, a connection that arrives in the instant the old proxy closes its socket can be reset. Claude Code and Codex retry it.
 
 The proxy stays up during the build, and a failed update rolls back, so an agent that uses the proxy can run the script itself. The service is `teamclaude` by default. Set `TEAMCLAUDE_SERVICE` to use another one, and `COMPOSE_FILE` if your compose file is not in the checkout root. A shell alias makes it one word: `alias tc-update=~/path/to/teamclaude/scripts/redeploy.sh`.
 
@@ -79,13 +83,13 @@ node src/index.js update compose status
 node src/index.js update compose uninstall
 ```
 
-`teamclaude update compose install` is the same command when this checkout is the `teamclaude` on your PATH. It installs a per-user timer (systemd on Linux, a LaunchAgent on macOS). It does not start a second proxy. The timer runs `scripts/redeploy.sh`:
+`teamclaude update compose install` is the same command when this checkout is the `teamclaude` on your PATH. It installs a per-user timer (systemd on Linux, a LaunchAgent on macOS). On Linux it also sets up the dashboard's **Update** button (see [Updating from the dashboard](#updating-from-the-dashboard)). It does not start a second proxy. The timer runs `scripts/redeploy.sh`:
 
 1. `git pull --ff-only` of the branch that is checked out. A failed pull stops there, and the running proxy is left as it is.
 2. `docker compose build`, while the old container keeps serving. When that container is already running this commit, the script stops before the build and does not restart anything.
-3. `docker compose up -d`. The proxy is down only for the container swap. If the new container does not become healthy, the previous image is put back.
+3. The switch to the new version, by handoff or by restart, as [described above](#updating-a-compose-deployment-in-one-command). If the new version does not answer, the previous image is put back.
 
-Nothing runs until you install the timer. Intervals are `15m` to `30d`; the default is `1d`. `print` writes the unit to the terminal and changes nothing. `"autoUpdate": false` does not remove the timer; `uninstall` does.
+Nothing runs until you install the timer. Intervals are `15m` to `30d`; the default is `1d`. `--every off` installs no timer, so only the dashboard's button updates the checkout. `print` writes the unit to the terminal and changes nothing. `"autoUpdate": false` does not remove the timer; `uninstall` does.
 
 The timer does not inherit the shell you installed it from. Settings that choose the Docker daemon or the Compose project are copied into the unit when they are set then: `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY`, `COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES`, `COMPOSE_PROJECT_DIRECTORY`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`, and `TEAMCLAUDE_REDEPLOY_TIMEOUT`. A variable the compose file requires, with no default (`${TAILSCALE_IP:?...}` in the preview file), has to be available then too. Export it, or pass `--env TAILSCALE_IP=100.x.x.x`. Repeat `--env` for each one. A value that lives only in the project `.env` (next to the compose file Compose treats as the project directory) is left there; Compose reads that file itself. Anything else in the environment is not copied. `print` shows the copied values before install.
 
@@ -96,6 +100,36 @@ Run it on the host. The container has no copy of the checkout and no Docker sock
 On Linux the units are `teamclaude-compose-update.service` and `.timer` under `~/.config/systemd/user/`. Logs: `journalctl --user --unit teamclaude-compose-update.service`. A missed day runs at the next login, which includes installing the timer after today's slot has passed. That run pulls, and it rebuilds only when the container is not already on the checked-out commit. The service has no start timeout, so a long build is not cut off while the previous container is being put back. The timer stops when your last login session ends, unless lingering is on (`loginctl enable-linger $USER`). On macOS the LaunchAgent waits one interval after install before the first run, and logs to `~/Library/Logs/teamclaude-compose-update.log`.
 
 Git has to be able to pull without asking. The timer runs as your user and has no terminal, so a credential helper or an ssh key that does not prompt is what makes the pull succeed. A pull that waits for a password fails, and the running proxy is left as it is.
+
+#### Updating from the dashboard
+
+The **Updates** card on the dashboard's **Settings** page updates this machine and each [linked machine](#linked-instances) with one click. Each machine runs `scripts/redeploy.sh` on its own host, as [described above](#updating-a-compose-deployment-in-one-command), and the card shows each step and how the update ended.
+
+Set it up once on each machine. Do these steps on the host, in the checkout that `docker compose` builds:
+
+1. Update the checkout by hand one last time: `git pull`, then `scripts/redeploy.sh --no-pull`.
+2. Install the updater: `node src/index.js update compose install`. Add `--every off` if you want updates only when you click.
+3. On a server that nobody stays logged in to, run `loginctl enable-linger $USER`. Without it, the updater stops when you log out.
+
+Then click **Update** on a machine's row, or **Update all**. A click makes the proxy write `teamclaude.update-request.json` beside its config, in the directory that the host mounts at `/data`. On the host, the systemd path unit `teamclaude-compose-update.path` starts the update when that file appears. The proxy can only ask. The request carries no options, so a click pulls and deploys the branch that the checkout follows, the same as the timer. The container still has no Docker socket and no git checkout.
+
+The script writes each step to `teamclaude.update.json` and its output to `teamclaude.update.log`, beside the request. A row on the card says one of these:
+
+- **Ready**, before the first update.
+- **Waiting for the host to start…**, until the host picks the request up. After two minutes the row says that the host has not picked it up. Then check `teamclaude update compose status` on that host.
+- The current step, while the update runs: pulling, building, starting the new version beside the current one, and moving traffic over.
+- **Updated** with the old and the new commit, or **Up to date**.
+- **Update failed**, when the current version still serves and nothing changed, or that the previous version is back after a rollback. Both have a **Show log** button.
+- **Not set up**, when the host has no updater.
+
+The button needs these on each host:
+
+- Linux with systemd. On macOS, the install sets up the timer only.
+- The proxy's data directory as a bind mount, for example `./data:/data`. The host cannot watch a file in a named volume. The install says so when it cannot find the directory.
+- Node.js, to run the install.
+- A `git pull --ff-only` that succeeds without a prompt. A local change to a file that a new commit also changes makes the pull fail. The row then says that the pull failed and that nothing changed.
+
+`POST /teamclaude/update` asks for an update. It answers `202` with `{"ok": true, "requestedAt"}`, or `409` when the host has no updater. `GET /teamclaude/update` answers `{ok, phase, stuck, running, updater, requestedAt, run, log}`. `phase` is `unavailable`, `idle`, `requested`, `running`, `updated`, `current`, `failed` or `rolled-back`. `running` is the `version`, `revision` and `startedAt` of the process that answers. `log` holds the last 40 lines of the latest run. Both routes need the proxy key, and a `proxy.clientKeys` entry gets `403`. A linked machine answers the same routes at `/teamclaude/peers/<name>/update`.
 
 #### Previewing a branch
 
@@ -170,7 +204,7 @@ It is a setting, not a nudge: the number is written to the config file (under it
 
 You usually don't need to call it directly. `login`, `import`, `enable`, `disable`, `cordon`, `uncordon`, `priority`, `ends`, `route`, `threshold`, `distribute`, `probe` and `warmup` notify a running server themselves.
 
-Control-plane **writes** (`reload`, `switch`, `session-pin`, `threshold`, `priority`, `disable`, `account-cordon`, `account-release`, `drain`, `undrain`, `remove`, `client-keys/create`, `client-keys/revoke`, `client-keys/show`, `dashboard-login` and the `login/*` sign-in steps) are refused when the request carries a browser `Origin` or a cross-site `Sec-Fetch-Site`. The exception is a request that presents a configured proxy key and whose `Origin` names the very host it was sent to: that is the dashboard opened at a plain-`http` address of another machine (a Tailscale or LAN IP), where browsers send `Origin` but no `Sec-Fetch-Site`. A page on another site cannot send the key, which the browser does not attach by itself. Loopback is exempt from the proxy API key so the CLI needs no configuration, but that exemption also covers any web page you happen to visit: a page can POST to `127.0.0.1` cross-origin without a preflight, and while it cannot read the reply, the write would still land. `curl` and the CLI send neither header and are unaffected. Reads (`status`) are not restricted — the same-origin policy already stops a page from seeing the response.
+Control-plane **writes** (`reload`, `switch`, `session-pin`, `threshold`, `priority`, `disable`, `account-cordon`, `account-release`, `drain`, `undrain`, `update`, `remove`, `client-keys/create`, `client-keys/revoke`, `client-keys/show`, `dashboard-login` and the `login/*` sign-in steps) are refused when the request carries a browser `Origin` or a cross-site `Sec-Fetch-Site`. The exception is a request that presents a configured proxy key and whose `Origin` names the very host it was sent to: that is the dashboard opened at a plain-`http` address of another machine (a Tailscale or LAN IP), where browsers send `Origin` but no `Sec-Fetch-Site`. A page on another site cannot send the key, which the browser does not attach by itself. Loopback is exempt from the proxy API key so the CLI needs no configuration, but that exemption also covers any web page you happen to visit: a page can POST to `127.0.0.1` cross-origin without a preflight, and while it cannot read the reply, the write would still land. `curl` and the CLI send neither header and are unaffected. Reads (`status`) are not restricted — the same-origin policy already stops a page from seeing the response.
 
 `GET /teamclaude/quota` is the compact read endpoint for status-line integrations. It returns tier-weighted fleet aggregates and the underlying per-account limits; see [Fleet quota endpoint](quota.md#fleet-quota-endpoint).
 
@@ -399,12 +433,12 @@ teamclaude api <path>        # Call an API endpoint with account credentials
 teamclaude callback login    # Sign in to callback.net: keep OAuth tokens in step across your installs
 teamclaude callback status   # (also: sync, logout) — see docs/accounts.md
 teamclaude update            # Check npm for a newer teamclaude and install it
-teamclaude update compose install  # Schedule git pull, docker compose build, docker compose up -d
+teamclaude update compose install  # Update a compose checkout on a schedule and from the dashboard
 teamclaude version           # Print the installed version
 teamclaude help              # Show all commands
 ```
 
-`teamclaude status` prints the same picture as the TUI, once, as text. Handy over SSH or in a script; `--json` for machine-readable output. The JSON's `server.version` is the version of the process answering — read once at startup, so right after `teamclaude update` it still names the old code until the restart, where the installed CLI's `teamclaude version` already names the new one; `server.pid` is that process's id, so a caller can tell which server answered on a port. Each account's shared windows carry the time upstream last stated them, beside the value: `quota.unified5hSeenAt` and `quota.unified7dSeenAt`, in epoch milliseconds, for Claude and Codex accounts alike. Only a response or probe that states that window's utilization moves its stamp; a reset time alone, a failed probe or a model-scoped weekly bucket does not. (A Codex subscription states its only 5-hour window inside a model-named family; that reading is the account's 5-hour value, so it moves the 5-hour stamp.) The stamps survive a restart, and a value restored from a state file written before they existed reads `null` until upstream states it again, so `null` means "age unknown", never "just now".
+`teamclaude status` prints the same picture as the TUI, once, as text. Handy over SSH or in a script; `--json` for machine-readable output. The JSON's `server.version` is the version of the process answering — read once at startup, so right after `teamclaude update` it still names the old code until the restart, where the installed CLI's `teamclaude version` already names the new one; `server.pid` is that process's id, so a caller can tell which server answered on a port. `server.revision` is the git commit the container image was built from (`TEAMCLAUDE_REVISION`), or `null` when the build did not say. Each account's shared windows carry the time upstream last stated them, beside the value: `quota.unified5hSeenAt` and `quota.unified7dSeenAt`, in epoch milliseconds, for Claude and Codex accounts alike. Only a response or probe that states that window's utilization moves its stamp; a reset time alone, a failed probe or a model-scoped weekly bucket does not. (A Codex subscription states its only 5-hour window inside a model-named family; that reading is the account's 5-hour value, so it moves the 5-hour stamp.) The stamps survive a restart, and a value restored from a state file written before they existed reads `null` until upstream states it again, so `null` means "age unknown", never "just now".
 
 `/teamclaude/status` also counts the requests the proxy served in each 10-minute slot of the last 3 hours 20 minutes, under `traffic`: `{ "bucketMs": 600000, "buckets": [{ "at", "ok", "failed" }, …] }`. There are always 20 buckets, oldest first. The last one is the current slot, so it is still filling. `at` is the start of the slot in epoch milliseconds, on a multiple of 10 minutes of the clock. A request counts once, when it ends, in the slot it ended in. It counts as `failed` when the client got a status of 400 or more, or no status at all. Otherwise it counts as `ok`, which includes a request that failed over to another account and then succeeded. A slot with no requests reads `0` and `0`. The counts are saved in the state file (`teamclaude.state.json`) once a minute and when the proxy shuts down, so a restart keeps them. After a crash or a forced kill, the requests of up to the last minute are missing. The slots the proxy was down for read zero, and a slot older than 3 hours 20 minutes is not restored. They name no account and no client, so a client key may read them.
 
@@ -420,7 +454,7 @@ Re-running `teamclaude service install` rewrites the unit and restarts the proxy
 
 ## Control routes under a second name
 
-Every `/teamclaude/…` route the server exposes — `status`, `quota`, `logs`, `insights`, `reload`, `switch`, `disable`, `account-cordon`, `account-release`, `priority`, `remove`, `login/start`, `login/code`, `login/status`, `login/cancel`, `threshold`, `probe`, `drain`, `undrain`, `dashboard` and `mcp` — also answers at the same path under `/teamrouter/…`, with the same gates and the same replies. It is the first step of the [rename to TeamRouter](../README.md#the-rename); scripts and dashboards written against `/teamclaude/…` keep working unchanged.
+Every `/teamclaude/…` route the server exposes — `status`, `quota`, `logs`, `insights`, `reload`, `switch`, `disable`, `account-cordon`, `account-release`, `priority`, `remove`, `login/start`, `login/code`, `login/status`, `login/cancel`, `threshold`, `probe`, `drain`, `undrain`, `update`, `dashboard` and `mcp` — also answers at the same path under `/teamrouter/…`, with the same gates and the same replies. It is the first step of the [rename to TeamRouter](../README.md#the-rename); scripts and dashboards written against `/teamclaude/…` keep working unchanged.
 
 ## Cordoning one account
 
@@ -461,7 +495,9 @@ curl -X POST http://localhost:3456/teamclaude/undrain -H "x-api-key: $KEY"
 - The control routes still answer while draining, so `undrain` works. `GET /teamclaude/status` carries `drain: { draining, since, inFlight }`, where `since` is when the drain began and `inFlight` is the number of requests still running.
 - Drain is runtime state. It is not written to the config, and a restart clears it. Only the shared `proxy.apiKey` and the operator's own loopback calls may drain or undrain; a `proxy.clientKeys` entry gets `403`, scoped or not.
 - The count covers the requests the forwarding listener admits, including ones intercepted in [MITM mode](proxy-modes.md#mitm-proxy-mode-default), until the proxy has finished with each one. It does not cover blind CONNECT tunnels, the WebSocket channel that Remote Control opens, or absolute-form forward-proxy requests. None of those is refused during a drain either, and all of them are cut when the process exits.
-- To have SIGTERM drain as well, set `proxy.drainTimeoutSeconds` (see [Configuration](configuration.md)). It is off by default, and SIGTERM then stops at once as it always has.
+- When a drain starts, the proxy also moves clients off the connections they hold, so their next request opens a new connection instead of reaching the refusal. An idle HTTP/1 connection is closed at once, and a busy one when its response ends. Responses during a drain carry `Connection: close`. An HTTP/2 session through a MITM tunnel gets a GOAWAY, which lets its open streams finish. A script that drains and then reuses the same connection finds it closed.
+- To have SIGTERM drain as well, set `proxy.drainTimeoutSeconds` (see [Configuration](configuration.md)). It is off by default, and SIGTERM then stops at once as it always has, except in handoff mode.
+- In handoff mode (`TEAMCLAUDE_HANDOFF=1`, which the container image sets), SIGTERM always drains. With `proxy.drainTimeoutSeconds` unset there is no window, and the stop timeout of Docker or your service manager bounds the wait. This is what lets [an update](#updating-a-compose-deployment-in-one-command) stop the old proxy without cutting its answers.
 - The service manager's own stop timeout caps the drain. `teamclaude service install` writes no `ExitTimeOut` into the LaunchAgent plist and no `TimeoutStopSec` into the systemd unit, so the platform defaults apply: launchd sends SIGKILL once its exit timeout has passed (`man launchd.plist` calls the default "system-defined"), and systemd once its `DefaultTimeoutStopSec` has passed (90 seconds unless the system changes it). A drain window longer than that is cut short by SIGKILL. Keep `proxy.drainTimeoutSeconds` below the timeout that applies to your service, or raise the manager's timeout yourself; the plist and unit are rewritten by `teamclaude service install`, so a hand edit to them does not survive a reinstall.
 
 ## Status dashboard (browser)
@@ -582,6 +618,8 @@ The Routing page starts with how the fleet is routed: the [session distribution]
 ### Settings
 
 A **Switch at __ %** control sets the fleet-wide switch threshold, the utilization at which rotation leaves an account — the same setting as `teamclaude threshold <1-100>` and the TUI's settings screen, sent as `POST /teamclaude/threshold` with a `{"percent": 1-100}` body. Unlike the switch button this writes the config file and reloads, so it holds across a restart. One number replaces a per-bucket `switchThreshold` table, and the page says which buckets were dropped; per-account `accounts[].switchThreshold` overrides are untouched. The field follows changes made from the CLI, the TUI or another browser on the next poll, except while you are typing in it. A dashboard opened with a `proxy.clientKeys` key may not call it — the server answers 403, since a client key is a tenant of the proxy rather than its operator — so for such a key the page shows the number read-only, without the **Set** button.
+
+The **Updates** card updates this machine and its linked machines. See [Updating from the dashboard](#updating-from-the-dashboard).
 
 **Reload config** and **Probe quotas** mirror the corresponding TUI actions without spending message quota. One line says which client key the page is using, that account and settings changes need the proxy key, and has a **Change key** button back to the key box.
 

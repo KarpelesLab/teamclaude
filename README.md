@@ -48,7 +48,7 @@ A git checkout never updates itself. Use `git pull` to update it.
 **Other ways to run it:**
 
 - **Windows:** download `TeamClaude-Setup-<version>.exe` (an installer) or `TeamClaude-<version>-portable.exe` (one file, no install, with a `.sha256` to check it) from the [releases page](https://github.com/KarpelesLab/teamclaude/releases), run it, and set everything up in the dashboard it opens. It needs no Node.js, npm or Docker. See [docs/windows.md](docs/windows.md).
-- **Docker:** `ghcr.io/karpeleslab/teamclaude`. See [Running in a container](docs/usage.md#running-in-a-container). If you build it with `docker compose` from a checkout, `scripts/redeploy.sh` pulls, rebuilds and restarts it in one command, and rolls back if the new build is unhealthy. `teamclaude update compose install`, run on the host from that checkout, does the same on a schedule. See [Updating a compose deployment](docs/usage.md#updating-a-compose-deployment-in-one-command).
+- **Docker:** `ghcr.io/karpeleslab/teamclaude`. See [Running in a container](docs/usage.md#running-in-a-container). If you build it with `docker compose` from a checkout, `scripts/redeploy.sh` pulls, rebuilds and switches to the new version in one command, and rolls back if the new version does not answer. With host networking the new version takes over the port before the old one stops, so no request is dropped. `teamclaude update compose install`, run on the host from that checkout, does the same on a schedule and from an **Update** button on the dashboard. See [Updating a compose deployment](docs/usage.md#updating-a-compose-deployment-in-one-command).
 - **Nix:** a flake with NixOS and Home Manager modules. See [nix/README.md](nix/README.md).
 - **As a background service:** `teamclaude service install` starts the proxy at login and restarts it if it stops (systemd on Linux, a LaunchAgent on macOS).
 
@@ -164,7 +164,7 @@ Turn on the MCP endpoint (`"proxy": { "mcp": "read" }`) and Claude Code can chec
 
 The optional features that make extra calls or use quota are off until you turn them on: quota probing, keep-warm requests, extra usage, spending resets, holding requests, MCP and session titles.
 
-Two things do run on their own. Sign-ins are refreshed before they expire. An npm install also checks for a new version at most once a day and installs it; turn that off with `"autoUpdate": false` or `TEAMCLAUDE_DISABLE_AUTOUPDATE=1`. A docker compose checkout is not updated by that check. From the checkout, on the host, `teamclaude update compose install` schedules `scripts/redeploy.sh` (`git pull`, `docker compose build`, `docker compose up -d`).
+Two things do run on their own. Sign-ins are refreshed before they expire. An npm install also checks for a new version at most once a day and installs it; turn that off with `"autoUpdate": false` or `TEAMCLAUDE_DISABLE_AUTOUPDATE=1`. A docker compose checkout is not updated by that check. From the checkout, on the host, `teamclaude update compose install` schedules `scripts/redeploy.sh` (`git pull`, `docker compose build`, then the switch to the new version) and lets the dashboard's **Update** button run it.
 
 ## What's new in this fork
 
@@ -199,6 +199,7 @@ This fork ([l0cky12/teamclaude](https://github.com/l0cky12/teamclaude)) adds the
 **Compose**
 
 - `teamclaude update compose install` schedules `git pull`, `docker compose build`, and `docker compose up -d` for a host checkout ([#42](https://github.com/l0cky12/teamclaude/pull/42)).
+- An **Update** button on the dashboard updates this machine and its linked machines. On a host-network compose deployment the new version starts beside the old one and takes over the port before the old one stops, so Claude Code, Codex and Grok keep their gateway during the update.
 
 **Project**
 
