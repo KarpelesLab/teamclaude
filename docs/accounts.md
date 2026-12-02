@@ -700,7 +700,7 @@ about to run out:
   when a usage read finds more credits than the last one did, and *A free reset
   credit expires in 2 days (…): use it before then* once per credit, when a
   credit read finds one expiring within three days.
-- On the **Quota** page, a banner above the summary cards for the same two
+- On the **Quota** page, a banner above the sections for the same two
   events: a credit granted in the last 7 days, and a credit that expires within
   three days. **Dismiss** hides that one event in this browser; a later grant or
   another credit's expiry shows again.
@@ -721,9 +721,9 @@ you arm the switch below.
 #### Spending one from the dashboard
 
 On the [dashboard](usage.md#status-dashboard-browser), every Codex account with a reading
-says how many resets it has left: under its controls on the **Quota** page, in
+says how many resets it has left: beside its controls on the **Quota** page, in
 the **Resets left** column on the **Accounts** page, and summed across accounts
-on the Quota page's Codex card. An account holding one gets a **Reset usage**
+on the Quota page's Codex section. An account holding one gets a **Reset usage**
 button on both pages. The first click arms it; a second click within 8 seconds
 spends one credit on that account, the one that expires soonest. It
 sends `POST /teamclaude/reset-credits/redeem` with an `{"account": ...}` body
@@ -956,15 +956,15 @@ A Grok plan has one shared allowance per period, weekly or monthly, and no
 5-hour window. Grok's responses carry no usage headers, so the allowance is
 known only from the [quota probe](quota.md#quota-probe), which reads the same
 billing endpoint Grok Build's usage view does. The reading fills the weekly
-bar (named **Monthly** for a monthly plan; the dashboard's pooled Grok card
-says **Plan allowance** when weekly and monthly plans are pooled together), so
+bar (named **Monthly** for a monthly plan; the dashboard's pooled Grok column
+is called **Plan allowance** when weekly and monthly plans are pooled together), so
 the switch threshold rotates a Grok account before its plan runs out. With the probe off, as it is by default,
 a Grok account's usage is unknown until a request is refused. Its row on the
 dashboard's Quota page says so, and its **Refresh quota** button reads the
 allowance once, which spends nothing.
 
 Grok accounts appear everywhere Claude and Codex accounts do: their own tab,
-summary card and section on the Quota page, `teamclaude status`, the TUI, and
+section on the Quota page, `teamclaude status`, the TUI, and
 the Insights page, where Grok tokens are a provider of their own and are
 priced at xAI's list prices (see [Estimated API cost](usage.md#estimated-api-cost)).
 A monthly plan's outside-spend and forecast lines say "month" rather than

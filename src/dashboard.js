@@ -1998,17 +1998,17 @@ export function accountQuotaExhausted(account, now) {
   return meters.slots.some(function (m) { return exhaustedMeter(m, at); });
 }
 
-// One provider's quota pooled, for its summary card: how much of one column is
+// One provider's quota pooled, for its Quota section: how much of one column is
 // left across the accounts that report it (five accounts at 80% left read
-// "400% of 500%"), a segment per account, and the soonest reset among them.
+// "4.0 / 5 left"), a segment per account, and the soonest reset among them.
 // `slot` is an accountMeters column. A disabled account is left out, since
 // nothing will spend it; one with no reading for the column is counted as
 // unknown, not guessed at.
 /** @param {any[]} accounts @param {number} slot @param {string} [fable] @param {number} [now] */
 export function poolSummary(accounts, slot, fable, now) {
   var at = now == null ? Date.now() : now;
-  /** @type {{ label: string|null, count: number, left: number, segments: Array<any>, soonest: any, unknown: number }} */
-  var out = { label: null, count: 0, left: 0, segments: [], soonest: null, unknown: 0 };
+  /** @type {{ label: string|null, count: number, left: number, segments: Array<any>, soonest: any, unknown: number, spent: number, nextBack: number|null }} */
+  var out = { label: null, count: 0, left: 0, segments: [], soonest: null, unknown: 0, spent: 0, nextBack: null };
   (accounts || []).forEach(function (a) {
     if (!a || a.disabled) return;
     var m = accountMeters(a, fable, at).slots[slot];
@@ -2023,6 +2023,12 @@ export function poolSummary(accounts, slot, fable, now) {
     out.segments.push({ name: a.name, left: m.left, tone: m.tone });
     var r = typeof m.resetAt === 'number' ? m.resetAt : NaN;
     if (isFinite(r) && r > at && (!out.soonest || r < out.soonest.resetAt)) out.soonest = { name: a.name, resetAt: r };
+    // Spent windows, apart from the soonest reset of any: the Quota page's pool
+    // footer says how many are spent and when the first of them is back.
+    if (exhaustedMeter(m, at)) {
+      out.spent++;
+      if (isFinite(r) && r > at && (out.nextBack == null || r < out.nextBack)) out.nextBack = r;
+    }
   });
   return out;
 }
@@ -2086,6 +2092,29 @@ export function fmtUntil(sec) {
   if (s < 86400) return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
   var d = Math.round(s / 8640) / 10;
   return d + (d === 1 ? ' day' : ' days');
+}
+
+// Status timestamps arrive in both shapes: epoch milliseconds (account
+// quota resets, account usage.lastUsed) and ISO strings (client lastUsed).
+// Date.parse() only handles strings, so numbers must pass through as-is —
+// feeding it a number silently yields NaN and the field just never renders.
+/** @param {any} v */
+export function parseTs(v) {
+  if (v == null) return NaN;
+  if (typeof v === 'number') return v;
+  return Date.parse(v);
+}
+
+// How long ago, the way the rows say it: "40s ago", "3m ago", "2h ago".
+/** @param {any} ts @param {number} [now] */
+export function fmtAgo(ts, now) {
+  var t = parseTs(ts);
+  if (isNaN(t)) return '';
+  var s = Math.max(0, Math.round(((now == null ? Date.now() : now) - t) / 1000));
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago';
 }
 
 /**
@@ -2449,6 +2478,294 @@ export function accountCard(account, current, now) {
     sub: [a.type, a.plan].filter(Boolean).join(' \u00b7 '),
     badges: badges, why: blocked ? accountStatusText(a) : null,
     meters: bars, text: m.text,
+  };
+}
+
+// Whether an account holds its provider's cursor: the account the next
+// request of that provider goes to. A status that carries no per-provider map
+// is an older server's, which has the one cursor.
+/** @param {any} account @param {any} status */
+export function isCurrentAccount(account, status) {
+  var a = account || {};
+  var s = status || {};
+  return s.currentAccounts ? s.currentAccounts[a.provider] === a.name : a.name === s.currentAccount;
+}
+
+/**
+ * @typedef {{ cls: string, text: string, title: string|null }} QuotaChip
+ * @typedef {'switch'|'refresh'|'reset'} QuotaAction
+ * @typedef {{ kind: 'in'|'back'|'note'|'none', at: number|null, text: string|null }} QuotaReset
+ * @typedef {{ label: string, ownLabel: string|null, left: number|null, tone: string, exhausted: boolean, reset: QuotaReset }} QuotaCell
+ * @typedef {{ key: string, name: string, account: any, current: boolean, exhausted: boolean, backAt: number|null, backLabel: string|null, chips: QuotaChip[], quiet: QuotaChip[], sub: { tone: string, text: string, lead: string }, cells: Array<QuotaCell|null>, extra: QuotaCell[], text: string|null, facts: Array<[string, string, string]>, use: { req: number, tok: number, last: any }, actions: QuotaAction[], drawerActions: QuotaAction[], refreshing: boolean, resetsLeft: number|null, resetsExpiry: number|null }} QuotaRow
+ * @typedef {{ key: string|number, dir: 'ascending'|'descending' }} QuotaSort
+ */
+
+/**
+ * One accountMeters meter as a cell of the Quota table: what is left, the tone
+ * its bar is drawn in, and what sits under the bar. That is the meter's own
+ * note when it has one ("Weekly limit empty"), else when the window resets
+ * ("in 41m") or, for a spent one, when it is back. `ownLabel` is set where the
+ * meter's label is not its column's, so a column that pools different plans
+ * still says which window each cell is.
+ *
+ * @param {any} meter
+ * @param {string|null} columnLabel
+ * @param {number} now
+ * @returns {QuotaCell}
+ */
+export function quotaCell(meter, columnLabel, now) {
+  var spent = exhaustedMeter(meter, now);
+  var at = typeof meter.resetAt === 'number' && isFinite(meter.resetAt) && meter.resetAt > now ? meter.resetAt : null;
+  /** @type {QuotaReset} */
+  var reset = meter.note ? { kind: 'note', at: null, text: String(meter.note) }
+    : at != null ? { kind: spent ? 'back' : 'in', at: at, text: null }
+    : { kind: 'none', at: null, text: null };
+  return {
+    label: meter.label, ownLabel: columnLabel != null && meter.label !== columnLabel ? meter.label : null,
+    left: meter.left, tone: meter.tone, exhausted: spent, reset: reset,
+  };
+}
+
+/**
+ * One account's row of the Quota ledger, everything the page decides about it:
+ * its chips and quiet details, the one line under its name, a cell per column
+ * of its section, the facts its drawer lists, and which controls it carries on
+ * the row and in the drawer. The page only draws what this says.
+ *
+ * `ctx.columns` is the section's accountMeters slots in column order, and
+ * `ctx.labels` their labels (the cell names its own window where they differ).
+ * `ctx.probe` is the account's row of status.probe.accounts.
+ *
+ * @param {any} account  one entry of status.accounts
+ * @param {{ status?: any, fable?: string, now?: number, probe?: any, caller?: any, columns?: number[], labels?: Array<string|null> }} [ctx]
+ * @returns {QuotaRow}
+ */
+export function quotaRow(account, ctx) {
+  var a = account || {};
+  var c = ctx || {};
+  var at = c.now == null ? Date.now() : c.now;
+  var status = c.status || {};
+  var meters = accountMeters(a, c.fable, at);
+  var columns = c.columns || [0, 1, 2];
+  var labels = c.labels || [];
+  var current = isCurrentAccount(a, status);
+  var exhausted = accountQuotaExhausted(a, at);
+  var cells = columns.map(function (slot, i) {
+    var m = meters.slots[slot];
+    return m ? quotaCell(m, labels[i] == null ? null : labels[i], at) : null;
+  });
+  var noReading = cells.every(function (x) { return x == null; });
+
+  // A window that is spent holds the account until it resets; the latest of
+  // them is when the account is back. A spent window with no reset on record
+  // still makes the account exhausted, with no time to give.
+  var spentSlots = meters.slots.filter(function (m) { return exhaustedMeter(m, at); });
+  /** @type {any} */
+  var latest = null;
+  spentSlots.forEach(function (m) {
+    if (typeof m.resetAt === 'number' && isFinite(m.resetAt) && m.resetAt > at && (!latest || m.resetAt > latest.resetAt)) latest = m;
+  });
+
+  // The loud badges, and the ones that are only detail. The first three are
+  // provider, type and priority: the section names the provider and the
+  // Accounts page carries the other two. "active" is the state every healthy
+  // row would wear. A Codex row says its resets beside the button that spends
+  // them, so its reset-credit badge would say it twice.
+  /** @type {Record<string, boolean>} */
+  var loud = { current: true, disabled: true, error: true, exhausted: true, throttled: true, cordoned: true, 'extra-usage billing': true };
+  var resetsLeft = codexResetsLeft(a, at);
+  /** @type {QuotaChip[]} */
+  var chips = [];
+  /** @type {QuotaChip[]} */
+  var quiet = [];
+  accountBadges(a, status.currentAccount, status.currentAccounts || null, at, status.switchThreshold, status.switchThresholds).slice(3).forEach(function (b) {
+    if (b.cls === 'active' || (resetsLeft != null && b.cls === 'meta resets')) return;
+    var chip = { cls: b.cls, text: b.text, title: b.cls === 'cordoned' ? UNAVAILABLE_TEXT.cordoned : null };
+    (loud[b.cls] ? chips : quiet).push(chip);
+  });
+  if (a.drainRank) chips.push({ cls: 'drain', text: a.drainRank === 1 ? 'draining' : '#' + a.drainRank + ' in queue', title: null });
+
+  var blocked = a.unavailable && a.unavailable !== 'cordoned' ? String(a.unavailable) : null;
+  /** @type {Record<string, string>} */
+  var unavailableText = UNAVAILABLE_TEXT;
+  var blockedText = blocked ? unavailableText[blocked] || blocked : null;
+  var denial = a.entitlementDenial;
+  var denialText = denial ? (denial.detail || 'OAuth entitlement denied') + ' · first ' + fmtAgo(denial.since, at) : null;
+  // An account out of quota is usually also marked unavailable for it, which
+  // says nothing the spent window does not say better, and when it is back.
+  /** @type {Record<string, boolean>} */
+  var quotaGate = { quota: true, exhausted: true, 'upstream-rejected': true, capped: true };
+  var models = recentModelLabels(a.usage, at).join(', ');
+  var plan = a.plan ? String(a.plan) : '';
+  // With no reset on record, name the window that is really spent: a five-hour
+  // meter forced to zero by an empty weekly one carries a note, and is not it.
+  var named = latest || spentSlots.filter(function (m) { return !m.note; })[0] || spentSlots[0];
+  var spentLabel = named ? named.label : '';
+  /** @type {{ tone: string, text: string, lead: string }} */
+  var sub = blocked && !(exhausted && quotaGate[blocked]) ? { tone: 'bad', text: 'blocked: ' + blockedText, lead: 'blocked: ' + blockedText }
+    : denialText ? { tone: 'bad', text: 'denied: ' + denialText, lead: 'denied: ' + denialText }
+    : exhausted ? { tone: '', text: spentLabel + ' spent', lead: spentLabel + ' spent' }
+    : { tone: '', text: [plan, models].filter(Boolean).join(' · '), lead: plan };
+
+  var q = a.quota || {};
+  var outside = outsideSpendText(q.outsideSpend, status.outsideSpendHidePercent, q.planPeriod);
+  var forecast = forecastText(q.forecast, at, q.planPeriod);
+  var credit = a.credit ? creditText(a.credit, at) : null;
+  var recent = Number.isFinite(a.sessions) ? a.sessions : 0;
+  var known = Number.isFinite(a.knownSessions) ? a.knownSessions : 0;
+  /** @type {Record<string, string>} */
+  var quietLabel = { 'meta resets': 'Reset credits', 'meta threshold': 'Switch threshold', 'meta routing': 'Routing', 'extra-usage': 'Extra usage' };
+  /** @type {Array<[string, string, string]>} */
+  var facts = [];
+  if (blockedText) facts.push(['Blocked', blockedText, 'bad']);
+  if (denialText) facts.push(['Denied', denialText, 'bad']);
+  if (meters.text) facts.push(['Reading', meters.text, '']);
+  if (credit) facts.push(['Credit', credit, '']);
+  if (outside) facts.push(['Outside use', outside, '']);
+  if (forecast) facts.push(['Forecast', forecast, 'warn']);
+  if (recent || known) facts.push(['Conversations', recent + ' recent · ' + Math.max(known, recent) + ' known', '']);
+  if (models) facts.push(['Recent models', models, '']);
+  quiet.forEach(function (b) { if (quietLabel[b.cls]) facts.push([quietLabel[b.cls], b.text, '']); });
+
+  // Controls. A spent account cannot take a conversation, so Switch goes to
+  // its drawer; Refresh quota earns a place on the row only where the row has
+  // nothing else to say, no reading at all, and Reset usage is what a spent
+  // Codex account is there for.
+  /** @type {QuotaAction[]} */
+  var actions = [];
+  /** @type {QuotaAction[]} */
+  var drawerActions = [];
+  if (canRefreshQuota(a, c.probe)) (noReading ? actions : drawerActions).push('refresh');
+  if (!current && !a.disabled) (exhausted ? drawerActions : actions).push('switch');
+  if (canRedeemReset(a, c.caller, at)) actions.push('reset');
+
+  var u = a.usage || {};
+  return {
+    key: cardNoteKey(a), name: String(a.name), account: a, current: current, exhausted: exhausted,
+    backAt: latest ? latest.resetAt : null, backLabel: latest ? latest.label : null,
+    chips: chips, quiet: quiet, sub: sub, cells: cells,
+    extra: meters.extra.map(function (m) { return quotaCell(m, null, at); }),
+    text: meters.text, facts: facts,
+    use: { req: u.totalRequests || 0, tok: accountTokens(u), last: u.lastUsed == null ? null : u.lastUsed },
+    actions: actions, drawerActions: drawerActions,
+    refreshing: !!c.probe && c.probe.status === 'running',
+    resetsLeft: resetsLeft, resetsExpiry: codexResetExpiry(a, at),
+  };
+}
+
+/**
+ * What a click on a column head does to the page's one sort: the first click
+ * puts the column's best first (the most left; names from A), the second turns
+ * it round, the third puts the config order back.
+ *
+ * @param {QuotaSort|null} sort
+ * @param {string|number} key  'name', 'use', or an accountMeters slot
+ * @returns {QuotaSort|null}
+ */
+export function nextQuotaSort(sort, key) {
+  /** @type {'ascending'|'descending'} */
+  var first = key === 'name' ? 'ascending' : 'descending';
+  if (!sort || sort.key !== key) return { key: key, dir: first };
+  return sort.dir === first ? { key: key, dir: first === 'ascending' ? 'descending' : 'ascending' } : null;
+}
+
+/**
+ * One provider's section of the Quota page: the columns its accounts share, a
+ * pool per column, the rows to draw and the exhausted ones folded away. A
+ * column exists when any member reports that window, so a Codex section has no
+ * Fable column and a section of token budgets has one column of its own.
+ *
+ * `entries` pairs each account with its row of status.probe.accounts. A
+ * section of up to three accounts shows its exhausted rows; a bigger one folds
+ * them, until `ctx.showExhausted[group]` says what the operator chose.
+ *
+ * @param {string} group  accountGroup()
+ * @param {Array<{ account: any, probe?: any }>} entries  the group's accounts, in config order
+ * @param {{ status?: any, fable?: string, now?: number, caller?: any, sort?: QuotaSort|null, showExhausted?: Record<string, boolean> }} [ctx]
+ */
+export function quotaSection(group, entries, ctx) {
+  var c = ctx || {};
+  var at = c.now == null ? Date.now() : c.now;
+  var status = c.status || {};
+  var list = entries || [];
+  var members = list.map(function (e) { return e.account; });
+  var read = members.map(function (a) { return accountMeters(a, c.fable, at); });
+  // The slots mean one thing for a plan that states windows (0 Fable, 1
+  // five-hour, 2 weekly) and another for a token budget or a backend, whose
+  // readings are packed from slot 0; the order is accountCard's.
+  var windowed = members.some(function (a) { var q = (a && a.quota) || {}; return q.unified5h != null || q.unified7d != null; });
+  var order = windowed ? [1, 2, 0] : [0, 1, 2];
+  var built = order.filter(function (slot) { return read.some(function (r) { return r.slots[slot]; }); }).map(function (slot) {
+    var pool = poolSummary(members, slot, c.fable, at);
+    var first = read.map(function (r) { return r.slots[slot]; }).filter(Boolean)[0];
+    var label = pool.label || (first ? first.label : '');
+    pool.label = label;
+    return { column: { slot: slot, label: label }, pool: pool };
+  });
+  var columns = built.map(function (b) { return b.column; });
+  var slots = columns.map(function (col) { return col.slot; });
+  var labels = columns.map(function (col) { return col.label; });
+
+  var rows = list.map(function (e) {
+    return quotaRow(e.account, { status: status, fable: c.fable, now: at, probe: e.probe, caller: c.caller, columns: slots, labels: labels });
+  });
+  var sort = c.sort || null;
+  var col = sort && typeof sort.key === 'number' ? slots.indexOf(sort.key) : -1;
+  var live = rows.filter(function (r) { return !r.exhausted; });
+  if (sort && (sort.key === 'name' || sort.key === 'use' || col >= 0)) {
+    var key = sort.key;
+    var sign = sort.dir === 'ascending' ? 1 : -1;
+    /** @type {(r: QuotaRow) => string|number|null} */
+    var value = function (r) {
+      if (key === 'name') return r.name.toLowerCase();
+      if (key === 'use') return r.use.tok;
+      var cell = r.cells[col];
+      return cell ? cell.left : null;
+    };
+    // A row with no reading goes last whichever way the column runs.
+    live = live.map(function (r, i) { return { r: r, i: i }; }).sort(function (x, y) {
+      var vx = value(x.r);
+      var vy = value(y.r);
+      if (vx == null || vy == null) return vx == null && vy == null ? x.i - y.i : vx == null ? 1 : -1;
+      var d = typeof vx === 'string' ? vx.localeCompare(String(vy)) : Number(vx) - Number(vy);
+      return d ? d * sign : x.i - y.i;
+    }).map(function (p) { return p.r; });
+  }
+  var spent = rows.filter(function (r) { return r.exhausted; }).map(function (r, i) { return { r: r, i: i }; }).sort(function (x, y) {
+    var bx = x.r.backAt;
+    var by = y.r.backAt;
+    if (bx == null || by == null) return bx == null && by == null ? x.i - y.i : bx == null ? 1 : -1;
+    return bx - by || x.i - y.i;
+  }).map(function (p) { return p.r; });
+  var backs = spent.map(function (r) { return r.backAt; }).filter(function (t) { return t != null; });
+  var chosen = c.showExhausted && typeof c.showExhausted[group] === 'boolean' ? c.showExhausted[group] : null;
+
+  var serving = members.filter(function (a) { return !a.disabled && accountState(a, status, at).state !== 'resting'; }).length;
+  var parts = [members.length + (members.length === 1 ? ' account' : ' accounts'), serving + ' serving'];
+  var holder = members.filter(function (a) { return isCurrentAccount(a, status); })[0];
+  if (holder) parts.push('current ' + holder.name);
+  var resets = codexResetsSummary(members, at);
+  if (resets) parts.push('resets left: ' + resets.left + ' across ' + resets.accounts + (resets.accounts === 1 ? ' account' : ' accounts'));
+  // Drain mode's queue, when the server reports one: the account being spent
+  // first and when it resets, so "why this account" reads off the section.
+  var queue = status.drainQueue && status.drainQueue[group === 'codex' || group === 'grok' ? group : 'anthropic'];
+  var draining = queue && queue.length ? members.filter(function (a) { return a.name === queue[0]; })[0] : null;
+  if (draining) {
+    var weekly = accountMeters(draining, c.fable, at).slots[2];
+    var weeklyAt = weekly && typeof weekly.resetAt === 'number' && weekly.resetAt > at ? weekly.resetAt : null;
+    parts.push('draining ' + draining.name + (weeklyAt != null ? ' · resets in ' + fmtUntil((weeklyAt - at) / 1000) : ''));
+  }
+
+  return {
+    group: group, label: groupLabel(group), tone: providerTone(group), count: members.length,
+    columns: columns, head: parts.join(' · '), pools: built.map(function (b) { return b.pool; }),
+    rows: live,
+    exhausted: {
+      rows: spent, count: spent.length,
+      nextBackAt: backs.length ? backs[0] : null, lastBackAt: backs.length ? backs[backs.length - 1] : null,
+      shown: chosen != null ? chosen : members.length > 3 ? false : true,
+    },
+    wideActions: rows.some(function (r) { return r.resetsLeft != null || r.actions.indexOf('reset') >= 0; }),
   };
 }
 
@@ -3550,7 +3867,7 @@ const SHARED_HELPERS = [
   codexResetExpiry, shortDate, resetsLeftText, resetCreditAlerts,
   meterTone, quotaMeter, exhaustedMeter, fableLabel, accountMeters, accountQuotaExhausted, poolSummary, accountGroup, groupLabel, providerTabs,
   servingOnExtraUsage, fmtUntil, resolveSwitchThreshold, resolveFleetThreshold, resolveMaxUsage, accountState, overviewFleet, overviewHeadline, restingText, trafficScale, wavePath, requestStrip,
-  accountStatusText, accountInState, accountFilter, accountCard,
+  accountStatusText, accountInState, accountFilter, accountCard, isCurrentAccount, quotaCell, quotaRow, nextQuotaSort, quotaSection, parseTs, fmtAgo,
   mergeLogEvents, filterLogEvents, logEventFailed, logStatusChip, logSearchMatch, logTime, logRow, logEventClient, logEventTone, logReading, logCountText,
   providerTone, needsSignIn, fileSignInHint, isLoopbackHost, signInRequest, signInPlan, signInStatusOutcome, removeRequest, removeOutcome,
   clientKeyRequest, clientKeyOutcome, clientKeySetup, clientKeyCheckOutcome,
@@ -3598,7 +3915,7 @@ const PAGE = `<!doctype html>
     color-scheme: dark;
     --bg: #141312; --side: #181716; --panel: #1c1b19; --panel2: #24221f; --line: #2d2b28; --line2: #3a3733; --track: #2a2825;
     --text: #eeebe6; --dim: #a29d95; --faint: #88827b; --accent: #53b1fd; --accent-bg: rgba(83,177,253,.12);
-    --ok: #1fae78; --warn: #e0a42a; --bad: #e5534b;
+    --ok: #1fae78; --warn: #e0a42a; --bad: #e5534b; --fill: #cfc8bd;
     --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     --claude: #e0896a; --codex: #2bb88f; --grok: #6cb6c9; --backend: #a58bf0;
@@ -3615,7 +3932,7 @@ const PAGE = `<!doctype html>
     color-scheme: light;
     --bg: #f6f5f2; --side: #efede9; --panel: #ffffff; --panel2: #f3f1ed; --line: #e2dfd9; --line2: #d3cfc8; --track: #ebe8e3;
     --text: #1b1a18; --dim: #5f5a53; --faint: #6e6962; --accent: #0a62c9; --accent-bg: rgba(10,98,201,.10);
-    --ok: #0f7a52; --warn: #8a5c00; --bad: #b8302a;
+    --ok: #0f7a52; --warn: #8a5c00; --bad: #b8302a; --fill: #5f5a53;
     --claude: #b8572f; --codex: #0b7d5f; --grok: #1f6f86; --backend: #7a52cc;
     --ip-claude: #eb6834; --ip-codex: #1baf7a; --ip-grok: #3aa3bd; --ip-backend: #6250d6;
     --ik-cacheRead: #2a78d6; --ik-cacheWrite: #eda100; --ik-input: #e87ba4; --ik-output: #008300;
@@ -3658,51 +3975,113 @@ const PAGE = `<!doctype html>
   .tab { display: flex; align-items: center; gap: 8px; font-size: 13px; padding: 5px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--dim); cursor: pointer; }
   .tab:hover { color: var(--text); }
   .tab.sel { color: var(--text); border-color: var(--accent); background: var(--accent-bg); }
-  .sechead h2 { display: flex; align-items: center; gap: 8px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 540px), 1fr)); gap: 12px; margin-bottom: 8px; }
-  .summary-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  .scard { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
-  .scard .k { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; margin-bottom: 8px; }
-  .scard .k span + span { color: var(--dim); font-weight: 400; font-size: 12px; }
-  .pool + .pool { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
-  .pool .pl { font-size: 12px; color: var(--dim); }
-  .pool .v { font-family: var(--mono); font-size: 24px; font-weight: 600; letter-spacing: -.02em; line-height: 1.25; margin: 2px 0 8px; font-variant-numeric: tabular-nums; }
-  .pool .v small { font-family: var(--sans); font-size: 13px; color: var(--dim); font-weight: 400; letter-spacing: 0; }
-  .pool.small .v { font-size: 16px; }
-  .seg { display: flex; gap: 3px; height: 8px; }
-  .seg span { flex: 1; background: var(--track); border-radius: 3px; overflow: hidden; }
-  .seg i, .bar i { display: block; height: 100%; border-radius: 3px; background: var(--ok); }
-  .seg i.warn, .bar i.warn { background: var(--warn); }
-  .seg i.bad, .bar i.bad { background: var(--bad); }
-  .scard .r { font-size: 12px; color: var(--dim); margin-top: 8px; }
-  .scard .drain { font-size: 12px; color: var(--accent); margin-top: 8px; }
+  .bar i { display: block; height: 100%; border-radius: 3px; background: var(--ok); }
+  .bar i.warn { background: var(--warn); }
+  .bar i.bad { background: var(--bad); }
   .more { font-size: 12px; background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; }
-  .sechead { display: flex; align-items: center; gap: 10px; margin: 22px 0 8px; }
-  .sechead h2 { margin: 0; }
-  .sechead .tag { margin-left: 2px; }
-  .rows { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; }
-  .arow { display: grid; grid-template-columns: minmax(180px, 1.2fr) repeat(3, minmax(140px, 1fr)) 116px; gap: 8px 20px; align-items: start; padding: 14px 16px; border-bottom: 1px solid var(--line); }
-  .arow:last-child { border-bottom: 0; }
-  .who .name { font-weight: 600; overflow-wrap: anywhere; }
-  .who .badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
-  .who .usage { margin-top: 6px; }
+  /* The Quota page: one ledger per provider. Meters are neutral and colour
+     means trouble, so a healthy bar takes --fill and only a low or spent one
+     takes amber or red. Type steps are 12, 13, 15, 18 and 24px. */
+  #page-quota { container-type: inline-size; }
+  /* Read out, not drawn: the action column's header names the column for a screen reader. */
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .q-sec { margin-top: 40px; }
+  .q-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+  .q-head h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 18px; line-height: 1.3; font-weight: 600; color: var(--text); text-transform: none; letter-spacing: 0; }
+  .q-head p { margin: 0; color: var(--dim); font-size: 13px; }
+  .q-pools { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 260px)); gap: 40px; margin: 16px 0 8px; padding: 16px 0 20px; border-top: 1px solid var(--line); }
+  .q-pl { font-size: 12px; color: var(--dim); }
+  .q-pf { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 24px; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; margin: 4px 0 8px; }
+  .q-pf span + span { font: 400 13px var(--sans); color: var(--dim); letter-spacing: 0; }
+  .q-pn { font-size: 12px; color: var(--faint); margin-top: 8px; }
+  .q-bar { display: block; height: 4px; background: var(--track); border-radius: 2px; overflow: hidden; }
+  .q-bar i { display: block; height: 100%; background: var(--fill); border-radius: 2px; }
+  .q-bar i.warn { background: var(--warn); }
+  .q-bar i.bad { background: var(--bad); }
+  .q-poolbar { height: 8px; margin: 24px 0 0; }
+  .q-hist { display: flex; align-items: flex-end; gap: 2px; height: 32px; border-bottom: 1px solid var(--line2); }
+  .q-hist i { flex: 1; max-width: 14px; background: var(--fill); border-radius: 1px 1px 0 0; }
+  .q-hist i.warn { background: var(--warn); }
+  .q-hist i.bad { background: var(--bad); }
+  .q-table { --cols: minmax(240px, 2fr) repeat(var(--n), minmax(136px, 1fr)) minmax(168px, 1fr) var(--act); }
+  .q-tr { display: grid; grid-template-columns: var(--cols); column-gap: 20px; align-items: start; padding: 12px; border-bottom: 1px solid var(--line); }
+  .q-thead { padding-top: 8px; padding-bottom: 8px; border-bottom-color: var(--line2); }
+  .q-th { font-size: 12px; color: var(--dim); }
+  .q-th button { border: 0; background: none; padding: 0; color: inherit; font-size: 12px; cursor: pointer; }
+  .q-th button:hover, .q-th[aria-sort="ascending"] button, .q-th[aria-sort="descending"] button { color: var(--text); }
+  .q-th.num { padding-left: 48px; }
+  .q-row:hover { background: var(--panel); }
+  .q-row.is-current { box-shadow: inset 2px 0 0 var(--text); }
+  .q-row.is-spent .q-mtr:not(.bad) .q-mp { color: var(--faint); }
+  .q-row.is-spent .q-mtr:not(.bad) .q-bar i { background: var(--line2); }
+  .q-line { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+  .q-name { position: relative; flex: 0 1 auto; min-width: 0; max-width: 100%; border: 0; background: none; padding: 0 0 0 20px; color: var(--text); font-size: 13px; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .q-name::before { content: ""; position: absolute; left: 4px; top: 50%; width: 6px; height: 6px; margin-top: -4px; border-right: 1.5px solid var(--faint); border-bottom: 1.5px solid var(--faint); transform: rotate(-45deg); transition: transform .16s ease-out; }
+  .q-name[aria-expanded="true"]::before { transform: rotate(45deg); }
+  .q-name:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .q-name:focus-visible, .q-th button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .q-chip { font-size: 12px; line-height: 18px; padding: 0 8px; border-radius: 4px; border: 1px solid var(--line2); color: var(--dim); white-space: nowrap; }
+  .q-chip.current, .q-chip.drain { color: var(--text); border-color: var(--dim); }
+  .q-chip.throttled, .q-chip.cordoned { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
+  .q-chip.error, .q-chip.exhausted, .q-chip.disabled, .q-chip.billing { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 50%, transparent); }
+  .q-sub, .q-useinline, .q-acct .cardnote { font-size: 12px; color: var(--faint); margin: 4px 0 0 20px; }
+  .q-sub.bad { color: var(--bad); }
+  .q-useinline { display: none; }
+  .q-mtr { display: grid; grid-template-columns: 40px minmax(0, 1fr); column-gap: 8px; align-items: center; }
+  .q-ml { display: none; grid-column: 1 / -1; font-size: 12px; color: var(--dim); margin-bottom: 4px; }
+  .q-ml.own { display: block; }
+  .q-mp { font-size: 13px; text-align: right; }
+  .q-mr { grid-column: 2; font-size: 12px; color: var(--faint); margin-top: 4px; white-space: nowrap; }
+  .q-mtr.warn .q-mp { color: var(--warn); }
+  .q-mtr.bad .q-mp { color: var(--bad); }
+  .q-mtr.bad .q-mr { color: var(--text); }
+  .q-none, .q-text { font-size: 13px; color: var(--faint); }
+  .q-use { font-size: 13px; }
+  .q-use .mono, .q-useinline { font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .q-use div + div { font-size: 12px; color: var(--faint); margin-top: 4px; }
+  .q-act { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+  .q-act:empty { display: none; }
+  .q-act .btn, .q-fold .btn, .q-dact .btn { font-size: 13px; line-height: 20px; padding: 4px 12px; border-radius: 4px; }
+  #page-quota .q-act .btn { background: transparent; border-color: transparent; color: var(--accent); padding-left: 8px; padding-right: 8px; filter: none; }
+  #page-quota .q-act .btn:hover { background: var(--panel2); border-color: var(--line2); color: var(--accent); }
+  #page-quota .q-act .btn:disabled { color: var(--dim); }
+  #page-quota .q-act .btn.danger, #page-quota .q-act .btn.danger:hover { background: transparent; border-color: var(--bad); color: var(--bad); }
+  .q-resets { font-size: 12px; color: var(--faint); }
+  .q-fold { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--dim); }
+  .q-fold .btn { margin-left: auto; }
+  .q-drawer { padding: 20px 12px 24px 32px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .q-detail { display: grid; gap: 20px; }
+  .q-dmeters { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 24px; }
+  .q-bml { font-size: 12px; color: var(--dim); }
+  .q-bmp { font-size: 24px; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; margin: 4px 0 8px; }
+  .q-bmp span { font: 400 13px var(--sans); color: var(--dim); letter-spacing: 0; }
+  .q-bm .q-bar { height: 6px; }
+  .q-bmr { font-size: 12px; color: var(--faint); margin-top: 8px; }
+  .q-bmr span { display: block; }
+  .q-bm.warn .q-bmp { color: var(--warn); }
+  .q-bm.bad .q-bmp { color: var(--bad); }
+  .q-bm.bad .q-bmr { color: var(--text); }
+  .q-facts { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 8px 16px; margin: 0; font-size: 13px; }
+  .q-facts dt { color: var(--dim); }
+  .q-facts dd { margin: 0; max-width: 65ch; }
+  .q-facts dd.bad { color: var(--bad); }
+  .q-facts dd.warn { color: var(--warn); }
+  .q-dact { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .q-dact .link { margin-left: 8px; font-size: 13px; background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; }
+  .q-dact .link:hover { text-decoration: underline; }
+  #resetAlerts .ok { background: var(--panel); border-color: var(--line); color: var(--text); }
+  @media (prefers-reduced-motion: reduce) { .q-name::before { transition: none; } }
   .meter .mt { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 12px; color: var(--dim); }
   .meter .mt b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .meter .mt b.warn { color: var(--warn); } .meter .mt b.bad { color: var(--bad); } .meter .mt b.ok { color: var(--ok); }
   .bar { height: 6px; background: var(--track); border-radius: 3px; overflow: hidden; margin: 5px 0 4px; }
   .meter .rs { font-size: 11px; color: var(--dim); min-height: 16px; }
   .meter.none { color: var(--dim); font-size: 12px; opacity: .55; }
-  .ctl { display: flex; flex-direction: column; gap: 6px; align-items: stretch; }
-  .ctl .resets { font-size: 12px; color: var(--codex); text-align: center; align-self: center; }
-  .ctl .resets.none { color: var(--dim); }
   .btn { font-size: 12px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); cursor: pointer; white-space: nowrap; }
   .btn:hover { border-color: var(--accent); color: var(--accent); }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .btn.primary:hover { color: #fff; filter: brightness(1.08); }
   .btn:disabled { opacity: .5; cursor: default; }
-  .rowx { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; }
-  .rowx .more { align-self: flex-start; }
-  .xmeters { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 220px)); gap: 8px 20px; margin-top: 4px; }
   .empty { color: var(--dim); padding: 18px 16px; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px; margin-bottom: 10px; }
   .row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -3712,8 +4091,7 @@ const PAGE = `<!doctype html>
   .badge.active { color: var(--ok); border-color: var(--ok); }
   .badge.throttled, .badge.cordoned { color: var(--warn); border-color: var(--warn); }
   .badge.error, .badge.exhausted, .badge.disabled { color: var(--bad); border-color: var(--bad); }
-  .badge.current, .badge.drain { color: var(--accent); border-color: var(--accent); }
-  .badge.plan { color: var(--text); background: var(--panel2); }
+  .badge.current { color: var(--accent); border-color: var(--accent); }
   .badge.provider { color: var(--text); }
   .badge.provider.anthropic { color: var(--claude); border-color: var(--claude); }
   .badge.provider.codex { color: var(--codex); border-color: var(--codex); }
@@ -3722,10 +4100,10 @@ const PAGE = `<!doctype html>
      and its sign-in button, so a Claude login and a ChatGPT one never look alike. */
   .pdot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; background: var(--backend); }
   .pdot.claude { background: var(--claude); } .pdot.codex { background: var(--codex); } .pdot.grok { background: var(--grok); }
-  .rows.claude, .pcard.claude { border-left: 3px solid var(--claude); }
-  .rows.codex, .pcard.codex { border-left: 3px solid var(--codex); }
-  .rows.grok, .pcard.grok { border-left: 3px solid var(--grok); }
-  .rows.backend, .pcard.backend { border-left: 3px solid var(--backend); }
+  .pcard.claude { border-left: 3px solid var(--claude); }
+  .pcard.codex { border-left: 3px solid var(--codex); }
+  .pcard.grok { border-left: 3px solid var(--grok); }
+  .pcard.backend { border-left: 3px solid var(--backend); }
   .btn.claude { color: var(--claude); border-color: var(--claude); background: color-mix(in srgb, var(--claude) 12%, transparent); }
   .btn.codex { color: var(--codex); border-color: var(--codex); background: color-mix(in srgb, var(--codex) 12%, transparent); }
   .btn.grok { color: var(--grok); border-color: var(--grok); background: color-mix(in srgb, var(--grok) 12%, transparent); }
@@ -3801,12 +4179,8 @@ const PAGE = `<!doctype html>
   .links ul.members li { padding: 2px 0; }
   .links .ownsync select { flex: 0 1 220px; min-width: 0; font: inherit; font-size: 12px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
   .links .own { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--dim); }
-  .badge.meta { color: var(--dim); }
-  .badge.sessions { color: var(--text); }
-  .badge.sessions.known { color: var(--dim); }
   .badge.extra-usage { color: var(--warn); border-color: var(--warn); }
   .badge.extra-usage.billing { color: var(--bad); border-color: var(--bad); }
-  .badge.model { color: var(--accent); border-color: var(--accent); }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 7px 10px; font-variant-numeric: tabular-nums; vertical-align: top; }
   th { color: var(--dim); font-size: 12px; font-weight: 500; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -4057,11 +4431,6 @@ const PAGE = `<!doctype html>
     .insrank.np .t { display: none; }
     .insrank.np .a { display: block; text-align: left; }
   }
-  @media (max-width: 1080px) {
-    .arow { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .who, .ctl { grid-column: 1 / -1; }
-    .ctl { flex-direction: row; flex-wrap: wrap; }
-  }
   @media (max-width: 900px) {
     .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
     .side { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 12px; }
@@ -4072,13 +4441,47 @@ const PAGE = `<!doctype html>
     .sidefoot { flex-direction: row; flex-wrap: wrap; align-items: center; margin-top: 8px; padding-top: 8px; }
   }
   @media (max-width: 760px) {
-    .summary-pair { grid-template-columns: 1fr; }
     .content { padding: 16px; }
-    .arow { grid-template-columns: 1fr; }
     /* The Account sync column has to fit beside the others on a phone. */
     .links td.sync .btn { display: block; margin: 4px 0 0; }
     .links td .btn.rm { min-width: 0; }
     #linkList th, #linkList td { padding-left: 5px; padding-right: 5px; }
+  }
+  /* Under 1000px of page the Use column folds under the account name; the name
+     keeps its whole line and its chips wrap under it, and the details that
+     shared its sub line move to the drawer. */
+  @container (max-width: 999px) {
+    .q-table { --cols: minmax(200px, 2fr) repeat(var(--n), minmax(96px, 1fr)) var(--act); }
+    .q-tr { column-gap: 16px; padding: 12px 8px; }
+    .q-use, .q-th-use { display: none; }
+    .q-useinline { display: block; }
+    .q-line .q-name { flex-basis: 100%; }
+    .q-line .q-chip { margin-left: 20px; }
+    .q-line .q-chip ~ .q-chip { margin-left: 0; }
+    .q-more { display: none; }
+    .q-th.num { padding-left: 0; }
+    .q-mtr { grid-template-columns: minmax(0, 1fr); }
+    .q-mp { text-align: left; margin-bottom: 4px; }
+    .q-mr { grid-column: 1; }
+    .q-pools { gap: 24px; }
+    .q-drawer { padding: 16px 8px 20px 28px; }
+  }
+  /* Under 620px each account stacks: name, then its windows side by side, then its action. */
+  @container (max-width: 619px) {
+    .q-thead { display: none; }
+    .q-tr { grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 12px 16px; padding: 12px 0; }
+    .q-acct { grid-column: 1 / -1; }
+    .q-act { grid-column: 1 / -1; align-items: flex-start; }
+    .q-row.is-current { box-shadow: none; }
+    .q-ml { display: block; }
+    .q-mp { font-size: 15px; }
+    .q-pools { grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 16px; }
+    .q-pf { font-size: 18px; }
+    .q-pf span + span { display: block; font-size: 12px; margin-top: 4px; }
+    .q-drawer { padding: 16px 0; }
+    .q-fold { padding: 12px 0; }
+    .q-facts { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .q-facts dd { margin-bottom: 8px; }
   }
   .ovhero { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 18px 32px; align-items: start; margin-top: 4px; }
   .ovhero::before { content: ""; position: absolute; inset: -40px 0 -90px 35%; background: radial-gradient(55% 65% at 55% 60%, color-mix(in srgb, var(--ok) 9%, transparent), transparent 70%); pointer-events: none; }
@@ -4306,8 +4709,6 @@ const PAGE = `<!doctype html>
     <section id="page-quota" style="display:none">
       <div id="tabs" class="tabs"></div>
       <div id="resetAlerts" class="plist"></div>
-      <div id="summaryCards" class="cards"></div>
-      <div id="quotaVisibility" class="filters"></div>
       <div id="accounts"></div>
     </section>
 
@@ -4565,7 +4966,6 @@ const PAGE = `<!doctype html>
   var navCounts = {};
   // Which provider tab the quota page is showing; kept across polls.
   var currentTab = 'all';
-  var showAllAccounts = false;
   // Open "Show" expanders, by card or row. No prototype: an account named
   // __proto__ would otherwise set it.
   var expanded = Object.create(null);
@@ -4605,26 +5005,6 @@ ${SHARED_HELPERS}
     if (n >= 1e6) return (n / 1e6).toFixed(1) + 'm';
     if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
     return String(n);
-  }
-
-  // Status timestamps arrive in both shapes: epoch milliseconds (account
-  // quota resets, account usage.lastUsed) and ISO strings (client lastUsed).
-  // Date.parse() only handles strings, so numbers must pass through as-is —
-  // feeding it a number silently yields NaN and the field just never renders.
-  function parseTs(v) {
-    if (v == null) return NaN;
-    if (typeof v === 'number') return v;
-    return Date.parse(v);
-  }
-
-  function fmtAgo(ts) {
-    var t = parseTs(ts);
-    if (isNaN(t)) return '';
-    var s = Math.max(0, Math.round((Date.now() - t) / 1000));
-    if (s < 60) return s + 's ago';
-    if (s < 3600) return Math.round(s / 60) + 'm ago';
-    if (s < 86400) return Math.round(s / 3600) + 'h ago';
-    return Math.round(s / 86400) + 'd ago';
   }
 
   function fmtIn(sec) {
@@ -4675,184 +5055,6 @@ ${SHARED_HELPERS}
     return box;
   }
 
-  function modelBadges(usage, into) {
-    recentModelLabels(usage).forEach(function (l) { into.appendChild(el('span', 'badge model', l)); });
-  }
-
-  function isCurrentAccount(a, s) {
-    return s.currentAccounts ? s.currentAccounts[a.provider] === a.name : a.name === s.currentAccount;
-  }
-
-  // One account on the quota page: who it is, its three quota columns, and
-  // the controls that act on it. Everything else the old card carried — why it
-  // is blocked, outside spend, the forecast, other model buckets — sits on a
-  // line under the columns, only when there is something to say.
-  function renderAccountRow(a, s, fable, probeEntry) {
-    var key = cardNoteKey(a);
-    var row = el('div', 'arow');
-    var who = el('div', 'who');
-    who.appendChild(el('div', 'name', a.name));
-    var badges = el('div', 'badges');
-    if (a.plan) badges.appendChild(el('span', 'badge plan', a.plan));
-    if (a.drainRank) badges.appendChild(el('span', 'badge drain', a.drainRank === 1 ? 'draining' : '#' + a.drainRank + ' in queue'));
-    // The first three are provider, type and priority: the section heading
-    // already names the provider, and the Accounts page carries the other two.
-    // "active" is the state every healthy row would wear, so it is left off.
-    // A Codex row says its resets under its controls instead, beside the
-    // button that spends them.
-    var resetsLeft = codexResetsLeft(a);
-    accountBadges(a, s.currentAccount, s.currentAccounts || null, null, s.switchThreshold, s.switchThresholds).slice(3).forEach(function (b) {
-      if (b.cls === 'active' || (resetsLeft != null && b.cls === 'meta resets')) return;
-      badges.appendChild(el('span', 'badge ' + b.cls, b.text));
-    });
-    modelBadges(a.usage, badges);
-    who.appendChild(badges);
-    var u = a.usage || {};
-    who.appendChild(el('div', 'usage', (u.totalRequests || 0) + ' req · ' + fmtNum(accountTokens(u)) + ' tok' + (u.lastUsed ? ' · last ' + fmtAgo(u.lastUsed) : '')));
-    row.appendChild(who);
-
-    var meters = accountMeters(a, fable);
-    meters.slots.forEach(function (m) { row.appendChild(meterEl(m)); });
-
-    var ctl = el('div', 'ctl');
-    // Zero-spend, like the fleet-wide probe on the Settings page, so a client
-    // key may use it too. Disabled while a probe of this account is in flight,
-    // whether this button or a fleet cycle started it.
-    if (canRefreshQuota(a, probeEntry)) {
-      var refresh = button('btn', probeEntry.status === 'running' ? 'Refreshing…' : 'Refresh quota', function () { doRefreshQuota(a, key, refresh); });
-      refresh.disabled = probeEntry.status === 'running';
-      ctl.appendChild(refresh);
-    }
-    if (!isCurrentAccount(a, s) && !a.disabled) {
-      var sw = button('btn', 'Switch to', function () { doSwitch(a.name, key, sw); });
-      ctl.appendChild(sw);
-    }
-    if (canRedeemReset(a, s.caller)) ctl.appendChild(resetButton(a, key));
-    if (resetsLeft != null) ctl.appendChild(el('div', 'resets' + (resetsLeft ? '' : ' none'), resetsLeftText(resetsLeft, codexResetExpiry(a))));
-    row.appendChild(ctl);
-
-    var x = el('div', 'rowx');
-    var said = 0;
-    var cn = cardNoteFor(cardNotes, key, Date.now());
-    if (cn) { x.appendChild(el('div', 'cardnote ' + cn.kind, cn.text)); said++; }
-    // A cordon is the badge's to say: the account still serves what is on it.
-    if (a.unavailable && a.unavailable !== 'cordoned') { x.appendChild(el('div', 'blocked', 'blocked: ' + (UNAVAILABLE_TEXT[a.unavailable] || a.unavailable))); said++; }
-    if (a.entitlementDenial) { x.appendChild(el('div', 'blocked', 'denied: ' + (a.entitlementDenial.detail || 'OAuth entitlement denied') + ' \u00b7 first ' + fmtAgo(a.entitlementDenial.since))); said++; }
-    if (meters.text) { x.appendChild(el('div', 'usage', meters.text)); said++; }
-    // Prepaid API credit (accounts[].credit): its bar is one of the meters,
-    // and this is the amount left with where the figure comes from, in the
-    // words the status command prints.
-    var creditLine = a.credit ? creditText(a.credit, Date.now()) : null;
-    if (creditLine) { x.appendChild(el('div', 'usage', 'credit: ' + creditLine)); said++; }
-    var q = a.quota || {};
-    // Spend on this account that did not come through the proxy (#475).
-    var outside = outsideSpendText(q.outsideSpend, s.outsideSpendHidePercent, q.planPeriod);
-    if (outside) { x.appendChild(el('div', 'usage', 'outside: ' + outside)); said++; }
-    var forecast = forecastText(q.forecast, Date.now(), q.planPeriod);
-    if (forecast) { x.appendChild(el('div', 'usage', 'forecast: ' + forecast)); said++; }
-    if (meters.extra.length) {
-      var open = !!expanded['row:' + key];
-      var names = meters.extra.map(function (m) { return m.label; }).join(', ');
-      x.appendChild(button('more', (open ? 'Hide ' : 'Show ') + names, function () {
-        expanded['row:' + key] = !open;
-        if (lastStatus) render(lastStatus);
-      }));
-      if (open) {
-        var grid = el('div', 'xmeters');
-        meters.extra.forEach(function (m) { grid.appendChild(meterEl(m)); });
-        x.appendChild(grid);
-      }
-      said++;
-    }
-    if (said) row.appendChild(x);
-    return row;
-  }
-
-  // Which account in a group holds its provider's cursor. Backends share the
-  // Claude provider's cursor, so a backend group has a current account only
-  // when that cursor is on one of its own.
-  function currentIn(s, group, members) {
-    var provider = group === 'codex' || group === 'grok' ? group : 'anthropic';
-    var name = s.currentAccounts ? s.currentAccounts[provider] : s.currentAccount;
-    return members.some(function (a) { return a.name === name; }) ? name : null;
-  }
-
-  function poolBlock(p, small) {
-    var box = el('div', small ? 'pool small' : 'pool');
-    box.appendChild(el('div', 'pl', p.label));
-    var v = el('div', 'v');
-    v.appendChild(el('span', '', p.count ? pctText(p.left) : '?'));
-    v.appendChild(el('small', '', p.count ? ' of ' + (p.count * 100) + '% left' : ' no reading yet'));
-    box.appendChild(v);
-    var seg = el('div', 'seg');
-    p.segments.forEach(function (sg) {
-      var cell = el('span');
-      cell.title = sg.name + ': ' + pctText(sg.left) + ' left';
-      var fill = el('i', sg.tone === 'warn' || sg.tone === 'bad' ? sg.tone : '');
-      fill.style.width = (sg.left * 100) + '%';
-      cell.appendChild(fill);
-      seg.appendChild(cell);
-    });
-    box.appendChild(seg);
-    var line = p.soonest ? 'soonest reset: ' + p.soonest.name + ' · ' + resetText(p.soonest.resetAt).replace('resets ', '') : '';
-    if (p.unknown) line += (line ? ' · ' : '') + p.unknown + ' without a reading';
-    if (line) box.appendChild(el('div', 'r', line));
-    return box;
-  }
-
-  // A provider's summary card: its headline column pooled across its accounts
-  // (Fable weekly for Claude, the weekly limit for Codex), and the rest behind
-  // Show, the way the rows put the less used buckets behind theirs. The
-  // adjacent session card uses the same display for just the five-hour pool.
-  function summaryCard(s, group, members, fable, session) {
-    var card = el('div', 'scard');
-    var head = el('div', 'k');
-    var title = el('span', '', groupLabel(group));
-    title.insertBefore(el('span', 'pdot ' + providerTone(group)), title.firstChild);
-    title.style.display = 'flex';
-    title.style.alignItems = 'center';
-    title.style.gap = '8px';
-    head.appendChild(title);
-    head.appendChild(el('span', '', members.length + (members.length === 1 ? ' account' : ' accounts')));
-    card.appendChild(head);
-    var order = session ? [1] : (group === 'codex' || group === 'grok' ? [2, 1] : [0, 1, 2]);
-    var pools = order.map(function (i) { return poolSummary(members, i, fable); }).filter(function (p) { return p.label; });
-    if (!pools.length) {
-      if (session) card.appendChild(poolBlock({ label: '5-hour limit', count: 0, segments: [] }, false));
-      else card.appendChild(el('div', 'r', 'no quota reading yet'));
-    } else {
-      card.appendChild(poolBlock(pools[0], false));
-      var rest = pools.slice(1);
-      if (rest.length) {
-        var k = 'card:' + group;
-        var open = !!expanded[k];
-        var line = el('div', 'r');
-        line.appendChild(el('span', '', rest.map(function (p) { return p.label + ' ' + (p.count ? pctText(p.left) + ' left' : '?'); }).join(' · ') + '  '));
-        line.appendChild(button('more', open ? 'Hide' : 'Show', function () {
-          expanded[k] = !open;
-          if (lastStatus) render(lastStatus);
-        }));
-        card.appendChild(line);
-        if (open) rest.forEach(function (p) { card.appendChild(poolBlock(p, true)); });
-      }
-    }
-    // The free resets the Codex accounts hold between them: what could be
-    // spent to clear a spent limit rather than wait it out.
-    var resets = !session && group === 'codex' ? codexResetsSummary(members) : null;
-    if (resets) card.appendChild(el('div', 'r', 'Resets left: ' + resets.left + ' across ' + resets.accounts + (resets.accounts === 1 ? ' account' : ' accounts')));
-    // Drain mode's queue, when the server reports one: the account being spent
-    // first and when it resets, so "why this account" reads off the card.
-    var provider = group === 'codex' || group === 'grok' ? group : 'anthropic';
-    var queue = !session && s.drainQueue && s.drainQueue[provider];
-    var head0 = queue && queue.length ? members.filter(function (a) { return a.name === queue[0]; })[0] : null;
-    if (head0) {
-      var weekly = accountMeters(head0, fable).slots[2];
-      var when = weekly ? resetText(weekly.resetAt) : '';
-      card.appendChild(el('div', 'drain', 'Draining: ' + head0.name + (when ? ' · ' + when : '')));
-    }
-    return card;
-  }
-
   // Dismissed reset-credit alerts, by event key (resetCreditAlerts). Kept in
   // the browser, so a dismissal holds across reloads; the newest are kept.
   var RESET_ALERTS_KEY = 'teamclaude-dashboard-reset-alerts';
@@ -4877,7 +5079,306 @@ ${SHARED_HELPERS}
     });
   }
 
+  // The Quota page's own view state, kept across polls and tab switches: the
+  // sort (one for the page, since a column means the same in every section),
+  // whether each section shows its exhausted accounts once the operator has
+  // chosen, and the controls a rebuild must hand keyboard focus back to. No
+  // prototype: a group named __proto__ would otherwise set one.
+  var quotaSort = null;
+  var quotaShown = Object.create(null);
+  var quotaControls = Object.create(null);
+
+  function fmt1(n) {
+    return (Math.round(n * 10) / 10).toFixed(1);
+  }
+
+  // The class a bar and its figure wear: only a low or spent window is coloured.
+  function quotaTone(cell) {
+    return cell.tone === 'warn' || cell.tone === 'bad' ? cell.tone : '';
+  }
+
+  function quotaPct(left) {
+    return left == null ? '?' : pctText(left);
+  }
+
+  // A control the page rebuilds on every poll, registered under a name so the
+  // rebuild can put focus back on it.
+  function quotaControl(id, node) {
+    node.setAttribute('data-q', id);
+    quotaControls[id] = node;
+    return node;
+  }
+
+  function quotaRender() {
+    if (lastStatus) render(lastStatus);
+  }
+
+  function quotaRefreshButton(row, cls) {
+    var b = button(cls, row.refreshing ? 'Refreshing…' : 'Refresh quota', function () { doRefreshQuota(row.account, row.key, b); });
+    b.disabled = row.refreshing;
+    return b;
+  }
+
+  function quotaSwitchButton(row, cls) {
+    var b = button(cls, 'Switch to', function () { doSwitch(row.name, row.key, b); });
+    b.title = 'Route new conversations to ' + row.name;
+    return b;
+  }
+
+  // What sits under a meter: when the window resets, when a spent one is back,
+  // or the meter's own note. The clock is the hover text.
+  function quotaResetText(cell) {
+    if (cell.reset.kind === 'note') return cell.reset.text;
+    if (cell.reset.kind === 'none') return '';
+    return (cell.reset.kind === 'back' ? 'back in ' : 'in ') + fmtUntil((cell.reset.at - Date.now()) / 1000);
+  }
+
+  function quotaCellEl(cell) {
+    var box = el('div');
+    box.setAttribute('role', 'cell');
+    if (!cell) { box.appendChild(el('div', 'q-none', '—')); return box; }
+    var m = el('div', 'q-mtr' + (quotaTone(cell) ? ' ' + quotaTone(cell) : ''));
+    m.title = cell.label + ': ' + (cell.left == null ? 'no reading' : pctText(cell.left) + ' left') + (cell.reset.at ? ', resets ' + fmtClock(cell.reset.at) : '');
+    m.appendChild(el('span', 'q-ml' + (cell.ownLabel ? ' own' : ''), cell.label));
+    m.appendChild(el('span', 'q-mp mono', quotaPct(cell.left)));
+    var bar = el('span', 'q-bar');
+    var fill = el('i', quotaTone(cell));
+    fill.style.width = (cell.left == null ? 0 : cell.left * 100) + '%';
+    bar.appendChild(fill);
+    m.appendChild(bar);
+    m.appendChild(el('span', 'q-mr mono', quotaResetText(cell)));
+    box.appendChild(m);
+    return box;
+  }
+
+  // The drawer's larger meter: the same reading with the clock spelled out.
+  function quotaBigMeter(cell) {
+    var box = el('div', 'q-bm' + (quotaTone(cell) ? ' ' + quotaTone(cell) : ''));
+    box.appendChild(el('div', 'q-bml', cell.label));
+    var p = el('div', 'q-bmp mono', quotaPct(cell.left));
+    p.appendChild(el('span', '', cell.left == null ? ' no reading yet' : ' left'));
+    box.appendChild(p);
+    var bar = el('span', 'q-bar');
+    var fill = el('i', quotaTone(cell));
+    fill.style.width = (cell.left == null ? 0 : cell.left * 100) + '%';
+    bar.appendChild(fill);
+    box.appendChild(bar);
+    var lines = [];
+    if (cell.reset.kind === 'note') lines.push(cell.reset.text);
+    else if (cell.reset.at) {
+      lines.push((cell.reset.kind === 'back' ? 'Back ' : 'Resets ') + fmtClock(cell.reset.at));
+      lines.push('in ' + fmtUntil((cell.reset.at - Date.now()) / 1000));
+    }
+    var r = el('div', 'q-bmr mono');
+    lines.forEach(function (t) { r.appendChild(el('span', '', t)); });
+    box.appendChild(r);
+    return box;
+  }
+
+  function quotaDrawerEl(row, s) {
+    var box = el('div', 'q-drawer');
+    box.setAttribute('role', 'row');
+    var inner = el('div', 'q-detail');
+    inner.setAttribute('role', 'cell');
+    var meters = el('div', 'q-dmeters');
+    row.cells.concat(row.extra).forEach(function (c) { if (c) meters.appendChild(quotaBigMeter(c)); });
+    inner.appendChild(meters);
+    if (row.facts.length) {
+      var dl = el('dl', 'q-facts');
+      row.facts.forEach(function (f) {
+        dl.appendChild(el('dt', '', f[0]));
+        dl.appendChild(el('dd', f[2], f[1]));
+      });
+      inner.appendChild(dl);
+    }
+    var act = el('div', 'q-dact');
+    row.drawerActions.forEach(function (name) {
+      act.appendChild(name === 'refresh' ? quotaRefreshButton(row, 'btn') : quotaSwitchButton(row, 'btn'));
+    });
+    act.appendChild(button('link', 'Manage on Accounts', function () { showPage('accounts'); }));
+    inner.appendChild(act);
+    box.appendChild(inner);
+    return box;
+  }
+
+  // Draws a row, and its drawer under it when it is open, into the table.
+  function quotaRowInto(table, row, section, s) {
+    var open = !!expanded['row:' + row.key];
+    var el0 = el('div', 'q-tr q-row' + (row.current ? ' is-current' : '') + (row.exhausted ? ' is-spent' : ''));
+    el0.setAttribute('role', 'row');
+    var who = el('div', 'q-acct');
+    who.setAttribute('role', 'cell');
+    var line = el('div', 'q-line');
+    var name = quotaControl('open:' + row.key, button('q-name mono', row.name, function () {
+      expanded['row:' + row.key] = !expanded['row:' + row.key];
+      quotaRender();
+    }));
+    name.setAttribute('aria-expanded', String(open));
+    name.title = row.name;
+    line.appendChild(name);
+    row.chips.forEach(function (c) {
+      var chip = el('span', 'q-chip ' + c.cls, c.text);
+      if (c.title) chip.title = c.title;
+      line.appendChild(chip);
+    });
+    who.appendChild(line);
+    var sub = el('div', 'q-sub' + (row.sub.tone ? ' ' + row.sub.tone : ''), row.sub.lead);
+    if (row.sub.text.length > row.sub.lead.length) sub.appendChild(el('span', 'q-more', row.sub.text.slice(row.sub.lead.length)));
+    if (row.exhausted && row.backAt != null) sub.appendChild(el('span', '', ' · back ' + fmtClock(row.backAt)));
+    if (row.sub.text) who.appendChild(sub);
+    var u = row.use;
+    who.appendChild(el('div', 'q-useinline mono', u.req + ' req · ' + fmtNum(u.tok) + ' tok' + (u.last != null ? ' · last ' + fmtAgo(u.last) : '')));
+    var cn = cardNoteFor(cardNotes, row.key, Date.now());
+    if (cn) who.appendChild(el('div', 'cardnote ' + cn.kind, cn.text));
+    el0.appendChild(who);
+
+    // An account with no reading in any column says so once, across all of
+    // them, rather than as a dash per column.
+    var span = Math.max(1, section.columns.length);
+    if (row.cells.every(function (c) { return c == null; })) {
+      var none = el('div', 'q-text', row.text || '—');
+      none.setAttribute('role', 'cell');
+      none.style.cssText = 'grid-column: span ' + span;
+      el0.appendChild(none);
+    } else row.cells.forEach(function (c) { el0.appendChild(quotaCellEl(c)); });
+
+    var use = el('div', 'q-use');
+    use.setAttribute('role', 'cell');
+    use.appendChild(el('div', 'mono', u.req + ' req · ' + fmtNum(u.tok) + ' tok'));
+    if (u.last != null) use.appendChild(el('div', '', 'last ' + fmtAgo(u.last)));
+    el0.appendChild(use);
+
+    var act = el('div', 'q-act');
+    act.setAttribute('role', 'cell');
+    row.actions.forEach(function (name) {
+      if (name === 'refresh') act.appendChild(quotaRefreshButton(row, 'btn'));
+      else if (name === 'switch') act.appendChild(quotaSwitchButton(row, 'btn'));
+      else act.appendChild(resetButton(row.account, row.key));
+    });
+    if (row.resetsLeft != null) act.appendChild(el('div', 'q-resets' + (row.resetsLeft ? '' : ' none'), resetsLeftText(row.resetsLeft, row.resetsExpiry)));
+    el0.appendChild(act);
+    table.appendChild(el0);
+    if (open) table.appendChild(quotaDrawerEl(row, s));
+  }
+
+  function quotaHeadEl(section, key, text, cls) {
+    var on = quotaSort && quotaSort.key === key;
+    var dir = on ? quotaSort.dir : 'none';
+    var cell = el('div', 'q-th' + (cls ? ' ' + cls : ''));
+    cell.setAttribute('role', 'columnheader');
+    cell.setAttribute('aria-sort', dir);
+    var b = quotaControl('sort:' + section.group + ':' + key, button('', text + (dir === 'descending' ? ' ↓' : dir === 'ascending' ? ' ↑' : ''), function () {
+      quotaSort = nextQuotaSort(quotaSort, key);
+      quotaRender();
+    }));
+    b.title = 'Sort by ' + text.toLowerCase();
+    cell.appendChild(b);
+    return cell;
+  }
+
+  // What a pool says about a column across the accounts that report it: the
+  // sum of what each has left, a picture of how it is spread, and how many
+  // are spent.
+  function quotaPoolEl(p) {
+    var box = el('div', 'q-pool');
+    box.appendChild(el('div', 'q-pl', p.label));
+    var fig = el('div', 'q-pf mono');
+    fig.title = p.count
+      ? 'What every account has left, added up: ' + fmt1(p.left) + ' is about ' + Math.round(p.left) + ' full accounts of ' + p.count + '.'
+      : 'No account reports this window yet.';
+    fig.appendChild(el('span', 'q-pfn', p.count ? fmt1(p.left) : '?'));
+    fig.appendChild(el('span', '', p.count ? ' / ' + p.count + ' left' : ' no reading yet'));
+    box.appendChild(fig);
+    // A histogram says something about twenty accounts and nothing about two.
+    if (p.count >= 5) {
+      var hist = el('div', 'q-hist');
+      hist.setAttribute('aria-hidden', 'true');
+      p.segments.slice().sort(function (x, y) { return y.left - x.left; }).forEach(function (sg) {
+        var tick = el('i', sg.tone === 'warn' || sg.tone === 'bad' ? sg.tone : '');
+        tick.style.height = Math.max(2, sg.left * 32) + 'px';
+        tick.title = sg.name + ': ' + pctText(sg.left) + ' left';
+        hist.appendChild(tick);
+      });
+      box.appendChild(hist);
+    } else {
+      var bar = el('span', 'q-bar q-poolbar');
+      var tone = p.count ? meterTone(1 - p.left / p.count) : 'unknown';
+      var fill = el('i', tone === 'warn' || tone === 'bad' ? tone : '');
+      fill.style.width = (p.count ? p.left / p.count * 100 : 0) + '%';
+      bar.appendChild(fill);
+      box.appendChild(bar);
+    }
+    var foot = p.spent ? p.spent + ' spent' + (p.nextBack != null ? ' · next back in ' + fmtUntil((p.nextBack - Date.now()) / 1000) : '') : 'none spent';
+    if (p.unknown) foot += ' · ' + p.unknown + ' without a reading';
+    box.appendChild(el('div', 'q-pn', foot));
+    return box;
+  }
+
+  function quotaSectionEl(section, s) {
+    var box = el('section', 'q-sec');
+    box.setAttribute('aria-label', section.label);
+    var head = el('header', 'q-head');
+    var h2 = el('h2');
+    h2.appendChild(el('span', 'pdot ' + section.tone));
+    h2.appendChild(el('span', '', section.label));
+    head.appendChild(h2);
+    head.appendChild(el('p', '', section.head));
+    box.appendChild(head);
+
+    var pools = el('div', 'q-pools');
+    pools.style.cssText = '--n:' + Math.max(1, section.pools.length);
+    if (!section.pools.length) pools.appendChild(el('div', 'q-pn', 'no quota reading yet'));
+    section.pools.forEach(function (p) { pools.appendChild(quotaPoolEl(p)); });
+    box.appendChild(pools);
+
+    var ex = section.exhausted;
+    var table = el('div', 'q-table');
+    table.setAttribute('role', 'table');
+    table.setAttribute('aria-label', section.label + ' accounts');
+    // The action column is as wide as its widest button: "Confirm reset" where a reset credit exists.
+    table.style.cssText = '--n:' + Math.max(1, section.columns.length) + ';--act:' + (section.wideActions ? '136px' : '96px');
+    if (section.rows.length || (ex.shown && ex.rows.length)) {
+      var thead = el('div', 'q-tr q-thead');
+      thead.setAttribute('role', 'row');
+      thead.appendChild(quotaHeadEl(section, 'name', 'Account'));
+      if (section.columns.length) section.columns.forEach(function (c) { thead.appendChild(quotaHeadEl(section, c.slot, c.label, 'num')); });
+      else {
+        var q = el('div', 'q-th', 'Quota');
+        q.setAttribute('role', 'columnheader');
+        thead.appendChild(q);
+      }
+      thead.appendChild(quotaHeadEl(section, 'use', 'Use', 'q-th-use'));
+      var actions = el('div', 'q-th');
+      actions.setAttribute('role', 'columnheader');
+      actions.appendChild(el('span', 'sr', 'Actions'));
+      thead.appendChild(actions);
+      table.appendChild(thead);
+    }
+    section.rows.forEach(function (r) { quotaRowInto(table, r, section, s); });
+    if (ex.count) {
+      var fold = el('div', 'q-fold');
+      var text = ex.count + ' exhausted';
+      if (ex.nextBackAt != null) text += ' · next back in ' + fmtUntil((ex.nextBackAt - Date.now()) / 1000);
+      if (ex.count > 1 && ex.lastBackAt != null) text += ' · all back by ' + fmtClock(ex.lastBackAt);
+      fold.appendChild(el('span', '', text));
+      var toggle = quotaControl('fold:' + section.group, button('btn', ex.shown ? 'Hide exhausted' : 'Show ' + ex.count + ' exhausted', function () {
+        quotaShown[section.group] = !ex.shown;
+        quotaRender();
+      }));
+      toggle.setAttribute('aria-expanded', String(ex.shown));
+      fold.appendChild(toggle);
+      table.appendChild(fold);
+      if (ex.shown) ex.rows.forEach(function (r) { quotaRowInto(table, r, section, s); });
+    }
+    box.appendChild(table);
+    return box;
+  }
+
   function renderQuota(s) {
+    // A rebuild takes the focused control with it; the one that had focus is
+    // found again by its name once the new ones are drawn.
+    var had = document.activeElement && document.activeElement.getAttribute ? document.activeElement.getAttribute('data-q') : null;
+    quotaControls = Object.create(null);
     var accounts = s.accounts || [];
     var tabs = providerTabs(accounts);
     if (!tabs.some(function (t) { return t.key === currentTab; })) currentTab = 'all';
@@ -4894,23 +5395,7 @@ ${SHARED_HELPERS}
     });
     var fable = fableLabel(accounts);
     var groups = tabs.slice(1).map(function (t) { return t.key; }).filter(function (g) { return currentTab === 'all' || g === currentTab; });
-    var at = Date.now();
-    var selected = accounts.filter(function (a) { return currentTab === 'all' || accountGroup(a) === currentTab; });
-    var hidden = selected.filter(function (a) { return accountQuotaExhausted(a, at); }).length;
-    var visibility = document.getElementById('quotaVisibility');
-    visibility.textContent = '';
-    if (hidden || showAllAccounts) {
-      visibility.appendChild(el('span', 'hint', hidden + ' exhausted account' + (hidden === 1 ? '' : 's') + (showAllAccounts ? ' shown' : ' hidden')));
-      var toggle = button('btn', showAllAccounts ? 'Hide exhausted' : 'Show all', function () {
-        showAllAccounts = !showAllAccounts;
-        if (lastStatus) render(lastStatus);
-      });
-      toggle.setAttribute('aria-pressed', String(showAllAccounts));
-      visibility.appendChild(toggle);
-    }
     renderResetAlerts(accounts);
-    var cards = document.getElementById('summaryCards');
-    cards.textContent = '';
     var acc = document.getElementById('accounts');
     acc.textContent = '';
     if (!accounts.length) {
@@ -4918,33 +5403,18 @@ ${SHARED_HELPERS}
       return;
     }
     var probeAccounts = (s.probe || {}).accounts || [];
+    var ctx = { status: s, fable: fable, now: Date.now(), caller: s.caller, sort: quotaSort, showExhausted: quotaShown };
     groups.forEach(function (g) {
-      var members = [];
-      accounts.forEach(function (a, i) { if (accountGroup(a) === g) members.push({ a: a, i: i }); });
-      var list = members.map(function (m) { return m.a; });
-      if (g === 'anthropic' || g === 'codex') {
-        var pair = el('div', 'summary-pair');
-        pair.appendChild(summaryCard(s, g, list, fable));
-        pair.appendChild(summaryCard(s, g, list, fable, true));
-        cards.appendChild(pair);
-      } else cards.appendChild(summaryCard(s, g, list, fable));
-      var head = el('div', 'sechead');
-      head.appendChild(groupHeading(g, groupLabel(g)));
-      var visible = members.filter(function (m) { return showAllAccounts || !accountQuotaExhausted(m.a, at); });
-      head.appendChild(el('span', 'count', visible.length + ' of ' + members.length));
-      var cur = currentIn(s, g, list);
-      if (cur) head.appendChild(el('span', 'tag', 'current: ' + cur));
-      acc.appendChild(head);
-      var rows = el('div', 'rows ' + providerTone(g));
-      if (!visible.length) rows.appendChild(el('div', 'empty', 'All accounts in this group have an exhausted limit. Use Show all to see them.'));
-      visible.forEach(function (m) {
+      var entries = [];
+      accounts.forEach(function (a, i) {
+        if (accountGroup(a) !== g) return;
         // The probe's list is the fleet in the same order; the name check keeps a
         // payload that ever differs from pairing a row with another account's entry.
-        var pe = probeAccounts[m.i] && probeAccounts[m.i].name === m.a.name ? probeAccounts[m.i] : null;
-        rows.appendChild(renderAccountRow(m.a, s, fable, pe));
+        entries.push({ account: a, probe: probeAccounts[i] && probeAccounts[i].name === a.name ? probeAccounts[i] : null });
       });
-      acc.appendChild(rows);
+      acc.appendChild(quotaSectionEl(quotaSection(g, entries, ctx), s));
     });
+    if (typeof had === 'string' && quotaControls[had]) quotaControls[had].focus();
   }
 
   var GROUP_BLURB = {
@@ -4952,14 +5422,6 @@ ${SHARED_HELPERS}
     codex: 'ChatGPT sign-ins (Plus, Pro, Business). The Codex CLI uses these.',
     grok: 'xAI sign-ins (SuperGrok, X subscriptions). Grok Build uses these.',
   };
-
-  // The heading over one provider's accounts, wherever they are listed.
-  function groupHeading(group, text) {
-    var h = el('h2');
-    h.appendChild(el('span', 'pdot ' + providerTone(group)));
-    h.appendChild(el('span', '', text));
-    return h;
-  }
 
   // The search box is in the page's markup rather than rebuilt, so a poll
   // never takes the text or the cursor from under someone typing.

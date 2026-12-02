@@ -18,6 +18,7 @@ import {
   meterTone, quotaMeter, exhaustedMeter, fableLabel, accountMeters, accountQuotaExhausted, poolSummary, accountGroup, groupLabel, providerTabs,
   fmtUntil, accountState, overviewFleet, overviewHeadline, restingText, trafficScale, wavePath, requestStrip,
   ACCOUNT_STATES, accountStatusText, accountFilter, accountCard,
+  isCurrentAccount, quotaCell, quotaRow, quotaSection, nextQuotaSort, fmtAgo,
   LOG_KINDS, mergeLogEvents, filterLogEvents, logEventFailed, logStatusChip, logSearchMatch, logTime, logRow, logEventClient, logEventTone,
   logReading, logCountText,
   providerTone, needsSignIn, fileSignInHint, isLoopbackHost, signInRequest, signInPlan, signInStatusOutcome, removeRequest, removeOutcome,
@@ -242,6 +243,308 @@ test('the five-hour pool uses session readings and resets independently of weekl
   ]);
   assert.deepEqual(pool.soonest, { name: 'b', resetAt: now + 3600000 });
   assert.equal(pool.unknown, 1);
+});
+
+test('a pool counts the windows that are spent and says when the first is back', () => {
+  const now = Date.now();
+  const pool = poolSummary([
+    { name: 'a', quota: { unified7d: 1, unified7dReset: now + 9_000 } },
+    { name: 'b', quota: { unified7d: 1, unified7dReset: now + 4_000 } },
+    // Spent, but no reset on record: counted, and no time to give.
+    { name: 'c', quota: { unified7d: 1 } },
+    // A reading past its reset describes nothing, so it is not spent.
+    { name: 'd', quota: { unified7d: 1, unified7dReset: now - 1 } },
+    { name: 'e', quota: { unified7d: 0.5, unified7dReset: now + 1_000 } },
+    { name: 'off', disabled: true, quota: { unified7d: 1, unified7dReset: now + 100 } },
+  ], 2, 'Fable', now);
+  assert.equal(pool.spent, 3);
+  assert.equal(pool.nextBack, now + 4_000);
+  const none = poolSummary([{ name: 'a', quota: { unified7d: 0.2 } }], 2, 'Fable', now);
+  assert.equal(none.spent, 0);
+  assert.equal(none.nextBack, null);
+});
+
+test('isCurrentAccount follows the provider cursor, or the single one of an older server', () => {
+  assert.equal(isCurrentAccount({ name: 'a', provider: 'codex' }, { currentAccounts: { codex: 'a', anthropic: 'b' } }), true);
+  assert.equal(isCurrentAccount({ name: 'a', provider: 'anthropic' }, { currentAccounts: { codex: 'a', anthropic: 'b' } }), false);
+  assert.equal(isCurrentAccount({ name: 'a' }, { currentAccount: 'a' }), true);
+  assert.equal(isCurrentAccount({ name: 'a' }, {}), false);
+});
+
+test('fmtAgo reads epoch milliseconds and ISO strings against a given now', () => {
+  const now = Date.now();
+  assert.equal(fmtAgo(now - 30_000, now), '30s ago');
+  assert.equal(fmtAgo(new Date(now - 5 * 60_000).toISOString(), now), '5m ago');
+  assert.equal(fmtAgo(now - 3 * 3600_000, now), '3h ago');
+  assert.equal(fmtAgo('not a time', now), '');
+});
+
+test('quotaCell says what sits under a meter: its note, when it resets, or when a spent one is back', () => {
+  const now = Date.now();
+  const open = quotaCell(quotaMeter('5-hour limit', 0.25, now + 41 * 60_000), '5-hour limit', now);
+  assert.deepEqual([open.left, open.exhausted, open.ownLabel, open.reset], [0.75, false, null, { kind: 'in', at: now + 41 * 60_000, text: null }]);
+  const spent = quotaCell(quotaMeter('7-day limit', 1, now + 3600_000), '7-day limit', now);
+  assert.deepEqual([spent.exhausted, spent.reset.kind], [true, 'back']);
+  const noted = quotaMeter('5-hour limit', 1, null);
+  noted.note = 'Weekly limit empty';
+  assert.deepEqual(quotaCell(noted, '5-hour limit', now).reset, { kind: 'note', at: null, text: 'Weekly limit empty' });
+  // A reset already past is not a time to wait for.
+  assert.equal(quotaCell(quotaMeter('7-day limit', 0.5, now - 1), '7-day limit', now).reset.kind, 'none');
+  // A reading the window has not given is neither full nor spent.
+  const unknown = quotaCell(quotaMeter('5-hour limit', null, null), '5-hour limit', now);
+  assert.deepEqual([unknown.left, unknown.exhausted, unknown.tone], [null, false, 'unknown']);
+  // Under a column that pools other windows, the cell names its own.
+  assert.equal(quotaCell(quotaMeter('Tokens', 0.5, null), 'Plan allowance', now).ownLabel, 'Tokens');
+});
+
+// One quota object as the proxy reports it: the used share and the reset of
+// each window. An account is spent when a window reads fully used.
+const ledgerQuota = (/** @type {number} */ now, /** @type {Record<string, number>} */ used) => ({
+  unified5h: used.h5, unified5hReset: now + 41 * 60_000,
+  unified7d: used.d7, unified7dReset: now + 80 * 3600_000,
+  ...('fable' in used ? { unified7dFable: used.fable, unified7dFableReset: now + 80 * 3600_000 } : {}),
+});
+
+test('quotaSection names its columns: five-hour, seven-day, then the model weekly; Codex has no model column', () => {
+  const now = Date.now();
+  const claude = quotaSection('anthropic', [
+    { account: { name: 'a', provider: 'anthropic', quota: ledgerQuota(now, { h5: 0.1, d7: 0.2, fable: 0.3 }) } },
+    { account: { name: 'b', provider: 'anthropic', quota: ledgerQuota(now, { h5: 0.1, d7: 0.2 }) } },
+  ], { status: {}, fable: 'Fable 5.2', now });
+  assert.deepEqual(claude.columns, [{ slot: 1, label: '5-hour limit' }, { slot: 2, label: '7-day limit' }, { slot: 0, label: '7-day Fable 5.2' }]);
+  assert.deepEqual(claude.pools.map(p => p.label), ['5-hour limit', '7-day limit', '7-day Fable 5.2']);
+  assert.deepEqual(claude.rows[1].cells.map(c => c && c.label), ['5-hour limit', '7-day limit', null], 'an account with no Fable bucket has a gap, not a shifted column');
+  const codex = quotaSection('codex', [{ account: { name: 'x', provider: 'codex', quota: ledgerQuota(now, { h5: 0.5, d7: 0.5 }) } }], { status: {}, fable: 'Fable 5.2', now });
+  assert.deepEqual(codex.columns.map(c => c.slot), [1, 2]);
+});
+
+test('quotaSection of a backend or a token budget has the one column it reads, from slot 0', () => {
+  const now = Date.now();
+  const tokens = quotaSection('backend:example.test', [
+    { account: { name: 'k', backend: 'example.test', quota: { tokensLimit: 100, tokensRemaining: 40 } } },
+  ], { status: {}, now });
+  assert.deepEqual(tokens.columns, [{ slot: 0, label: 'Tokens' }]);
+  const backend = quotaSection('backend:example.test', [
+    { account: { name: 'k', backend: 'example.test', quota: { backend: { utilization: 0.4, windows: { fiveHour: { utilization: 0.2, resetAt: now + 1000 }, weekly: { utilization: 0.4, resetAt: now + 2000 } } } } } },
+  ], { status: {}, now });
+  assert.deepEqual(backend.columns.map(c => [c.slot, c.label]), [[0, 'Session'], [1, 'Weekly']]);
+  // Nothing to read at all: no column, and the row says so in words.
+  const bare = quotaSection('codex', [{ account: { name: 'x', provider: 'codex', quota: {} } }], { status: {}, now });
+  assert.deepEqual([bare.columns, bare.pools], [[], []]);
+  assert.match(bare.rows[0].text, /quota unknown/);
+});
+
+test('quotaSection of a mixed group takes a neutral column label and lets each cell name its own window', () => {
+  const now = Date.now();
+  const mixed = quotaSection('grok', [
+    { account: { name: 'weekly', provider: 'grok', quota: { unified7d: 0.2, unified7dReset: now + 1000 } } },
+    { account: { name: 'monthly', provider: 'grok', quota: { unified7d: 0.4, unified7dReset: now + 1000, planPeriod: 'monthly' } } },
+  ], { status: {}, now });
+  assert.deepEqual(mixed.columns, [{ slot: 2, label: 'Plan allowance' }]);
+  assert.equal(mixed.pools[0].label, 'Plan allowance');
+  assert.deepEqual(mixed.rows.map(r => r.cells[0].ownLabel), ['7-day limit', 'Monthly limit']);
+  // Only the disabled account reports a window: the column still has a name.
+  const off = quotaSection('grok', [{ account: { name: 'off', provider: 'grok', disabled: true, quota: { unified7d: 0.4 } } }], { status: {}, now });
+  assert.equal(off.columns[0].label, '7-day limit');
+});
+
+test('quotaRow splits the loud badges from the quiet ones, and drops the reset-credit badge a Codex row says elsewhere', () => {
+  const now = Date.now();
+  const status = { currentAccounts: { anthropic: 'a' }, switchThreshold: 0.98 };
+  const row = quotaRow({
+    name: 'a', provider: 'anthropic', type: 'oauth', status: 'active', plan: 'Max 20x', cordoned: true, sessions: 2, knownSessions: 5, drainRank: 2,
+    allowExtraUsage: true, routing: 'proxy.test:8080', switchThreshold: 0.8, entitlementDenial: { count: 3, since: now - 60_000, detail: 'org says no' },
+    quota: ledgerQuota(now, { h5: 0.1, d7: 0.1 }),
+  }, { status, now });
+  assert.deepEqual(row.chips.map(c => c.cls), ['current', 'cordoned', 'throttled', 'drain']);
+  assert.deepEqual(row.chips.map(c => c.text), ['current', 'cordoned', 'OAuth denied ×3', '#2 in queue']);
+  assert.equal(row.chips[1].title, UNAVAILABLE_TEXT.cordoned);
+  assert.deepEqual(row.quiet.map(c => c.cls), ['sessions', 'sessions known', 'meta threshold', 'extra-usage', 'meta routing']);
+  assert.equal(row.current, true);
+  assert.equal(quotaRow({ name: 'a', provider: 'anthropic', drainRank: 1, quota: {} }, { status: {}, now }).chips.at(-1).text, 'draining');
+  // "active" is the state every healthy row wears, so it says nothing.
+  assert.deepEqual(quotaRow({ name: 'b', provider: 'anthropic', status: 'active', quota: {} }, { status: {}, now }).chips, []);
+  assert.deepEqual(quotaRow({ name: 'b', provider: 'anthropic', disabled: true, quota: {} }, { status: {}, now }).chips.map(c => c.cls), ['disabled']);
+  assert.deepEqual(quotaRow({ name: 'b', provider: 'anthropic', onExtraUsage: true, quota: {} }, { status: {}, now }).chips.map(c => c.cls), ['extra-usage billing']);
+
+  const credits = { resetCredits: { available: 2, seenAt: now } };
+  const codex = quotaRow({ name: 'cx', provider: 'codex', status: 'active', quota: credits }, { status: {}, now });
+  assert.deepEqual(codex.quiet.map(c => c.cls), [], 'the credits are the action cell\'s to say');
+  assert.equal(codex.resetsLeft, 2);
+  // Claude's banked resets are not a Codex reading, so their badge stays.
+  const claude = quotaRow({ name: 'c', provider: 'anthropic', status: 'active', quota: { resetCredits: { available: 1, seenAt: now, expiresAt: now + 86_400_000 } } }, { status: {}, now });
+  assert.deepEqual(claude.quiet.map(c => c.cls), ['meta resets']);
+  assert.equal(claude.resetsLeft, null);
+});
+
+test('quotaRow marks the current account for an older server that reports one cursor', () => {
+  const now = Date.now();
+  const row = quotaRow({ name: 'a', provider: 'anthropic', status: 'active', quota: {} }, { status: { currentAccount: 'a' }, now });
+  assert.equal(row.current, true);
+  assert.deepEqual(row.chips.map(c => c.cls), ['current'], 'the chip agrees with the row');
+});
+
+test('quotaRow\'s line under the name says why an account is blocked, that it is spent, or its plan and models', () => {
+  const now = Date.now();
+  const plain = quotaRow({ name: 'a', provider: 'anthropic', plan: 'Max 5x', usage: { recentModels: { 'claude-opus-5-5': now - 1000 } }, quota: ledgerQuota(now, { h5: 0.1, d7: 0.1 }) }, { status: {}, now });
+  assert.deepEqual(plain.sub, { tone: '', text: 'Max 5x · Opus 5.5', lead: 'Max 5x' });
+  assert.equal(quotaRow({ name: 'a', provider: 'anthropic', quota: {} }, { status: {}, now }).sub.text, '');
+
+  const blocked = quotaRow({ name: 'b', provider: 'anthropic', unavailable: 'error', quota: ledgerQuota(now, { h5: 0.1, d7: 0.1 }) }, { status: {}, now });
+  assert.deepEqual([blocked.sub.tone, blocked.sub.text], ['bad', 'blocked: account error (see logs)']);
+  assert.deepEqual(blocked.facts[0], ['Blocked', 'account error (see logs)', 'bad']);
+  // A cordon is the chip's to say: the account still serves what is on it.
+  const cordoned = quotaRow({ name: 'c', provider: 'anthropic', plan: 'Pro', cordoned: true, unavailable: 'cordoned', quota: ledgerQuota(now, { h5: 0.1, d7: 0.1 }) }, { status: {}, now });
+  assert.equal(cordoned.sub.text, 'Pro');
+  assert.equal(cordoned.facts.some(f => f[0] === 'Blocked'), false);
+  const denied = quotaRow({ name: 'd', provider: 'anthropic', entitlementDenial: { count: 1, since: now - 120_000, detail: 'org says no' }, quota: ledgerQuota(now, { h5: 0.1, d7: 0.1 }) }, { status: {}, now });
+  assert.deepEqual([denied.sub.tone, denied.sub.text], ['bad', 'denied: org says no · first 2m ago']);
+
+  // Out of quota, and marked unavailable for it: the spent window and when it is back say more.
+  const spent = quotaRow({ name: 'e', provider: 'anthropic', unavailable: 'quota', quota: ledgerQuota(now, { h5: 1, d7: 0.1 }) }, { status: {}, now });
+  assert.deepEqual([spent.exhausted, spent.sub.tone, spent.sub.text, spent.backLabel, spent.backAt], [true, '', '5-hour limit spent', '5-hour limit', now + 41 * 60_000]);
+  assert.deepEqual(spent.facts[0], ['Blocked', 'local switch threshold reached', 'bad'], 'the reason is still in the drawer');
+  // A rate-limit hold is not the spent window's doing, so it keeps the line.
+  assert.equal(quotaRow({ name: 'f', provider: 'anthropic', unavailable: 'throttled', quota: ledgerQuota(now, { h5: 1, d7: 0.1 }) }, { status: {}, now }).sub.text, 'blocked: upstream 429 hold');
+});
+
+test('quotaRow is back when the latest spent window resets, and names that window', () => {
+  const now = Date.now();
+  const both = quotaRow({ name: 'a', provider: 'anthropic', quota: { unified5h: 1, unified5hReset: now + 3600_000, unified7d: 1, unified7dReset: now + 50 * 3600_000 } }, { status: {}, now });
+  assert.deepEqual([both.backAt, both.backLabel, both.sub.text], [now + 50 * 3600_000, '7-day limit', '7-day limit spent']);
+  // A weekly limit that is empty makes the five-hour window unusable too, and the row says which one is the wait.
+  const weekly = quotaRow({ name: 'b', provider: 'anthropic', quota: { unified5h: 0.1, unified5hReset: now + 3600_000, unified7d: 1, unified7dReset: now + 9 * 3600_000 } }, { status: {}, now, columns: [1, 2, 0] });
+  assert.deepEqual([weekly.exhausted, weekly.backLabel, weekly.cells[0].reset.text], [true, '7-day limit', 'Weekly limit empty']);
+  // Spent with no reset on record: exhausted, with no time to give.
+  const unknown = quotaRow({ name: 'c', provider: 'anthropic', quota: { unified7d: 1 } }, { status: {}, now });
+  assert.deepEqual([unknown.exhausted, unknown.backAt, unknown.backLabel, unknown.sub.text], [true, null, null, '7-day limit spent']);
+  const open = quotaRow({ name: 'd', provider: 'anthropic', quota: ledgerQuota(now, { h5: 0.1, d7: 0.1 }) }, { status: {}, now });
+  assert.deepEqual([open.exhausted, open.backAt, open.backLabel], [false, null, null]);
+});
+
+test('quotaRow offers Switch, Refresh and Reset where they apply, on the row or in the drawer', () => {
+  const now = Date.now();
+  const probe = { name: 'x', status: 'never' };
+  const status = { currentAccounts: { anthropic: 'cur', codex: 'cx-cur' } };
+  /** @param {any} account @param {any} [extra] */
+  const actions = (account, extra = {}) => {
+    const r = quotaRow(account, { status, now, probe, caller: null, ...extra });
+    return [r.actions, r.drawerActions];
+  };
+  const healthy = { provider: 'anthropic', quota: ledgerQuota(now, { h5: 0.1, d7: 0.1 }) };
+  assert.deepEqual(actions({ name: 'cur', ...healthy }), [[], ['refresh']], 'the current account has nothing to switch to, and its refresh is a drawer matter');
+  assert.deepEqual(actions({ name: 'other', ...healthy }), [['switch'], ['refresh']]);
+  assert.deepEqual(actions({ name: 'off', disabled: true, ...healthy }), [[], []], 'a disabled account takes neither; the probe skips it');
+  assert.deepEqual(actions({ name: 'spent', provider: 'anthropic', quota: ledgerQuota(now, { h5: 1, d7: 0.1 }) }), [[], ['refresh', 'switch']], 'a spent account cannot take a conversation, so Switch is for the drawer');
+  assert.deepEqual(actions({ name: 'other', ...healthy }, { probe: null }), [['switch'], []], 'no probe entry, no refresh');
+  assert.deepEqual(actions({ name: 'other', ...healthy }, { probe: { status: 'not-applicable' } }), [['switch'], []]);
+  // No reading at all: the row's own text tells the user to refresh, so the button sits there.
+  assert.deepEqual(actions({ name: 'other', provider: 'anthropic', quota: {} }), [['refresh', 'switch'], []]);
+  assert.deepEqual(actions({ name: 'other', provider: 'anthropic', quota: {} }, { probe: null }), [['switch'], []]);
+  assert.equal(quotaRow({ name: 'o', provider: 'anthropic', quota: {} }, { status, now, probe: { status: 'running' } }).refreshing, true);
+  // A spent Codex account with a reset credit: Reset is on the row, whoever the current account is.
+  const credit = { name: 'cx', provider: 'codex', quota: { ...ledgerQuota(now, { h5: 1, d7: 0.1 }), resetCredits: { available: 1, seenAt: now } } };
+  assert.deepEqual(actions(credit), [['reset'], ['refresh', 'switch']]);
+  assert.deepEqual(actions(credit, { caller: { client: 'laptop', refused: ['/teamclaude/reset-credits/redeem'] } }), [[], ['refresh', 'switch']], 'a key the server would refuse is not offered it');
+  const held = quotaRow(credit, { status, now, probe, caller: null });
+  assert.deepEqual([held.resetsLeft, held.resetsExpiry], [1, null]);
+  assert.deepEqual(actions({ ...credit, name: 'cx-cur' }, { status: { currentAccounts: { codex: 'cx-cur' } } }), [['reset'], ['refresh']]);
+});
+
+test('quotaRow lists the facts a drawer has room for, and the use line', () => {
+  const now = Date.now();
+  const row = quotaRow({
+    name: 'a', provider: 'anthropic', status: 'active', sessions: 1, knownSessions: 4, allowExtraUsage: true, switchThreshold: 0.9, routing: 'p.test:1',
+    usage: { totalRequests: 481, totalInputTokens: 70, totalOutputTokens: 30, lastUsed: now - 60_000, recentModels: { 'claude-opus-5-5': now - 1000 } },
+    quota: { ...ledgerQuota(now, { h5: 0.1, d7: 0.1 }), outsideSpend: { unified7d: { share: 0.4, state: 'measured', since: null } }, forecast: { unified7d: { ratePerHour: 0.1, threshold: 0.98, reachesThresholdAt: now + 3600_000, resetAt: now + 80 * 3600_000 } } },
+  }, { status: { outsideSpendHidePercent: 5, switchThreshold: 0.98 }, now });
+  const labels = row.facts.map(f => f[0]);
+  assert.deepEqual(labels, ['Outside use', 'Forecast', 'Conversations', 'Recent models', 'Switch threshold', 'Extra usage', 'Routing']);
+  assert.deepEqual(row.facts.find(f => f[0] === 'Conversations'), ['Conversations', '1 recent · 4 known', '']);
+  assert.equal(row.facts.find(f => f[0] === 'Forecast')[2], 'warn');
+  assert.deepEqual(row.use, { req: 481, tok: 100, last: now - 60_000 });
+
+  const credit = quotaRow({ name: 'k', backend: 'example.test', status: 'active', credit: { currency: 'USD', exponent: 2, amountMinor: 1000, remainingMinor: 400, usedFraction: 0.6, cycleEnd: now + 1000 }, quota: { backend: { text: 'balance $4.00' } } }, { status: {}, now });
+  assert.deepEqual(credit.facts.map(f => f[0]), ['Reading', 'Credit']);
+  assert.equal(credit.facts[0][1], 'Quota: balance $4.00', 'backendQuotaRows words it');
+  assert.deepEqual(quotaRow({ name: 'n', provider: 'anthropic' }, { status: {}, now }).use, { req: 0, tok: 0, last: null });
+  // A bucket beyond the three columns rides in `extra`, for the drawer's meters.
+  const extra = quotaRow({ name: 's', provider: 'anthropic', quota: { ...ledgerQuota(now, { h5: 0.1, d7: 0.1 }), unified7dSonnet: 0.5, unified7dSonnetReset: now + 1000 } }, { status: {}, now });
+  assert.deepEqual(extra.extra.map(c => c.label), ['7-day Sonnet']);
+});
+
+test('quotaSection folds a big section\'s spent accounts and shows a small one\'s, until the operator chooses', () => {
+  const now = Date.now();
+  const spent = (/** @type {string} */ n) => ({ account: { name: n, provider: 'anthropic', quota: ledgerQuota(now, { h5: 1, d7: 0.1 }) } });
+  const live = (/** @type {string} */ n) => ({ account: { name: n, provider: 'anthropic', quota: ledgerQuota(now, { h5: 0.1, d7: 0.1 }) } });
+  const small = quotaSection('anthropic', [live('a'), spent('b'), spent('c')], { status: {}, now });
+  assert.deepEqual([small.exhausted.shown, small.exhausted.count, small.rows.map(r => r.name)], [true, 2, ['a']]);
+  const big = quotaSection('anthropic', [live('a'), live('b'), spent('c'), spent('d')], { status: {}, now });
+  assert.equal(big.exhausted.shown, false);
+  assert.equal(quotaSection('anthropic', [live('a'), live('b'), spent('c'), spent('d')], { status: {}, now, showExhausted: { anthropic: true } }).exhausted.shown, true);
+  assert.equal(quotaSection('anthropic', [live('a'), spent('b')], { status: {}, now, showExhausted: { anthropic: false } }).exhausted.shown, false);
+  // Another section's choice is not this one's.
+  assert.equal(quotaSection('anthropic', [live('a'), live('b'), spent('c'), spent('d')], { status: {}, now, showExhausted: { codex: true } }).exhausted.shown, false);
+  assert.deepEqual(quotaSection('anthropic', [live('a')], { status: {}, now }).exhausted, { rows: [], count: 0, nextBackAt: null, lastBackAt: null, shown: true });
+});
+
+test('quotaSection puts the spent accounts soonest back first, unknown last, and says when the first and last are back', () => {
+  const now = Date.now();
+  const spent = (/** @type {string} */ n, /** @type {number|null} */ back) => ({ account: { name: n, provider: 'anthropic', quota: { unified5h: 1, ...(back == null ? {} : { unified5hReset: now + back }), unified7d: 0.1 } } });
+  const section = quotaSection('anthropic', [spent('late', 9_000), spent('unknown', null), spent('soon', 2_000), spent('mid', 5_000)], { status: {}, now });
+  assert.deepEqual(section.exhausted.rows.map(r => r.name), ['soon', 'mid', 'late', 'unknown']);
+  assert.deepEqual([section.exhausted.nextBackAt, section.exhausted.lastBackAt], [now + 2_000, now + 9_000]);
+  assert.deepEqual(section.rows, []);
+  const unknownOnly = quotaSection('anthropic', [spent('unknown', null)], { status: {}, now });
+  assert.deepEqual([unknownOnly.exhausted.count, unknownOnly.exhausted.nextBackAt, unknownOnly.exhausted.lastBackAt], [1, null, null]);
+});
+
+test('quotaSection sorts the live rows by name, use or a window, nulls last, and leaves the config order otherwise', () => {
+  const now = Date.now();
+  const acct = (/** @type {string} */ n, /** @type {number|null} */ h5, /** @type {number} */ tokens) => ({
+    account: { name: n, provider: 'anthropic', usage: { totalInputTokens: tokens }, quota: h5 == null ? {} : ledgerQuota(now, { h5, d7: 0.5 }) },
+  });
+  const entries = [acct('Bravo', 0.5, 20), acct('alpha', 0.1, 30), acct('Charlie', null, 10), acct('delta', 0.9, 40), acct('echo', 1, 50)];
+  /** @param {any} sort */
+  const order = sort => quotaSection('anthropic', entries, { status: {}, now, sort }).rows.map(r => r.name);
+  assert.deepEqual(order(null), ['Bravo', 'alpha', 'Charlie', 'delta']);
+  assert.deepEqual(order({ key: 'name', dir: 'ascending' }), ['alpha', 'Bravo', 'Charlie', 'delta'], 'names ignore case');
+  assert.deepEqual(order({ key: 'name', dir: 'descending' }), ['delta', 'Charlie', 'Bravo', 'alpha']);
+  assert.deepEqual(order({ key: 'use', dir: 'descending' }), ['delta', 'alpha', 'Bravo', 'Charlie']);
+  assert.deepEqual(order({ key: 1, dir: 'descending' }), ['alpha', 'Bravo', 'delta', 'Charlie'], 'most left first, no reading last');
+  assert.deepEqual(order({ key: 1, dir: 'ascending' }), ['delta', 'Bravo', 'alpha', 'Charlie'], 'no reading last either way');
+  assert.deepEqual(order({ key: 0, dir: 'descending' }), ['Bravo', 'alpha', 'Charlie', 'delta'], 'a window the section has no column for leaves the order alone');
+  assert.deepEqual(entries.map(e => e.account.name), ['Bravo', 'alpha', 'Charlie', 'delta', 'echo'], 'the input is not reordered');
+});
+
+test('quotaSection\'s head is one string: how many accounts serve, who is current, resets held and the drain queue', () => {
+  const now = Date.now();
+  const status = { currentAccounts: { codex: 'cx1' }, drainQueue: { codex: ['cx2', 'cx1'] } };
+  const entries = ['cx1', 'cx2', 'cx3'].map(n => ({
+    account: { name: n, provider: 'codex', ...(n === 'cx3' ? { unavailable: 'quota' } : {}), quota: { ...ledgerQuota(now, n === 'cx3' ? { h5: 1, d7: 0.5 } : { h5: 0.1, d7: 0.5 }), resetCredits: { available: n === 'cx1' ? 2 : 1, seenAt: now } } },
+  }));
+  const section = quotaSection('codex', entries, { status, now });
+  assert.equal(section.head, '3 accounts · 2 serving · current cx1 · resets left: 4 across 3 accounts · draining cx2 · resets in 3.3 days');
+  assert.equal(quotaSection('anthropic', [{ account: { name: 'solo', provider: 'anthropic', disabled: true, quota: {} } }], { status: {}, now }).head, '1 account · 0 serving');
+  // A disabled account serves nothing, however much it has left.
+  assert.equal(quotaSection('anthropic', [{ account: { name: 'a', provider: 'anthropic', quota: {} } }, { account: { name: 'b', provider: 'anthropic', disabled: true, quota: {} } }], { status: { currentAccount: 'a' }, now }).head, '2 accounts · 1 serving · current a');
+});
+
+test('quotaSection widens the action column where a reset credit makes a longer button', () => {
+  const now = Date.now();
+  const cx = (/** @type {any} */ quota) => ({ account: { name: 'cx', provider: 'codex', quota } });
+  assert.equal(quotaSection('codex', [cx(ledgerQuota(now, { h5: 0.1, d7: 0.1 }))], { status: {}, now }).wideActions, false);
+  assert.equal(quotaSection('codex', [cx({ ...ledgerQuota(now, { h5: 0.1, d7: 0.1 }), resetCredits: { available: 0, seenAt: now } })], { status: {}, now }).wideActions, true, 'it says "no resets left" too');
+  assert.equal(quotaSection('codex', [cx({ ...ledgerQuota(now, { h5: 1, d7: 0.1 }), resetCredits: { available: 1, seenAt: now } })], { status: {}, now }).wideActions, true, 'a spent row counts');
+});
+
+test('nextQuotaSort puts a column\'s best first, then turns it round, then lets go', () => {
+  assert.deepEqual(nextQuotaSort(null, 1), { key: 1, dir: 'descending' });
+  assert.deepEqual(nextQuotaSort({ key: 1, dir: 'descending' }, 1), { key: 1, dir: 'ascending' });
+  assert.equal(nextQuotaSort({ key: 1, dir: 'ascending' }, 1), null);
+  assert.deepEqual(nextQuotaSort(null, 'name'), { key: 'name', dir: 'ascending' });
+  assert.deepEqual(nextQuotaSort({ key: 'name', dir: 'ascending' }, 'name'), { key: 'name', dir: 'descending' });
+  assert.deepEqual(nextQuotaSort({ key: 2, dir: 'ascending' }, 'use'), { key: 'use', dir: 'descending' }, 'another column starts over');
 });
 
 test('the Logs page offers a chip for every kind the proxy records', () => {
@@ -1327,6 +1630,9 @@ function bootPage({ storedKey = null, storedTheme = null, storedInstance = null,
       style: {}, value: '', textContent: '', className: '', disabled: false,
       addEventListener: (type, fn) => { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
       listens: type => (listeners.get(type) || []).length > 0,
+      // A browser throws on anything that is not a node (an array of them, say), and the
+      // page then stops drawing: refuse it here too rather than absorb it.
+      appendChild: child => { if (!built.includes(child)) throw new TypeError('appendChild: parameter 1 is not of type Node'); return child; },
       focus: opts => { focused.push({ el: proxy, opts }); document.activeElement = proxy; },
     };
     const proxy = new Proxy(target, { get: (t, p) => (p in t ? t[p] : () => stubEl()) });
@@ -1400,7 +1706,7 @@ function bootPage({ storedKey = null, storedTheme = null, storedInstance = null,
   // The latest element built that matches, for a control with no label to
   // click by (an input the page made for itself).
   const findLast = pred => built.slice().reverse().find(pred);
-  return { byId, store, requests, answer, answerTo, runTimers, rootAttrs, click, labelled, findLast, built, focused, poll: () => { mark = built.length; poll(); } };
+  return { byId, store, requests, answer, answerTo, runTimers, rootAttrs, click, labelled, findLast, built, focused, document, poll: () => { mark = built.length; poll(); } };
 }
 
 const EMPTY_LOG_FOR_SIGN_IN = (url) => (url.includes('/logs?') ? { status: 200, body: { generation: 'g', lastId: 0, events: [] } } : null);
@@ -1740,47 +2046,66 @@ test('a status poll between quota refresh saves does not replace the queued choi
   assert.equal(page.requests[0].init.body, '{"seconds":90}');
 });
 
-test('Show all reveals exhausted quota rows, survives polls and tabs, and can hide them again', async () => {
+test('the fold row shows a provider\'s exhausted accounts, survives polls and tabs, and can hide them again', async () => {
   const page = bootPage();
+  const ready = (name) => ({ name, quota: { unified5h: 0, unified7d: 0.2 } });
+  const spent = (name) => ({ name, quota: { unified5h: 0, unified7d: 1 } });
   const fleet = { accounts: [
-    { name: 'quota-ready-demo', quota: { unified5h: 0, unified7d: 0.2 } },
-    { name: 'quota-spent-demo', quota: { unified5h: 0, unified7d: 1 } },
+    ready('quota-ready-demo'), ready('quota-ready-two'), spent('quota-spent-demo'), spent('quota-spent-two'),
     { name: 'quota-unknown-demo', provider: 'codex', quota: {} },
   ] };
   await page.answer(200, fleet);
-  assert.equal(page.labelled('quota-ready-demo'), 2);
-  assert.equal(page.labelled('quota-spent-demo'), 1);
-  assert.equal(page.labelled('quota-unknown-demo'), 2);
-  assert.equal(page.labelled('1 exhausted account hidden'), 1);
-  assert.equal(page.labelled('100%'), 2, 'both summaries exclude the weekly-exhausted session capacity');
-  assert.equal(page.labelled('200%'), 0);
-  page.click('Show all');
+  assert.equal(page.labelled('quota-ready-demo'), 2, 'a row on the Quota page and a card on the Accounts page');
+  assert.equal(page.labelled('quota-spent-demo'), 1, 'a section of four folds its spent accounts away: only the card is left');
+  assert.equal(page.labelled('quota-unknown-demo'), 2, 'a section of one shows everything');
+  assert.equal(page.labelled('2 exhausted'), 1, 'the fold row counts what it holds back');
+  assert.equal(page.labelled('Show 2 exhausted'), 1);
+  assert.equal(page.labelled('0.8'), 0, 'the pools count the spent accounts: five-hour is full on all four, the weekly pool is 0.8 + 0.8');
+  assert.equal(page.labelled('1.6'), 1);
+  page.click('Show 2 exhausted');
   assert.equal(page.labelled('quota-spent-demo'), 2);
-  assert.equal(page.labelled('Weekly limit empty'), 2, 'on the quota row and on the account\'s card');
+  assert.equal(page.labelled('Weekly limit empty'), 4, 'on both spent rows and on both account cards');
+  assert.equal(page.labelled('Hide exhausted'), 1);
   page.poll();
   await page.answer(200, fleet);
-  assert.equal(page.labelled('quota-spent-demo'), 2, 'a poll keeps Show all');
+  assert.equal(page.labelled('quota-spent-demo'), 2, 'a poll keeps the choice');
   page.click('Claude');
-  assert.equal(page.labelled('quota-spent-demo'), 2, 'provider tabs keep Show all');
-  assert.equal(page.labelled('quota-unknown-demo'), 1, 'provider tab still filters Quota');
+  assert.equal(page.labelled('quota-spent-demo'), 2, 'provider tabs keep it');
+  assert.equal(page.labelled('quota-unknown-demo'), 1, 'a provider tab still filters Quota: the Codex card is all that is left');
   page.click('Hide exhausted');
   assert.equal(page.labelled('quota-spent-demo'), 1);
   fleet.accounts[0].quota.unified7d = 1;
   page.poll();
   await page.answer(200, fleet);
-  assert.equal(page.labelled('quota-ready-demo'), 1, 'new exhaustion hides automatically');
-  assert.equal(page.labelled('All accounts in this group have an exhausted limit. Use Show all to see them.'), 1);
-  fleet.accounts[1].quota.unified7d = 0;
+  assert.equal(page.labelled('quota-ready-demo'), 1, 'a new exhaustion folds away on its own');
+  assert.equal(page.labelled('3 exhausted'), 1);
+  assert.equal(page.labelled('Show 3 exhausted'), 1);
+  fleet.accounts[2].quota.unified7d = 0;
   page.poll();
   await page.answer(200, fleet);
-  assert.equal(page.labelled('quota-spent-demo'), 2, 'recovered quota returns automatically');
+  assert.equal(page.labelled('quota-spent-demo'), 2, 'recovered quota returns on its own');
+  assert.equal(page.labelled('2 exhausted'), 1);
   const fresh = bootPage();
   await fresh.answer(200, fleet);
-  assert.equal(fresh.labelled('quota-ready-demo'), 1, 'a new page defaults to hiding');
-  assert.equal(fresh.labelled('Show all'), 1);
+  assert.equal(fresh.labelled('quota-ready-two'), 2);
+  assert.equal(fresh.labelled('quota-ready-demo'), 1, 'a new page folds a big section');
+  assert.equal(fresh.labelled('Show 2 exhausted'), 1);
 });
 
-test('Claude and Codex get adjacent five-hour cards without changing existing summaries', async () => {
+test('a small section shows its exhausted accounts, and one can still fold them', async () => {
+  const page = bootPage();
+  await page.answer(200, { accounts: [
+    { name: 'small-ready', quota: { unified5h: 0, unified7d: 0.2 } },
+    { name: 'small-spent', quota: { unified5h: 0, unified7d: 1 } },
+  ] });
+  assert.equal(page.labelled('small-spent'), 2, 'three accounts or fewer are not folded');
+  assert.equal(page.labelled('Hide exhausted'), 1);
+  page.click('Hide exhausted');
+  assert.equal(page.labelled('small-spent'), 1);
+  assert.equal(page.labelled('Show 1 exhausted'), 1);
+});
+
+test('Claude and Codex each get a pool per column, five-hour first, without changing the weekly figures', async () => {
   const page = bootPage();
   await page.answer(200, {
     accounts: [
@@ -1789,30 +2114,41 @@ test('Claude and Codex get adjacent five-hour cards without changing existing su
       { name: 'backend', backend: 'example.test', quota: { tokensLimit: 100, tokensRemaining: 50 } },
     ],
   });
-  assert.equal(page.built.filter(e => e.className === 'scard').length, 5);
-  assert.equal(page.built.filter(e => e.className === 'summary-pair').length, 2);
-  const poolLabels = () => page.built.filter(e => e.className === 'pl').map(e => e.textContent);
-  assert.deepEqual(poolLabels(), ['7-day Fable', '5-hour limit', '7-day limit', '5-hour limit', 'Tokens']);
+  const labels = (/** @type {number} */ from) => page.built.slice(from).filter(e => e.className === 'q-pl').map(e => e.textContent);
+  const figures = (/** @type {number} */ from) => page.built.slice(from).filter(e => e.className === 'q-pfn').map(e => e.textContent);
+  assert.equal(page.built.filter(e => e.className === 'q-sec').length, 3);
+  assert.deepEqual(labels(0), ['5-hour limit', '7-day limit', '7-day Fable', '5-hour limit', '7-day limit', 'Tokens']);
+  assert.deepEqual(figures(0), ['0.8', '0.6', '0.4', '0.3', '0.9', '0.5']);
   assert.equal(page.labelled('80%'), 1, 'Claude session quota');
   assert.equal(page.labelled('30%'), 1, 'Codex session quota');
-  assert.equal(page.labelled('40%'), 1, 'the original Claude headline stays Fable');
-  assert.equal(page.labelled('90%'), 1, 'the original Codex headline stays weekly');
+  assert.equal(page.labelled('40%'), 1, 'Claude\'s Fable window');
+  assert.equal(page.labelled('90%'), 1, 'Codex weekly');
+  const from = page.built.length;
   page.click('Codex');
-  assert.equal(page.labelled('5-hour limit'), 4, 'the filtered Quota group has its session card and row, and each Accounts card its own bar');
-  assert.equal(page.labelled('80%'), 0, 'Claude cards are filtered out');
+  assert.deepEqual(labels(from), ['5-hour limit', '7-day limit']);
+  assert.deepEqual(figures(from), ['0.3', '0.9']);
+  assert.equal(page.labelled('80%'), 0, 'Claude rows are filtered out');
 });
 
-test('five-hour cards show an unknown reading when no session window is reported', async () => {
+test('a column no account reports a reading for is not drawn as full or empty', async () => {
   const page = bootPage();
   await page.answer(200, {
     accounts: [
-      { name: 'claude', provider: 'anthropic', quota: { unified7d: 0.3, sessionWindowStated: false } },
+      { name: 'claude', provider: 'anthropic', quota: { unified7d: 0.3 } },
       { name: 'codex', provider: 'codex', quota: {} },
     ],
   });
-  assert.equal(page.built.filter(e => e.className === 'scard').length, 4);
-  assert.equal(page.labelled(' no reading yet'), 2);
-  assert.equal(page.labelled('?'), 2, 'unknown session capacity is not shown as full');
+  const text = (/** @type {string} */ cls) => page.built.filter(e => e.className === cls).map(e => e.textContent);
+  assert.deepEqual(text('q-pl'), ['5-hour limit', '7-day limit'], 'Claude states a session window that has not reported; Codex has no column at all');
+  assert.deepEqual(text('q-pfn'), ['?', '0.7']);
+  assert.deepEqual(text('q-pn'), ['none spent · 1 without a reading', 'none spent', 'no quota reading yet']);
+  assert.deepEqual(text('q-mp mono'), ['?', '70%'], 'the row\'s five-hour cell says it has no reading');
+  assert.equal(page.built.filter(e => e.className === 'q-mp mono' && e.textContent === '100%').length, 0);
+  assert.deepEqual(text('q-text'), ['quota unknown (no traffic observed yet)'], 'the Codex row says why it has no bars');
+  // A plan that states no session window gets no five-hour column to be unknown in.
+  const stated = bootPage();
+  await stated.answer(200, { accounts: [{ name: 'claude', provider: 'anthropic', quota: { unified7d: 0.3, sessionWindowStated: false } }] });
+  assert.deepEqual(stated.built.filter(e => e.className === 'q-pl').map(e => e.textContent), ['7-day limit']);
 });
 
 test('the page polls status before asking for a key, so a key-exempt browser is never prompted', async () => {
@@ -1838,20 +2174,128 @@ for (const status of [401, 403]) {
   });
 }
 
-test('a card\'s refresh button probes that one account, then polls for the new bars', async () => {
+test('a row\'s refresh button probes that one account, then polls for the new bars', async () => {
   const page = bootPage();
   await page.answer(200, {
-    accounts: [{ name: 'a', provider: 'anthropic', quota: { unified7d: 0.1 } }, { name: 'k', quota: {} }],
-    probe: { accounts: [{ name: 'a', status: 'never' }, { name: 'k', status: 'not-applicable' }] },
+    accounts: [
+      { name: 'refresh-reading', provider: 'anthropic', quota: { unified7d: 0.1 } },
+      { name: 'refresh-none', provider: 'anthropic', quota: {} },
+      { name: 'refresh-foreign', quota: {} },
+    ],
+    probe: { accounts: [{ name: 'refresh-reading', status: 'never' }, { name: 'refresh-none', status: 'never' }, { name: 'refresh-foreign', status: 'not-applicable' }] },
   });
-  assert.equal(page.labelled('Refresh quota'), 1, 'only the account the probe can read gets the button');
+  assert.equal(page.labelled('Refresh quota'), 1, 'on the row only where the row has no reading to show, and only where the probe can read the account');
   page.click('Refresh quota');
   const req = page.requests.shift();
   assert.equal(req.url, '/teamclaude/probe');
-  assert.deepEqual(JSON.parse(req.init.body), { account: 'a', provider: 'anthropic' });
-  req.resolve({ status: 200, ok: true, json: async () => ({ ok: true, account: 'a', status: 'ok' }) });
+  assert.deepEqual(JSON.parse(req.init.body), { account: 'refresh-none', provider: 'anthropic' });
+  req.resolve({ status: 200, ok: true, json: async () => ({ ok: true, account: 'refresh-none', status: 'ok' }) });
   await new Promise(r => setImmediate(r));
   assert.equal(page.requests[0].url, '/teamclaude/status', 'the poll after it shows the new bars');
+  await page.answer(200, {
+    accounts: [{ name: 'refresh-reading', provider: 'anthropic', quota: { unified7d: 0.1 } }],
+    probe: { accounts: [{ name: 'refresh-reading', status: 'never' }] },
+  });
+
+  // An account with a reading keeps it in its drawer.
+  const from = page.built.length;
+  page.click('refresh-reading');
+  const drawer = page.built.slice(from).filter(e => e.textContent === 'Refresh quota' && e.listens('click'));
+  assert.equal(drawer.length, 1);
+  drawer[0].fire('click');
+  const probe = page.requests.shift();
+  assert.equal(probe.url, '/teamclaude/probe');
+  assert.deepEqual(JSON.parse(probe.init.body), { account: 'refresh-reading', provider: 'anthropic' });
+});
+
+const LEDGER_FLEET = () => ({
+  currentAccounts: { anthropic: 'ledger-cur' },
+  accounts: [
+    { name: 'ledger-cur', provider: 'anthropic', plan: 'Max 20x', sessions: 1, knownSessions: 3, quota: { unified5h: 0.1, unified5hReset: Date.now() + 3600_000, unified7d: 0.4, unified7dReset: Date.now() + 80 * 3600_000 } },
+    { name: 'ledger-b', provider: 'anthropic', quota: { unified5h: 0.9, unified7d: 0.1 } },
+    { name: 'ledger-a', provider: 'anthropic', quota: { unified5h: 0.5, unified7d: 0.1 } },
+  ],
+});
+
+test('a row opens into a drawer that survives polls, closes again, and links to the Accounts page', async () => {
+  const page = bootPage();
+  const fleet = LEDGER_FLEET();
+  await page.answer(200, fleet);
+  assert.equal(page.labelled('Conversations'), 0, 'rows start closed');
+  const from = page.built.length;
+  page.click('ledger-cur');
+  assert.equal(page.labelled('Conversations'), 1, 'the drawer lists the facts the row has no room for');
+  assert.equal(page.labelled('1 recent · 3 known'), 1);
+  assert.equal(page.labelled('Manage on Accounts'), 1);
+  assert.equal(page.built.slice(from).filter(e => e.className === 'q-bm').length, 2, 'a larger meter for each window the account reports');
+  page.poll();
+  await page.answer(200, fleet);
+  assert.equal(page.labelled('Conversations'), 1, 'a poll keeps it open');
+  page.click('Claude');
+  assert.equal(page.labelled('Conversations'), 1, 'so does a provider tab');
+  page.click('ledger-b');
+  assert.equal(page.labelled('Conversations'), 1, 'another row opens on its own: ledger-b has none to list, ledger-cur still does');
+  page.click('ledger-cur');
+  assert.equal(page.labelled('Conversations'), 0, 'a second click closes it');
+  page.click('ledger-cur');
+  page.click('Manage on Accounts');
+  assert.equal(page.byId('page-accounts').style.display, '');
+  assert.equal(page.byId('page-quota').style.display, 'none');
+});
+
+test('a column head sorts the section, a second click turns it round, a third gives the config order back', async () => {
+  const page = bootPage();
+  const fleet = LEDGER_FLEET();
+  await page.answer(200, fleet);
+  const names = (/** @type {number} */ from) => page.built.slice(from).filter(e => e.className === 'q-name mono').map(e => e.textContent);
+  // The Accounts page has a chip of its own called Account, so the head is the latest button drawn with that label.
+  const head = (/** @type {string} */ label) => {
+    const from = page.built.length;
+    page.findLast(e => e.className === '' && e.textContent === label && e.listens('click')).fire('click');
+    return names(from);
+  };
+  assert.deepEqual(names(0), ['ledger-cur', 'ledger-b', 'ledger-a']);
+  assert.deepEqual(head('Account'), ['ledger-a', 'ledger-b', 'ledger-cur']);
+  assert.deepEqual(head('Account ↑'), ['ledger-cur', 'ledger-b', 'ledger-a']);
+  assert.deepEqual(head('Account ↓'), ['ledger-cur', 'ledger-b', 'ledger-a'], 'the config order again');
+  assert.deepEqual(head('5-hour limit'), ['ledger-cur', 'ledger-a', 'ledger-b'], 'the most left first');
+  const from = page.built.length;
+  page.poll();
+  await page.answer(200, fleet);
+  assert.deepEqual(names(from), ['ledger-cur', 'ledger-a', 'ledger-b'], 'a poll keeps the sort');
+});
+
+test('a rebuild hands keyboard focus back to the row that had it', async () => {
+  const page = bootPage();
+  const fleet = LEDGER_FLEET();
+  await page.answer(200, fleet);
+  const key = cardNoteKey(fleet.accounts[1]);
+  // What a browser would say: the control focused is a Quota row's name, found again by the name it was registered under.
+  page.document.activeElement = { getAttribute: (/** @type {string} */ attr) => (attr === 'data-q' ? 'open:' + key : null) };
+  const from = page.built.length;
+  page.poll();
+  await page.answer(200, fleet);
+  const focused = page.focused.at(-1);
+  assert.ok(focused, 'something was focused');
+  assert.equal(focused.el.textContent, 'ledger-b');
+  assert.ok(page.built.indexOf(focused.el) >= from, 'the control built by this render, not the one it replaced');
+});
+
+test('the Quota page carries the ledger layout and no longer the summary cards', () => {
+  const html = renderDashboardHtml();
+  const page = html.slice(html.indexOf('<section id="page-quota"'), html.indexOf('<section id="page-sessions"'));
+  assert.match(page, /id="tabs"/);
+  assert.match(page, /id="resetAlerts"/);
+  assert.match(page, /id="accounts"/);
+  assert.doesNotMatch(page, /summaryCards|quotaVisibility/);
+  assert.match(html, /#page-quota \{ container-type: inline-size; \}/);
+  assert.match(html, /@container \(max-width: 999px\)/);
+  assert.match(html, /@container \(max-width: 619px\)/);
+  // Healthy meters are neutral in both themes, and only a low or spent one is coloured.
+  assert.equal((html.match(/--fill: #/g) || []).length, 2);
+  assert.match(html, /\.q-bar i \{[^}]*background: var\(--fill\)/);
+  // A new credit is good news, so its banner is not painted like a warning.
+  assert.match(html, /#resetAlerts \.ok \{[^}]*var\(--panel\)/);
 });
 
 // ── the "Reset usage" button, driven through the page ───────────────────────
@@ -2104,13 +2548,17 @@ test('a provider tab narrows the quota page to that provider\'s accounts', async
       { name: 'codex-one', provider: 'codex', quota: { unified7d: 0.2 } },
     ],
   });
+  assert.equal(page.built.filter(e => e.className === 'q-sec').length, 2, 'every provider has its section under All');
   page.click('Codex');
   // A quota row for the Codex account and none for Claude.
   assert.equal(page.labelled('codex-one'), 3);
   assert.equal(page.labelled('claude-one'), 2);
+  assert.equal(page.labelled('1 account · 1 serving · current codex-one'), 1, 'one section, named for the Codex account it holds');
+  assert.equal(page.labelled('1 account · 1 serving · current claude-one'), 0);
   page.click('Claude');
   assert.equal(page.labelled('claude-one'), 3);
   assert.equal(page.labelled('codex-one'), 2);
+  assert.equal(page.labelled('1 account · 1 serving · current claude-one'), 1);
 });
 
 test('a disabled account offers only Enable: no Switch to on its row or in the Accounts table', async () => {
@@ -2145,7 +2593,7 @@ test('a cordoned account\'s status badge in the Accounts table is short, with th
   assert.match(badge.className, /\bcordoned\b/);
 });
 
-test('drain mode\'s queue shows on the rows and the card when the server reports it', async () => {
+test('drain mode\'s queue shows on the rows and in the section head when the server reports it', async () => {
   const page = bootPage();
   await page.answer(200, {
     currentAccounts: { anthropic: 'a' },
@@ -2158,7 +2606,7 @@ test('drain mode\'s queue shows on the rows and the card when the server reports
   });
   assert.equal(page.labelled('draining'), 1);
   assert.equal(page.labelled('#2 in queue'), 1);
-  assert.equal(page.labelled('Draining: a'), 1);
+  assert.equal(page.labelled('2 accounts · 2 serving · current a · draining a'), 1);
 });
 
 test('a first poll that fails shows its error instead of a blank page', async () => {

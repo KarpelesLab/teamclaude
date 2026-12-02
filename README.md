@@ -13,7 +13,7 @@ You point [Claude Code](https://claude.com/product/claude-code), the [Codex CLI]
 
 You control it from a terminal UI, the command line, or a web dashboard that works from any machine on your network.
 
-![The TeamRouter web dashboard, Quota page: pooled quota cards for Claude and Codex, and each account's 7-day Fable, 5-hour and 7-day limits](screenshots/dashboard-quota.png)
+![The TeamRouter web dashboard, Quota page: pooled quota for Claude and Codex, and each account's 7-day Fable, 5-hour and 7-day limits](screenshots/dashboard-quota.png)
 
 *Every screenshot in this README uses made-up demo accounts.*
 
@@ -107,7 +107,7 @@ You can also set a priority order, send certain models to certain accounts (`tea
 Open `http://localhost:3456/teamclaude/dashboard`, or run `teamclaude dashboard`. To use it from another machine, set `proxy.host` to `0.0.0.0` (or a Tailscale or LAN address), open the same page at that address, and sign in with the username and password set under **Settings**, **Dashboard password** (or enter the proxy key).
 
 - **Overview:** the page the dashboard opens on, on one screen. A calm headline says whether every provider is serving and requests succeed, a sentence counts the accounts resting until a reset, and it charts the requests of the last 3h 20m beside a square for each account and the ones back next.
-- **Quota:** how much is left on every account, as 5-hour, weekly and Fable bars with reset times. Tabs for Claude, Codex, Grok and each backend, plus pooled summary cards. Accounts that are out of quota are hidden until you ask to see them. Enabled accounts whose quota can be read get a **Refresh quota** button, which checks it without spending any.
+- **Quota:** how much is left on every account, as 5-hour, weekly and Fable bars with reset times. Tabs for Claude, Codex, Grok and each backend; each has pooled figures over a sortable table, and accounts that are out of quota fold into one line until you ask to see them. Click an account for its details. Enabled accounts whose quota can be read get a **Refresh quota** button, which checks it without spending any.
 - **Accounts:** **Sign in to Claude** and **Sign in to Codex** buttons add accounts from the browser, including from a phone or another computer. You can also sign an account in again, remove it, switch to it, disable it, or move it up or down the priority order.
 - **Insights:** what your accounts would have cost on the API, and the tokens they spent, over the last 24 hours, 7, 30 or 90 days, or since you started. Both are compared with the period before, and the month is projected from your recent pace. Below them are a chart split by provider, account, machine or token type (per day, or as a running total against the previous period), a calendar of busy and quiet days with weekday averages, totals by month, and a ranked list of where the cost or tokens went by model, account or provider. With linked instances it adds up every machine. Each chart can also be shown as a table.
 - **Logs:** every request, sign-in, sign-out, account switch and settings change, with filters by kind, provider and account. Each request shows which client sent it. Turn on `proxy.logPrompts` to also see the prompt that started it.

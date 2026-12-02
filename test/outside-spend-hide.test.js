@@ -8,7 +8,7 @@ import { createProxyServer } from '../src/server.js';
 import { ConfigOpError, setOutsideSpendHidePercent } from '../src/config-ops.js';
 import { OUTSIDE_SPEND_HIDE_DEFAULT, outsideSpendHidePercent } from '../src/outside-spend.js';
 import { outsideSpendText, renderStatus } from '../src/status-renderer.js';
-import { outsideSpendHideOutcome, outsideSpendHideRequest, renderDashboardHtml } from '../src/dashboard.js';
+import { outsideSpendHideOutcome, outsideSpendHideRequest, renderDashboardHtml, quotaRow } from '../src/dashboard.js';
 
 // `outsideSpendHidePercent`: the share at or below which the "outside" line
 // leaves a measured window out, 5 by default, set from the dashboard's
@@ -216,5 +216,10 @@ test('the page carries the helpers, the Settings row, and passes the cut-off to 
   }
   assert.match(html, /id="ospRow"/);
   assert.match(html, /id="ospVal" type="number" min="0" max="100"/);
-  assert.ok(html.includes('outsideSpendText(q.outsideSpend, s.outsideSpendHidePercent, q.planPeriod)'));
+  // The Quota page's account row hands the status's cut-off to the read-out: a share at or below it is not a fact of the drawer.
+  const account = { name: 'a', provider: 'anthropic', quota: { outsideSpend: { unified7d: { share: 0.1, state: 'measured', since } } } };
+  const fact = (/** @type {number} */ hide) => quotaRow(account, { status: { outsideSpendHidePercent: hide } }).facts.find(f => f[0] === 'Outside use');
+  assert.equal(fact(20), undefined);
+  assert.equal(fact(0)[1], outsideSpendText(account.quota.outsideSpend, 0, undefined));
+  assert.ok(html.includes('outsideSpendText(q.outsideSpend, status.outsideSpendHidePercent, q.planPeriod)'), 'quotaRow is serialized into the page with the call intact');
 });

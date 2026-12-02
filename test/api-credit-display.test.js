@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { creditText } from '../src/status-renderer.js';
-import { renderDashboardHtml, inlineScripts } from '../src/dashboard.js';
+import { renderDashboardHtml, inlineScripts, quotaRow } from '../src/dashboard.js';
 
 // The words `teamclaude status` and the dashboard card print for a credit
 // view. One closure-free function serves both, so the page's copy is run here
@@ -42,6 +42,8 @@ test('the dashboard runs the same creditText in the page\'s own scope', () => {
   for (const [name, view] of Object.entries(views)) {
     assert.equal(isolated(view, NOW), creditText(view, NOW), name);
   }
-  // And the fork's account row draws it: the builder reads `a.credit` and calls it by name.
-  assert.match(script, /a\.credit \? creditText\(a\.credit, Date\.now\(\)\)[\s\S]*?'credit: ' \+ creditLine/);
+  // And the Quota page's account row carries it as a fact of its drawer: the model reads `a.credit` and calls it by name.
+  const row = quotaRow({ name: 'k', backend: 'example.test', credit: views.admin, quota: {} }, { status: {}, now: NOW });
+  assert.deepEqual(row.facts.find(f => f[0] === 'Credit'), ['Credit', creditText(views.admin, NOW), '']);
+  assert.ok(script.includes('creditText(a.credit, at)'), 'quotaRow is serialized into the page with the call intact');
 });
