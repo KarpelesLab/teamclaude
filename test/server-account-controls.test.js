@@ -253,7 +253,7 @@ test('status reports the caller, and its refused list is what the gate refuses',
       '/teamclaude/peer-links/key', '/teamclaude/peer-links/peers', '/teamclaude/peer-links/remove', '/teamclaude/peer-links/test',
       '/teamclaude/priority', '/teamclaude/probe-interval', '/teamclaude/remove', '/teamclaude/reset-credits/redeem',
       '/teamclaude/session-pin', '/teamclaude/sync-cluster', '/teamclaude/sync-store', '/teamclaude/threshold',
-      '/teamclaude/undrain',
+      '/teamclaude/undrain', '/teamclaude/update',
     ]);
     for (const path of client.refused) {
       const res = await post(port, path, {}, { 'x-api-key': CLIENT_KEY });

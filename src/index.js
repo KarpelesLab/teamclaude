@@ -12,6 +12,7 @@ import { AccountManager, distributionMode, accountRouting } from './account-mana
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
 import { createProxyServer, reloadedHeaderFlags, resolveAccountPin } from './server.js';
 import { createDrainState, resolveDrainTimeoutSeconds } from './drain.js';
+import { runningRevision } from './host-update.js';
 import { compactBeforeSwitchStatus } from './compact-before-switch.js';
 import { importCredentials, loginOAuth, loginOAuthWithPastedCode, startOAuthLogin, fetchProfile, profileForCredentials, refreshAccessToken, isTokenExpired, isTokenExpiringSoon } from './oauth.js';
 import {
@@ -680,6 +681,10 @@ async function serverCommand() {
   // bind explicitly with TEAMCLAUDE_HOST or config.proxy.host (e.g. '0.0.0.0'),
   // in which case set proxy.apiKey so the auth gate protects remote clients.
   const bindHost = envVar('HOST') || config.proxy.host || '127.0.0.1';
+  // The container image sets this (Dockerfile). A new version is started beside
+  // the old one on the same port, so the port is shared (SO_REUSEPORT) and the
+  // old process drains when it is stopped instead of dropping what it is serving.
+  const handoff = envVar('HANDOFF') === '1';
   const headless = args.includes('--headless') || args.includes('--no-tui');
   const useTUI = !headless && process.stdout.isTTY && process.stdin.isTTY;
 
@@ -696,6 +701,9 @@ async function serverCommand() {
   // disk while this process keeps running the old code, and status must report
   // what is running, not what is installed.
   const serverVersion = currentVersion();
+  // What this process is, said once: the update panel (hooks.getRunning) and
+  // /teamclaude/status (`server`) both report it, so they cannot disagree.
+  const running = { version: serverVersion || 'unknown', revision: runningRevision(), startedAt: new Date(serverStartedAt).toISOString() };
   // What the header names this build, and whether the last recorded check saw
   // something newer. A checkout gets no update marker: autoUpdate refuses to
   // npm-install over one, so offering it would advertise a declined action.
@@ -1211,6 +1219,7 @@ async function serverCommand() {
   // The spending strategy's view of each Codex account, for the status payload.
   // Read-only: nothing reached through it spends a credit.
   hooks.describeAutoRedeem = (/** @type {Record<string, any>} */ account) => redeemer.describe(account);
+  hooks.getRunning = () => running;
   hooks.getStatusExtra = () => ({
     // The reset-credit spending strategy as it stands, read live like the
     // switch it qualifies (codex-reset-policy.js).
@@ -1228,9 +1237,11 @@ async function serverCommand() {
     usageDimensions: dimensionUsage.export(),
     server: {
       version: serverVersion,
+      // The commit the image was built from, null when it does not say.
+      revision: running.revision,
       versionLabel,
       updateAvailable,
-      startedAt: new Date(serverStartedAt).toISOString(),
+      startedAt: running.startedAt,
       uptimeSeconds: Math.round((Date.now() - serverStartedAt) / 1000),
       port,
       // Identity, not just liveness: a client (or a test) that finds a server on
@@ -1290,7 +1301,7 @@ async function serverCommand() {
   // leave SIGTERM stopping at once with nothing to say why.
   const rawDrain = config.proxy?.drainTimeoutSeconds;
   if (rawDrain != null && Number(rawDrain) !== 0 && resolveDrainTimeoutSeconds(config) === null) {
-    console.error('[TeamClaude] proxy.drainTimeoutSeconds must be a positive number of seconds; it is ignored, and SIGTERM stops at once');
+    console.error('[TeamClaude] proxy.drainTimeoutSeconds must be a positive number of seconds; it is ignored, and SIGTERM ' + (handoff ? 'waits with no deadline' : 'stops at once'));
   }
   // Catch bind-time errors (e.g. EADDRINUSE) only. Once the socket is bound we
   // remove this handler so a later runtime 'error' isn't misreported as a
@@ -1298,11 +1309,16 @@ async function serverCommand() {
   const onListenError = err => handleServerListenError(err, port);
   server.once('error', onListenError);
 
-  server.listen(port, bindHost, () => {
+  // In handoff mode the port is shared, so a second process can bind it while this
+  // one still serves. `reusePort` needs Node 22.12 or later (the image's Node), and
+  // on an older one the option is ignored and the second bind fails as in use.
+  // Left off otherwise: a shared port would let any process of the same user join.
+  server.listen(handoff ? { port, host: bindHost, reusePort: true } : { port, host: bindHost }, () => {
     // Bind succeeded: stop treating errors as listen failures, but keep a
     // benign runtime handler so a later 'error' is logged rather than thrown.
     server.removeListener('error', onListenError);
     server.on('error', err => console.error(`[TeamClaude] Server error: ${err.message}`));
+    if (handoff) console.log(`[TeamClaude] Handoff mode: port ${port} is shared, so a newer proxy can start beside this one and take over when this one is stopped`);
     // Announce an egress proxy, especially one inherited from the environment:
     // it changes where every upstream byte goes, and a value nobody typed here
     // should never be in force silently.
@@ -1451,18 +1467,23 @@ async function serverCommand() {
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);
     if (quotaSeriesInterval) clearInterval(quotaSeriesInterval);
     await persistQuotaState();
-    // Opt-in (proxy.drainTimeoutSeconds): stop taking requests, let the ones in flight
-    // finish, and exit when they have or when the window runs out. A second signal
-    // still goes straight to exit (the check at the top of shutdown). Without the key
-    // this block is skipped and the code below is what has always run. Relays that
+    // Opt-in (proxy.drainTimeoutSeconds), and always in handoff mode: stop taking
+    // requests, let the ones in flight finish, and exit when they have or when the
+    // window runs out. In handoff mode with the key unset there is no window: the
+    // process manager's own stop timeout bounds it, because the newer process is
+    // already serving and nothing is waiting on this one. A second signal still
+    // goes straight to exit (the check at the top of shutdown). Otherwise this
+    // block is skipped and the code below is what has always run. Relays that
     // are not counted (see drain.js) are cut when the process exits.
     const drainSeconds = resolveDrainTimeoutSeconds(config);
-    if (drainSeconds !== null) {
+    if (drainSeconds !== null || handoff) {
       drain.start();
-      console.log(`[TeamClaude] Draining: refusing new requests, waiting up to ${drainSeconds}s for ${drain.status().inFlight} in-flight request(s); signal again to stop waiting`);
       server.close();
       server.closeIdleConnections?.();
-      const idle = await drain.waitForIdle(drainSeconds * 1000);
+      // Said once the listener is closed, so a line that is read means no new connection can arrive here.
+      const wait = drainSeconds === null ? 'with no deadline' : `up to ${drainSeconds}s`;
+      console.log(`[TeamClaude] Draining: refusing new requests, waiting ${wait} for ${drain.status().inFlight} in-flight request(s); signal again to stop waiting`);
+      const idle = await drain.waitForIdle(drainSeconds === null ? Infinity : drainSeconds * 1000);
       if (!idle) console.log(`[TeamClaude] Drain deadline reached with ${drain.status().inFlight} request(s) still in flight; exiting`);
       // The requests that finished while draining moved quota and usage
       // counters after the save above, and the periodic save is already off.
@@ -3311,11 +3332,20 @@ async function composeUpdateCommand() {
     console.error(`teamclaude update compose: ${s.detail}`);
     process.exit(1);
   }
-  console.log(`Timer:    ${s.installed ? s.file : 'not installed'}`);
+  console.log(`Updater:  ${s.installed ? s.file : 'not installed'}`);
   console.log(`State:    ${s.active ? 'active' : s.detail}`);
   if (s.checkout) console.log(`Checkout: ${s.checkout}`);
-  if (s.every) console.log(`Every:    ${s.every}`);
+  if (s.installed) console.log(`Every:    ${s.every || 'off (dashboard button only)'}`);
   if (s.next) console.log(`Next:     ${s.next}`);
+  // The dashboard's Update button: a path unit watching for the file a click
+  // writes, and the file that tells the proxy the button works.
+  const d = s.dashboard;
+  if (d && d.installed) {
+    console.log(`Button:   ${d.active ? `watching ${d.request}` : 'installed, not active'}`);
+    if (!d.updaterPresent) console.log(`          ${d.updater || 'its updater file'} is missing, so the dashboard does not offer the button; install again`);
+  } else if (d && s.installed) {
+    console.log('Button:   not set up (the install said why)');
+  }
   if (s.logs) console.log(`Logs:     ${s.logs}`);
 }
 
@@ -4014,9 +4044,10 @@ Commands:
   callback sync       Reconcile the running server with the store now
   callback logout     Revoke that session and forget it
   update              Check npm for a newer teamclaude and install it
-  update compose      Schedule an update of a docker compose checkout:
-                      git pull, docker compose build, docker compose up -d
-                      (install | uninstall | status | print; --every 1d;
+  update compose      Update a docker compose checkout on a schedule and from
+                      the dashboard's Update button: git pull, docker compose
+                      build, then swap the new container in
+                      (install | uninstall | status | print; --every 1d|off;
                       --env KEY=VALUE for a compose variable the timer must keep).
                       Off until you install it. Run on the host, in the
                       checkout, not inside the container.
@@ -4124,7 +4155,8 @@ on the next launch). Disable with TEAMCLAUDE_DISABLE_AUTOUPDATE=1 or
 "autoUpdate": false in the config. A git checkout is not updated that way.
 From the checkout docker compose builds, on the host: teamclaude update
 compose install schedules scripts/redeploy.sh (git pull, docker compose
-build, docker compose up -d).
+build, then the new container replaces the old one) and lets the dashboard's
+Update button run it.
 
 Config: ${getConfigPath()} (a ~/.config/teamrouter.json is used when it exists)
 Crash log: ${getCrashLogPath()} (server; written when the process dies unexpectedly)

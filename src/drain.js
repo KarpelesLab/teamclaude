@@ -1,5 +1,6 @@
-// Graceful drain: the state behind POST /teamclaude/drain and the opt-in wait
-// on SIGTERM (proxy.drainTimeoutSeconds).
+// Graceful drain: the state behind POST /teamclaude/drain and the wait on
+// SIGTERM (opt-in with proxy.drainTimeoutSeconds, and always in handoff mode,
+// where a newer process takes the port over: see index.js).
 //
 // A draining proxy refuses NEW requests through the forwarding listener with a
 // 503 and leaves the ones already in flight alone, so a long streaming answer
@@ -12,6 +13,13 @@
 // requests too, since they run through the same listener. Not counted: blind
 // CONNECT tunnels (passthrough), the WebSocket relay used by Remote Control, and
 // absolute-form forward-proxy requests. None of those is refused either.
+//
+// Refusing is the backstop, not the plan. When a newer proxy is about to take
+// the port over (handoff mode, see index.js), a client that is refused here
+// waits out the Retry-After for nothing, because a process that can answer is
+// already listening. So when the drain starts the proxy also moves its clients
+// off the connections they hold (`moveClientsOnDrain`): their next request has
+// to open a new connection, and the port gives that one to the other process.
 
 /**
  * @typedef {{ draining: boolean, since: string|null, inFlight: number }} DrainStatus
@@ -27,6 +35,7 @@ export const DRAIN_RETRY_AFTER_SECONDS = 5;
  * @returns {{
  *   isDraining: () => boolean,
  *   start: () => void,
+ *   onStart: (listener: () => void) => () => void,
  *   stop: () => void,
  *   status: () => DrainStatus,
  *   enter: () => () => void,
@@ -40,6 +49,8 @@ export function createDrainState() {
   let inFlight = 0;
   /** @type {Set<() => void>} */
   const idleWaiters = new Set();
+  /** @type {Set<() => void>} */
+  const startListeners = new Set();
 
   function notifyIfIdle() {
     if (inFlight !== 0) return;
@@ -49,11 +60,24 @@ export function createDrainState() {
   return {
     isDraining: () => draining,
 
-    // A second start keeps the first moment, so `since` says when the drain began.
+    // A second start keeps the first moment, so `since` says when the drain
+    // began, and tells the listeners nothing. Both the operator's POST and the
+    // shutdown signal come through here, so a listener hears of either.
     start() {
       if (draining) return;
       draining = true;
       since = new Date().toISOString();
+      for (const listener of [...startListeners]) {
+        // One listener's failure must not stop the drain or the listeners after it.
+        try { listener(); } catch (err) { console.error(`[TeamClaude] Drain listener failed: ${err instanceof Error ? err.message : err}`); }
+      }
+    },
+
+    // Called each time a drain starts, after an undrain as well, and not at
+    // all for a drain that is already on. Returns the way to stop listening.
+    onStart(listener) {
+      startListeners.add(listener);
+      return () => { startListeners.delete(listener); };
     },
 
     stop() {
@@ -112,4 +136,88 @@ export function resolveDrainTimeoutSeconds(config) {
   const raw = config?.proxy?.drainTimeoutSeconds;
   const seconds = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
   return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+}
+
+/**
+ * Moves the clients of one server off it when the drain starts, so that their
+ * next request opens a new connection instead of reusing one to a process that
+ * is going away.
+ *
+ * The listener refuses new requests with a 503 while draining, but a client
+ * that reuses a keep-alive connection reaches that refusal and waits out its
+ * Retry-After, and an HTTP/2 client has no `Connection: close` to take the
+ * hint from and stays on its session until the process exits. Where another
+ * process is listening on the same port, the right outcome is a new connection.
+ *
+ *  - HTTP/1: a socket with no response open is ended when the drain starts. One
+ *    with a response open is ended when the last of them closes, so an answer
+ *    that is still streaming is not cut. Where a response has not sent its
+ *    headers yet (the one that answers the drain request itself, or any control
+ *    request made during the drain), it says `Connection: close`, so the client
+ *    does not reuse a connection that is about to go.
+ *  - HTTP/2: every session gets a GOAWAY (`session.close()`), which lets the
+ *    streams already open finish and refuses new ones; a session that arrives
+ *    after the drain began gets it at once.
+ *
+ * Only sockets that carried an ordinary request are touched. A CONNECT tunnel
+ * (the MITM path) or an Upgrade (the WebSocket relay) hands its socket to
+ * something else after the event and never fires 'request' on it again, so
+ * from here it looks idle. Ending it would cut a tunnel with streams in
+ * flight, so those sockets are forgotten the moment they are handed over.
+ *
+ * @param {import('node:events').EventEmitter} server  an http.Server, or an Http2SecureServer with allowHTTP1
+ * @param {DrainState} drain
+ * @returns {void}
+ */
+export function moveClientsOnDrain(server, drain) {
+  /**
+   * HTTP/1 sockets that have carried a request, with the responses still open on each.
+   * @type {Map<import('node:net').Socket, Set<import('node:http').ServerResponse>>}
+   */
+  const h1 = new Map();
+  /** @type {Set<import('node:http2').ServerHttp2Session>} */
+  const sessions = new Set();
+
+  // Ahead of the server's own listener, which may answer within this same emit:
+  // after that the response can no longer be told to close.
+  server.prependListener('request', (/** @type {import('node:http').IncomingMessage} */ req, /** @type {import('node:http').ServerResponse} */ res) => {
+    // Bookkeeping, and nothing that serves a request depends on it: a failure
+    // here must not become one for the request.
+    try {
+      // An HTTP/2 stream is the session's business, handled below.
+      if (req.httpVersionMajor >= 2) return;
+      const socket = req.socket;
+      let open = h1.get(socket);
+      if (!open) {
+        open = new Set();
+        h1.set(socket, open);
+        socket.once('close', () => { h1.delete(socket); });
+      }
+      const mine = open;
+      mine.add(res);
+      if (drain.isDraining()) res.setHeader('Connection', 'close');
+      res.once('close', () => {
+        mine.delete(res);
+        // Not the socket's set any more: it closed, or was handed to a tunnel.
+        if (mine.size === 0 && h1.get(socket) === mine && drain.isDraining()) socket.destroySoon();
+      });
+    } catch { /* see above */ }
+  });
+  const handedOver = (/** @type {unknown} */ _req, /** @type {import('node:net').Socket} */ socket) => { h1.delete(socket); };
+  server.on('connect', handedOver);
+  server.on('upgrade', handedOver);
+
+  server.on('session', (/** @type {import('node:http2').ServerHttp2Session} */ session) => {
+    if (drain.isDraining()) { session.close(); return; }
+    sessions.add(session);
+    session.once('close', () => { sessions.delete(session); });
+  });
+
+  drain.onStart(() => {
+    for (const [socket, open] of h1) {
+      if (open.size === 0) { socket.destroySoon(); continue; }
+      for (const res of open) if (!res.headersSent) res.setHeader('Connection', 'close');
+    }
+    for (const session of sessions) session.close();
+  });
 }

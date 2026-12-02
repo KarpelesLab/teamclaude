@@ -1,4 +1,5 @@
 import net from 'node:net';
+import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -52,10 +53,16 @@ export function closedPort() {
  * One GET /teamclaude/status, parsed; null when nothing answered, when the
  * reply was not a 200, or when the request timed out. Bounded per attempt so
  * an accepted-but-unanswered connection cannot wedge a polling loop.
+ *
+ * `fresh` opens a new connection for the request and closes it after. A port
+ * that two processes share hands each NEW connection to one of them, and
+ * fetch's keep-alive pool would keep asking whichever answered first.
  * @param {number} port
+ * @param {boolean} [fresh]
  * @returns {Promise<any|null>}
  */
-async function fetchStatus(port) {
+async function fetchStatus(port, fresh = false) {
+  if (fresh) return fetchStatusOnNewConnection(port);
   try {
     const res = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, { signal: AbortSignal.timeout(2_000) });
     if (!res.ok) { await res.arrayBuffer(); return null; }
@@ -65,6 +72,22 @@ async function fetchStatus(port) {
   }
 }
 
+function fetchStatusOnNewConnection(port) {
+  return new Promise(resolve => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/teamclaude/status', agent: false, headers: { connection: 'close' }, timeout: 2_000 }, res => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', c => { text += c; });
+      res.on('end', () => {
+        try { resolve(res.statusCode === 200 ? JSON.parse(text) : null); } catch { resolve(null); }
+      });
+      res.on('error', () => resolve(null));
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(null));
+  });
+}
+
 /**
  * Poll /teamclaude/status on `port` until a reply satisfies `predicate`, or
  * until `stopWhen()` says there is no point waiting any longer (the child
@@ -72,12 +95,12 @@ async function fetchStatus(port) {
  * without listening is what the runner's --test-timeout is for.
  * @param {number} port
  * @param {(status: any) => boolean} [predicate]
- * @param {{ stopWhen?: () => boolean }} [opts]
+ * @param {{ stopWhen?: () => boolean, fresh?: boolean }} [opts]
  * @returns {Promise<any|null>} the matching status, or null when stopWhen fired
  */
-export async function waitForStatus(port, predicate = () => true, { stopWhen } = {}) {
+export async function waitForStatus(port, predicate = () => true, { stopWhen, fresh = false } = {}) {
   for (;;) {
-    const status = await fetchStatus(port);
+    const status = await fetchStatus(port, fresh);
     // A matching reply wins even if the child has meanwhile exited: it was the
     // child that answered, and whatever killed it afterwards is the test's to
     // notice.
@@ -103,15 +126,16 @@ export async function waitForStatus(port, predicate = () => true, { stopWhen } =
  * @param {string} [opts.dir]        directory for the config file (mkdtemp'd when absent)
  * @param {Record<string, string>} [opts.env]  extra environment for the child
  * @param {string[]} [opts.args]     extra CLI args after `server --headless`
+ * @param {number} [opts.port]       a port to use as it is, for a second process that shares a port with a running one (TEAMCLAUDE_HANDOFF=1 on both). No other port is tried, and no other process is taken for this one: readiness is a status reply carrying the child's own pid, asked on new connections until the port hands one to it.
  * @returns {Promise<{ port: number, pid: number, configPath: string, dir: string, config: object, child: import('node:child_process').ChildProcess, output: () => string, stop: () => Promise<void> }>}
  */
-export async function spawnServer({ config: buildConfig, dir, env = {}, args = [] }) {
+export async function spawnServer({ config: buildConfig, dir, env = {}, args = [], port: sharedPort }) {
   dir ??= await mkdtemp(join(tmpdir(), 'teamclaude-spawn-'));
   const configPath = join(dir, 'config.json');
   const failures = [];
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const port = await closedPort();
+    const port = sharedPort ?? await closedPort();
     const config = buildConfig(port);
     config.proxy = { ...(config.proxy || {}), port };
     await writeFile(configPath, JSON.stringify(config));
@@ -123,7 +147,7 @@ export async function spawnServer({ config: buildConfig, dir, env = {}, args = [
     // Readiness is a status reply carrying the child's OWN pid. A 200 from a
     // server with a different pid is the wrong-server case: keep polling — the
     // child cannot come up on a taken port, so it will exit and end the wait.
-    const status = await waitForStatus(port, s => s?.server?.pid === child.pid, { stopWhen: () => done });
+    const status = await waitForStatus(port, s => s?.server?.pid === child.pid, { stopWhen: () => done, fresh: sharedPort !== undefined });
     if (status) {
       return {
         port, pid: child.pid, configPath, dir, config, child, output,
@@ -133,7 +157,7 @@ export async function spawnServer({ config: buildConfig, dir, env = {}, args = [
 
     const { code, signal } = await exited;
     const report = `attempt ${attempt} on port ${port}: exited (code ${code}, signal ${signal})\n${output()}`;
-    if (!/already in use/.test(output())) {
+    if (sharedPort !== undefined || !/already in use/.test(output())) {
       throw new Error(`server exited before answering status\n${report}`);
     }
     failures.push(report);

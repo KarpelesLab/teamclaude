@@ -21,7 +21,7 @@ import { applyAuthHeaders, upstreamFor, upstreamPathFor, rewritesBody, defaultHe
 import { matchAccounts } from './identity.js';
 import { tunnelTls } from './sx.js';
 import { createEgressGuard } from './egress-guard.js';
-import { createDrainState, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
+import { createDrainState, moveClientsOnDrain, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
 import { resolveCompactBeforeSwitch, decideCompactBeforeSwitch, promptTooLongBody } from './compact-before-switch.js';
 import { isRoutingFailure, describeRouting } from './account-routing.js';
 import { safeLine } from './safe-text.js';
@@ -33,7 +33,8 @@ import { responsesEventUsage, isResponsesBody, normalizeResponsesUsage } from '.
 import { classificationPath } from './classification-path.js';
 import { serveManagementMcp } from './mcp-tools.js';
 import { codexSpentWindows, isAccountWideCodexWindow } from './codex-quota.js';
-import { atomicConfigUpdate } from './config.js';
+import { atomicConfigUpdate, getConfigPath } from './config.js';
+import { readUpdateView, readUpdater, updateFiles, writeUpdateRequest } from './host-update.js';
 import { ConfigOpError, addClientKey, addPeer, clientKeyNames, peerAddress, removePeer, revokeClientKey, setInstanceAddress, setInstanceName, setOutsideSpendHidePercent, setProbeSeconds, showClientKey, setThreshold, thresholdRatio } from './config-ops.js';
 import { outsideSpendHidePercent } from './outside-spend.js';
 import { WebSignInError } from './web-login.js';
@@ -836,6 +837,9 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   // Drain stops new traffic for the whole proxy, which is the operator's call.
   ['/teamclaude/drain', 'a client key cannot drain the proxy'],
   ['/teamclaude/undrain', 'a client key cannot drain the proxy'],
+  // Starts a deploy on the host, and the GET names the host's files and log.
+  // The map is read for POSTs; the GET asks for its own refusal below.
+  ['/teamclaude/update', 'a client key cannot update the proxy'],
 ]);
 
 // What an inference-scoped key is refused: every route under the control
@@ -904,6 +908,11 @@ export function instanceView(config) {
 export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, drain: sharedDrain = null } = {}) {
   const boundHost = () => bindHost || config.proxy?.host;
   const drain = sharedDrain ?? createDrainState();
+  // What this process is, for the update panel: the application states it once
+  // (hooks.getRunning, the same values /teamclaude/status reports under
+  // `server`). A server built without it, as the tests do, says what it can.
+  const createdAt = new Date().toISOString();
+  const runningView = () => hooks.getRunning?.() ?? { version: 'unknown', revision: null, startedAt: createdAt };
   const upstream = config.upstream || 'https://api.anthropic.com';
   const holdMs = (config.holdSeconds || 0) * 1000;
   const peerDirectory = createPeerDirectory();
@@ -1578,6 +1587,36 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, ...drain.status() }));
         return;
+      }
+
+      // The dashboard's Update button (host-update.js). The proxy in a container
+      // cannot update itself, so it only asks: POST writes a request file beside
+      // the config and the updater on the host does the rest, reporting back in
+      // files the GET reads. Operator only: the GET names the host's files and
+      // log, the POST starts a deploy. The POST is refused to a client key by
+      // CLIENT_KEY_REFUSED_PATHS, which reads POSTs only, so the GET asks itself.
+      if (req.url === '/teamclaude/update' && (req.method === 'GET' || req.method === 'POST')) {
+        const reply = (/** @type {number} */ code, /** @type {Record<string, any>} */ payload) => {
+          res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(payload));
+        };
+        if (req.tcClient) return reply(403, { ok: false, error: CLIENT_KEY_REFUSED_PATHS.get('/teamclaude/update') });
+        const files = updateFiles(getConfigPath());
+        if (req.method === 'GET') {
+          const view = await readUpdateView(files);
+          return reply(200, { ok: true, phase: view.phase, stuck: view.stuck, running: runningView(), updater: view.updater, requestedAt: view.requestedAt, run: view.run, log: view.log });
+        }
+        if (!(await readUpdater(files))) {
+          return reply(409, { ok: false, error: 'No updater is set up on this machine\'s host. On the host, in the checkout docker compose builds, run: teamclaude update compose install' });
+        }
+        try {
+          const { requestedAt } = await writeUpdateRequest(files);
+          console.log('[TeamClaude] Update requested from the dashboard; the host\'s updater picks it up');
+          return reply(202, { ok: true, requestedAt });
+        } catch (err) {
+          console.error(`[TeamClaude] Could not write the update request: ${safeLine(/** @type {Error} */ (err)?.message || err, 160)}`);
+          return reply(500, { ok: false, error: 'could not write the update request; see the proxy log' });
+        }
       }
 
       // Account controls — the web equivalent of `teamclaude priority`,
@@ -2468,6 +2507,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   const forward = createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, egress, clientUsage, dimensionUsage, drain });
   const server = http.createServer(requestHandler);
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
+  moveClientsOnDrain(server, drain);
 
   // What bounds a directory of one-shot dumps is deleting the expired ones, not
   // rotating a growing file. Swept once at startup, because a backlog is usually

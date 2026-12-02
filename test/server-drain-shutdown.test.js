@@ -46,9 +46,10 @@ async function holdingUpstream() {
   };
 }
 
-async function startServer(upstreamUrl, dir, proxyExtra) {
+async function startServer(upstreamUrl, dir, proxyExtra, env = {}) {
   return spawnServer({
     dir,
+    env,
     config: () => ({
       upstream: upstreamUrl,
       upstreamProxy: false,
@@ -168,6 +169,128 @@ test('a second SIGTERM during a drain exits at once, without waiting for the dea
     assert.equal(code, 0, 'the second signal exits cleanly');
     const text = await readRest(stream).then(t => t, () => '');
     assert.doesNotMatch(text, /message_stop/, 'the stream was cut by the exit, not completed');
+  } finally {
+    await up.close();
+    if (server) await server.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Handoff mode (TEAMCLAUDE_HANDOFF=1, set by the container image): the process
+// that is stopped is being replaced by one already serving, so it always drains,
+// with proxy.drainTimeoutSeconds or without it. Without the key there is no
+// deadline of its own: the process manager's stop timeout bounds the wait. The
+// two-process version of this is handoff.test.js; here one process is enough.
+const HANDOFF = { TEAMCLAUDE_HANDOFF: '1' };
+const handoffOpts = { skip: process.platform === 'win32' && 'sharing a port needs Linux' };
+
+test('in handoff mode SIGTERM drains with no deadline when proxy.drainTimeoutSeconds is not set', handoffOpts, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-drain-handoff-'));
+  const up = await holdingUpstream();
+  let server = null;
+  try {
+    server = await startServer(up.url, dir, {}, HANDOFF);
+    const stream = await openStream(server.port);
+    assert.equal(stream.status, 200);
+
+    const exited = new Promise(resolve => server.child.once('exit', (code, signal) => resolve({ code, signal })));
+    let seen = '';
+    const announced = new Promise(resolve => {
+      server.child.stdout.on('data', chunk => { seen += chunk; if (DRAIN_LINE.test(seen)) resolve(true); });
+    });
+    server.child.kill('SIGTERM');
+    assert.equal(await Promise.race([announced, exited.then(() => false)]), true, 'the drain is announced rather than the process exiting at once');
+    assert.match(seen, /waiting with no deadline for 1 in-flight/);
+
+    up.held[0].finish.resolve();
+    assert.match(await readRest(stream), /message_stop/, 'the in-flight stream completed');
+    assert.equal((await exited).code, 0);
+  } finally {
+    await up.close();
+    if (server) await server.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('in handoff mode a configured proxy.drainTimeoutSeconds still sets the deadline', handoffOpts, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-drain-handoff-key-'));
+  const up = await holdingUpstream();
+  let server = null;
+  try {
+    server = await startServer(up.url, dir, { drainTimeoutSeconds: 600 }, HANDOFF);
+    const stream = await openStream(server.port);
+    assert.equal(stream.status, 200);
+
+    const exited = new Promise(resolve => server.child.once('exit', (code, signal) => resolve({ code, signal })));
+    let seen = '';
+    const announced = new Promise(resolve => {
+      server.child.stdout.on('data', chunk => { seen += chunk; if (DRAIN_LINE.test(seen)) resolve(true); });
+    });
+    server.child.kill('SIGTERM');
+    assert.equal(await Promise.race([announced, exited.then(() => false)]), true);
+    assert.match(seen, /waiting up to 600s for 1 in-flight/);
+    assert.doesNotMatch(seen, /no deadline/);
+
+    up.held[0].finish.resolve();
+    assert.match(await readRest(stream), /message_stop/);
+    assert.equal((await exited).code, 0);
+  } finally {
+    await up.close();
+    if (server) await server.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('in handoff mode a second SIGTERM still exits at once, with no deadline to wait for', handoffOpts, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-drain-handoff-twice-'));
+  const up = await holdingUpstream();
+  let server = null;
+  try {
+    server = await startServer(up.url, dir, {}, HANDOFF);
+    const stream = await openStream(server.port);
+    assert.equal(stream.status, 200);
+
+    const exited = new Promise(resolve => server.child.once('exit', (code, signal) => resolve({ code, signal })));
+    let seen = '';
+    const announced = new Promise(resolve => {
+      server.child.stdout.on('data', chunk => { seen += chunk; if (DRAIN_LINE.test(seen)) resolve(true); });
+    });
+    server.child.kill('SIGTERM');
+    assert.equal(await Promise.race([announced, exited.then(() => false)]), true, 'the first signal starts a drain');
+
+    // The upstream never ends on its own and there is no deadline, so only this signal can end the wait.
+    server.child.kill('SIGTERM');
+    assert.equal((await exited).code, 0);
+    const text = await readRest(stream).then(t => t, () => '');
+    assert.doesNotMatch(text, /message_stop/, 'the stream was cut by the exit, not completed');
+  } finally {
+    await up.close();
+    if (server) await server.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a proxy.drainTimeoutSeconds that cannot be used is reported as the wait that is in force', handoffOpts, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-drain-handoff-bad-'));
+  const up = await holdingUpstream();
+  let server = null;
+  try {
+    server = await startServer(up.url, dir, { drainTimeoutSeconds: 'soon' }, HANDOFF);
+    assert.match(server.output(), /drainTimeoutSeconds must be a positive number.*SIGTERM waits with no deadline/);
+  } finally {
+    await up.close();
+    if (server) await server.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('without handoff mode an unusable proxy.drainTimeoutSeconds still says SIGTERM stops at once', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-drain-nohandoff-bad-'));
+  const up = await holdingUpstream();
+  let server = null;
+  try {
+    server = await startServer(up.url, dir, { drainTimeoutSeconds: 'soon' });
+    assert.match(server.output(), /SIGTERM stops at once/);
   } finally {
     await up.close();
     if (server) await server.stop();

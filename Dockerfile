@@ -43,6 +43,18 @@ RUN mkdir -p /data && chown node:node /data
 
 WORKDIR /data
 
+# Last, so that neither value invalidates the layers above it: the revision
+# changes with every commit, and an ENV reaches the environment of every RUN
+# that follows it.
+#   HANDOFF   a newer container may start beside this one on the same port. The
+#             proxy shares the port (SO_REUSEPORT) and, when stopped, drains what
+#             it is serving and moves its clients to new connections, so an
+#             update leaves no moment where the port refuses connections.
+#   REVISION  the commit this image was built from, shown on the dashboard's
+#             Update card. `unknown` (the build default) reads as no revision.
+ENV TEAMCLAUDE_HANDOFF=1 \
+    TEAMCLAUDE_REVISION=${VCS_REF}
+
 EXPOSE 3456
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

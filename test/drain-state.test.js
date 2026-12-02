@@ -72,3 +72,48 @@ test('the drain timeout is a positive number of seconds, and anything else leave
   assert.equal(resolveDrainTimeoutSeconds({}), null);
   assert.equal(resolveDrainTimeoutSeconds(undefined), null);
 });
+
+// What a drain tells the servers that hold clients (moveClientsOnDrain): once
+// per drain that starts, whichever way it was started.
+
+test('onStart is told once when a drain starts, and not again for a drain that is already on', () => {
+  const drain = createDrainState();
+  let told = 0;
+  drain.onStart(() => { told++; });
+  assert.equal(told, 0, 'registering does not start anything');
+  drain.start();
+  drain.start();
+  assert.equal(told, 1);
+  assert.equal(drain.isDraining(), true, 'the listener hears of a drain that is already in effect');
+});
+
+test('onStart is told again for a drain that starts after an undrain', () => {
+  const drain = createDrainState();
+  let told = 0;
+  drain.onStart(() => { told++; });
+  drain.start();
+  drain.stop();
+  assert.equal(told, 1, 'ending a drain tells nobody');
+  drain.start();
+  assert.equal(told, 2);
+});
+
+test('a listener that has been removed is not told, and one that throws does not stop the drain or the others', () => {
+  const drain = createDrainState();
+  const told = [];
+  const stop = drain.onStart(() => told.push('removed'));
+  drain.onStart(() => { throw new Error('listener broke'); });
+  drain.onStart(() => told.push('kept'));
+  stop();
+  const logged = [];
+  const original = console.error;
+  console.error = (line) => logged.push(line);
+  try {
+    drain.start();
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(told, ['kept']);
+  assert.equal(drain.isDraining(), true);
+  assert.match(logged.join('\n'), /listener broke/);
+});
