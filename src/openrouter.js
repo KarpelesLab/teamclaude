@@ -4,9 +4,7 @@
 // This is a read-only view, not a provider. OpenRouter shows balance and
 // activity only to a management key (a read-only one is enough), so the key
 // kept under `config.openRouter.managementKey` is a different thing from an
-// inference key and is sent nowhere but openrouter.ai. Nothing runs in the
-// background: the reader fetches only when the page asks, and keeps each
-// answer for a minute so a page left open does not hammer the account.
+// inference key and is sent nowhere but openrouter.ai.
 //
 // API (https://openrouter.ai/docs, read 2026-12-01):
 //   GET /api/v1/credits   -> { data: { total_credits, total_usage } }, USD.
@@ -45,7 +43,6 @@ function emptyTotals() {
   return { requests: 0, promptTokens: 0, completionTokens: 0, reasoningTokens: 0, cachedTokens: 0, cost: 0, byokCost: 0 };
 }
 
-/** A number from the reply counts only when it is finite and not negative. */
 function amount(/** @type {unknown} */ v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
 }
@@ -99,7 +96,6 @@ export function summarizeActivity(rows, now) {
     }
   }
 
-  // Zero-fill from the earlier of the frame start and the first row.
   const yesterday = Math.floor(now / DAY_MS) * DAY_MS - DAY_MS;
   const sorted = [...days.keys()].sort();
   const first = Math.min(yesterday - (FRAME_DAYS - 1) * DAY_MS, sorted.length ? dayMs(sorted[0]) : Infinity);
@@ -133,7 +129,6 @@ function failure(status, detail) {
 const MISUNDERSTOOD = 'OpenRouter sent a reply this version does not understand.';
 
 /**
- * GET one endpoint and return its parsed `data`, or a failure.
  * @param {typeof proxyFetch} fetchImpl
  * @param {string} path
  * @param {string} key
@@ -172,7 +167,6 @@ async function readCredits(fetchImpl, key) {
 async function readActivity(fetchImpl, key) {
   const r = await get(fetchImpl, '/activity', key, ACTIVITY_LIMIT);
   if ('error' in r) return r;
-  // An activity reply is a list; `get` accepts any object, so check here.
   if (!Array.isArray(r.data)) return { status: 200, error: MISUNDERSTOOD };
   return summarizeActivity(r.data, Date.now());
 }

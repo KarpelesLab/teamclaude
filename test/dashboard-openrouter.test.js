@@ -2,8 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openRouterView, orDayLabel, openRouterKeyRequest } from '../src/dashboard.js';
 
-// A reply shaped like GET /teamclaude/openrouter's, with `days` days at $1
-// each and the two models below.
 function reply({ credits = { purchased: 100, used: 40, remaining: 60 }, days = 30, models } = {}) {
   const list = models ?? [
     { model: 'anthropic/claude-sonnet-4.5', providers: ['Amazon Bedrock', 'Anthropic'], requests: 30, promptTokens: 800_000, completionTokens: 150_000, reasoningTokens: 10_000, cachedTokens: 400_000, cost: 24, byokCost: 0 },
@@ -27,7 +25,6 @@ test('openRouterView: the balance, the spend, the requests and the tokens, each 
   assert.deepEqual(v.errors, []);
   assert.equal(v.keyRefused, false);
   assert.deepEqual(v.tiles.map(t => [t.name, t.value, t.note]), [
-    // $30 over 30 days is $1 a day, so $60 lasts 60 days.
     ['Balance left', '$60.00', '$40.00 used of $100.00 · about 60 days at your recent pace'],
     ['Spent, 30 days', '$30.00', '$1.00 a day on average'],
     ['Requests, 30 days', '40', '2 models · 3 providers'],
@@ -44,7 +41,6 @@ test('openRouterView: the balance turns amber, then red, as the days it lasts ru
   assert.equal(at(2).tone, 'bad');
   assert.equal(at(0).tone, 'bad');
   assert.match(at(0).note, /out of credits$/);
-  // Overdrawn reads as a negative amount, never as $0.
   assert.equal(at(-1.5).value, '-$1.50');
 });
 
@@ -61,6 +57,7 @@ test('openRouterView: a refused key is one message, and nothing reads as zero', 
   const error = 'This key cannot read account stats.';
   const v = openRouterView({ configured: true, at: Date.now(), credits: { error, status: 403 }, activity: { error, status: 403 } });
   assert.equal(v.keyRefused, true);
+  assert.equal(v.anyRead, false);
   assert.deepEqual(v.errors, [error]);
   assert.deepEqual(v.tiles.map(t => t.value), ['—', '—', '—', '—']);
   assert.equal(v.chart, null);

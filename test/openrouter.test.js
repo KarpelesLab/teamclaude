@@ -98,8 +98,6 @@ test('names that reach the page lose control characters and are bounded', () => 
   assert.ok(!/[\x00-\x1f‮]/.test(models[0].providers[0]));
 });
 
-// --- the reader ---
-
 const json = (status, body) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => null }, json: async () => body });
 const goodFetch = (calls = []) => async (url, opts) => {
   calls.push({ url, auth: opts?.headers?.Authorization });

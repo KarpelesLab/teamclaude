@@ -782,7 +782,6 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   ['/teamclaude/probe-interval', 'a client key cannot change settings'],
   ['/teamclaude/instance-name', 'a client key cannot change settings'],
   ['/teamclaude/instance-address', 'a client key cannot change settings'],
-  // Stores the key the OpenRouter page reads the operator's account with.
   ['/teamclaude/openrouter-key', 'a client key cannot change settings'],
   ['/teamclaude/outside-spend-hide', 'a client key cannot change settings'],
   // The password answers with the proxy key, so setting it is handing that out.
@@ -910,8 +909,6 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   const upstream = config.upstream || 'https://api.anthropic.com';
   const holdMs = (config.holdSeconds || 0) * 1000;
   const peerDirectory = createPeerDirectory();
-  // One reader per server, so its one-minute reuse holds across page loads.
-  // `hooks.openRouterFetch` lets a test stand in for openrouter.ai.
   const openRouter = createOpenRouterReader(hooks.openRouterFetch ? { fetchImpl: hooks.openRouterFetch } : {});
   // Two clicks in quick succession must not both read a settings file before
   // either writes it.
@@ -1532,9 +1529,6 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         return;
       }
 
-      // The OpenRouter page's data (openrouter.js): balance, spend and the
-      // models used, read with the management key in the config. The key is
-      // the operator's, so a client key may not read the account it opens.
       if (req.method === 'GET' && req.url === '/teamclaude/openrouter') {
         if (req.tcClient) {
           res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -2216,9 +2210,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         return;
       }
 
-      // OpenRouter key endpoint: the OpenRouter page's key field.
-      // Body: {"key": "<management key>"}, or "" to remove it. Written under
-      // the config lock, then reloaded. The key is never echoed or logged.
+      // Body: {"key": "<management key>"}, or "" to remove it.
       if (req.method === 'POST' && req.url === '/teamclaude/openrouter-key') {
         const reply = (/** @type {number} */ status, /** @type {any} */ body) => {
           res.writeHead(status, { 'Content-Type': 'application/json' });

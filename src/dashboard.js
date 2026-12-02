@@ -3530,9 +3530,8 @@ export function fleetMissingText(data) {
   return 'Not counted: ' + missed.map(function (/** @type {any} */ m) { return m.name + ' (' + (why[m.state] || m.state) + ')'; }).join(', ') + '.';
 }
 
-// A UTC day from the OpenRouter reply ("2026-11-14") as the page prints it:
-// "Nov 14", or "Sat, Nov 14" where there is room. Read in UTC, since that is
-// how OpenRouter cuts its days; the viewer's zone would shift them by one.
+// Read in UTC, since that is how OpenRouter cuts its days; the viewer's zone
+// would shift them by one.
 /** @param {string} date @param {boolean} [long] */
 export function orDayLabel(date, long) {
   /** @type {Intl.DateTimeFormatOptions} */
@@ -3621,7 +3620,7 @@ export function openRouterView(d) {
       share: t && t.cost > 0 ? m.cost / t.cost : 0,
     };
   });
-  return { errors: errors, keyRefused: keyRefused, tiles: tiles, chart: chart, models: models };
+  return { errors: errors, keyRefused: keyRefused, anyRead: !!(credits || activity), tiles: tiles, chart: chart, models: models };
 }
 
 /**
@@ -4316,9 +4315,6 @@ const PAGE = `<!doctype html>
   .acbars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .acact { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line); }
   .acact .btn.rm { margin-left: auto; }
-  /* OpenRouter page: the Overview's tiles and chart card, plus a key form and
-     a model table. Spend is a chart series, so it takes the first series
-     colour rather than green, which means healthy everywhere else. */
   .ormeta { font: 13px/1.6 var(--mono); color: var(--dim); margin: 0 0 14px; }
   .orsetup { padding: 20px 24px; max-width: 720px; }
   .orsetup h2 { margin: 8px 0 6px; font-size: 19px; font-weight: 700; letter-spacing: -.02em; text-transform: none; color: var(--text); }
@@ -4327,13 +4323,10 @@ const PAGE = `<!doctype html>
   .orform { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
   .orform input { flex: 1 1 280px; min-width: 0; font: 13px var(--mono); padding: 7px 12px; border-radius: 8px; border: 1px solid var(--line2); background: var(--bg); color: var(--text); }
   .orform .btn { font-size: 13px; padding: 7px 16px; border-radius: 8px; }
-  /* The Overview's primary look (text on its own background), not the accent:
-     white on the light accent blue is under 3:1. */
-  .orform .btn.primary { background: var(--text); border-color: var(--text); color: var(--bg); font-weight: 600; }
-  .orform .btn.primary:hover { color: var(--bg); filter: brightness(.92); }
+  .orform .orsave { background: var(--text); border-color: var(--text); color: var(--bg); font-weight: 600; }
+  .orform .orsave:hover { color: var(--bg); filter: brightness(.92); }
   .orform input:focus-visible, .orform .btn:focus-visible, .oractions .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .orhow { margin-top: 12px; font-size: 12.5px; }
-  /* Text to copy, not a link: the page links to no other origin. */
   .orhow .orurl { font-family: var(--mono); color: var(--text); user-select: all; }
   #orStatus:not(:empty) { margin-top: 8px; }
   .orwarn { display: flex; gap: 8px; align-items: baseline; margin-bottom: 14px; color: var(--text); }
@@ -4533,7 +4526,7 @@ const PAGE = `<!doctype html>
         <p id="orSetupText"></p>
         <form id="orForm" class="orform">
           <input id="orKey" type="password" placeholder="sk-or-v1-…" autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="OpenRouter management key">
-          <button id="orSave" class="btn primary" type="submit">Save key</button>
+          <button id="orSave" class="btn orsave" type="submit">Save key</button>
           <button id="orCancel" class="btn" type="button">Cancel</button>
         </form>
         <p class="orhow">Create one at <span class="orurl">openrouter.ai/settings/management-keys</span>. Read-only is enough: it reads your balance and activity but cannot run models or change anything. It is saved in this proxy's config file and sent only to openrouter.ai.</p>
@@ -7152,13 +7145,8 @@ ${SHARED_HELPERS}
       .finally(function () { ins.inFlight = false; if (ins.range + '|' + insightsScope() !== want) pollInsights(true); });
   }
 
-  // The OpenRouter page. Asked only while the page is shown, at most once a
-  // minute (the proxy caches its own read for as long), since every ask is
-  // two calls to openrouter.ai with the operator's key. orState.view is what
-  // the page shows when there is no reply to draw: 'operator' for a client
-  // key, 'missing' for a linked instance whose proxy has no such route.
   var OPENROUTER_REFRESH_MS = 60 * 1000;
-  var orState = { data: null, asked: 0, inFlight: false, error: null, view: null, replacing: false, removeArmed: 0 };
+  var orState = { data: null, asked: 0, inFlight: false, error: null, blockedBy: null, replacing: false, removeArmed: 0 };
 
   function pollOpenRouter(force) {
     if (orState.inFlight || (peer && !peerChecked)) return;
@@ -7168,15 +7156,13 @@ ${SHARED_HELPERS}
     fetch(at('/teamclaude/openrouter'), { headers: { 'x-api-key': localStorage.getItem(KEY) || '' } })
       .then(function (res) {
         if (res.status === 401) { localStorage.removeItem(KEY); showKeybox(); return null; }
-        // The status poll got through with this key, so a refusal here is a
-        // client key, which may not read the operator's account.
-        if (res.status === 403) { orState.view = 'operator'; return null; }
-        if (res.status === 404) { orState.view = 'missing'; return null; }
+        if (res.status === 403) { orState.blockedBy = 'client-key'; return null; }
+        if (res.status === 404) { orState.blockedBy = 'older-proxy'; return null; }
         if (!res.ok) throw new Error('status ' + res.status);
         return res.json();
       })
       .then(function (d) {
-        if (d) { orState.data = d; orState.view = null; }
+        if (d) { orState.data = d; orState.blockedBy = null; }
         orState.error = null;
         renderOpenRouter();
       })
@@ -7192,8 +7178,8 @@ ${SHARED_HELPERS}
     var foot = document.getElementById('orFoot');
     body.textContent = '';
     hideInsightsTip();
-    var stop = orState.view === 'operator' ? 'Only the operator of this proxy can see the OpenRouter account. A client key cannot.'
-      : orState.view === 'missing' ? 'This instance runs a version without the OpenRouter page.'
+    var stop = orState.blockedBy === 'client-key' ? 'Only the operator of this proxy can see the OpenRouter account. A client key cannot.'
+      : orState.blockedBy === 'older-proxy' ? 'This instance runs a version without the OpenRouter page.'
       : !d ? (orState.error ? 'Cannot read the OpenRouter page from the proxy: ' + orState.error : 'Reading your OpenRouter account…')
       : null;
     meta.style.display = 'none';
@@ -7227,9 +7213,7 @@ ${SHARED_HELPERS}
     if (!v) return;
     meta.textContent = 'Read from openrouter.ai at ' + ovClock(d.at) + ' · refreshes every minute while this page is open';
     meta.style.display = '';
-    // Both halves refused alike: the setup card says it, and there is
-    // nothing read to draw or explain.
-    var nothing = v.keyRefused && v.tiles.every(function (t) { return t.value === '—'; });
+    var nothing = v.keyRefused && !v.anyRead;
     document.getElementById('orExplain').style.display = nothing ? 'none' : '';
     if (nothing) return;
     v.errors.forEach(function (msg) { body.appendChild(el('p', 'orwarn', msg)); });
@@ -7321,8 +7305,6 @@ ${SHARED_HELPERS}
     var wrap = el('div', 'ortablew');
     var table = el('table', 'ortable');
     var hr = el('tr');
-    // Spend first after the name: on a phone the table scrolls, and the
-    // money is what should be on screen without scrolling.
     [['Model', ''], ['Spent', 'num'], ['Share', ''], ['Requests', 'num'], ['Input', 'num'], ['Output', 'num']].forEach(function (h) { hr.appendChild(el('th', h[1], h[0])); });
     table.appendChild(hr);
     models.forEach(function (m) {
