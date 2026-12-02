@@ -3530,6 +3530,116 @@ export function fleetMissingText(data) {
   return 'Not counted: ' + missed.map(function (/** @type {any} */ m) { return m.name + ' (' + (why[m.state] || m.state) + ')'; }).join(', ') + '.';
 }
 
+// A UTC day from the OpenRouter reply ("2026-11-14") as the page prints it:
+// "Nov 14", or "Sat, Nov 14" where there is room. Read in UTC, since that is
+// how OpenRouter cuts its days; the viewer's zone would shift them by one.
+/** @param {string} date @param {boolean} [long] */
+export function orDayLabel(date, long) {
+  /** @type {Intl.DateTimeFormatOptions} */
+  var opts = { month: 'short', day: 'numeric', timeZone: 'UTC' };
+  if (long) opts.weekday = 'short';
+  return new Date(date + 'T00:00:00Z').toLocaleDateString('en-US', opts);
+}
+
+/**
+ * What the OpenRouter page draws from one `configured: true` reply of
+ * GET /teamclaude/openrouter (openrouter.js): the failures to say, each once
+ * (a refused key fails the balance and the activity alike), whether it was the
+ * key OpenRouter refused, the four tiles, the daily chart's scale, and the
+ * model rows. A half that failed leaves its tiles at a dash, never a zero.
+ * @param {any} d
+ */
+export function openRouterView(d) {
+  var halves = [d.credits, d.activity];
+  /** @type {string[]} */
+  var errors = [];
+  halves.forEach(function (/** @type {any} */ h) {
+    if (h && h.error != null && errors.indexOf(String(h.error)) < 0) errors.push(String(h.error));
+  });
+  var keyRefused = halves.some(function (/** @type {any} */ h) { return !!h && h.error != null && (h.status === 401 || h.status === 403); });
+  var credits = d.credits && d.credits.error == null ? d.credits : null;
+  var activity = d.activity && d.activity.error == null ? d.activity : null;
+  var t = activity ? activity.total : null;
+  var span = activity ? activity.days.length : 0;
+  var perDay = t && span ? t.cost / span : 0;
+  var tiles = [];
+  if (credits) {
+    var left = Number(credits.remaining) || 0;
+    var runway = activity && left > 0 && perDay > 0 ? left / perDay : null;
+    var days = runway == null ? 0 : Math.round(runway);
+    var pace = !activity ? ''
+      : left <= 0 ? ' · out of credits'
+      : runway == null ? ' · nothing spent lately'
+      : runway < 1 ? ' · under a day at your recent pace'
+      : runway >= 365 ? ' · over a year at your recent pace'
+      : ' · about ' + days + (days === 1 ? ' day' : ' days') + ' at your recent pace';
+    tiles.push({
+      name: 'Balance left',
+      value: left < 0 ? '-' + fmtUsd(-left) : fmtUsd(left),
+      note: fmtUsd(credits.used) + ' used of ' + fmtUsd(credits.purchased) + pace,
+      tone: left <= 0 || (runway != null && runway < 3) ? 'bad' : runway != null && runway < 14 ? 'warn' : 'ok',
+      fill: credits.purchased > 0 ? Math.max(0, Math.min(1, left / credits.purchased)) : null,
+    });
+  } else {
+    tiles.push({ name: 'Balance left', value: '—', note: 'not read', tone: '', fill: null });
+  }
+  var label = ', ' + span + ' days';
+  if (t) {
+    /** @type {string[]} */
+    var providers = [];
+    activity.models.forEach(function (/** @type {any} */ m) {
+      m.providers.forEach(function (/** @type {string} */ p) { if (providers.indexOf(p) < 0) providers.push(p); });
+    });
+    var nm = activity.models.length;
+    var cached = t.promptTokens > 0 ? Math.min(100, Math.round(t.cachedTokens / t.promptTokens * 100)) : 0;
+    tiles.push({ name: 'Spent' + label, value: fmtUsd(t.cost), tone: '', fill: null,
+      note: fmtUsd(perDay) + ' a day on average' + (t.byokCost > 0 ? ' · ' + fmtUsd(t.byokCost) + ' more on your own provider keys' : '') });
+    tiles.push({ name: 'Requests' + label, value: Number(t.requests).toLocaleString('en-US'), tone: '', fill: null,
+      note: nm + (nm === 1 ? ' model' : ' models') + ' · ' + providers.length + (providers.length === 1 ? ' provider' : ' providers') });
+    tiles.push({ name: 'Tokens' + label, value: fmtTokens(t.promptTokens + t.completionTokens), tone: '', fill: null,
+      note: fmtTokens(t.promptTokens) + ' in' + (cached ? ' (' + cached + '% cached)' : '') + ' · ' + fmtTokens(t.completionTokens) + ' out' });
+  } else {
+    ['Spent', 'Requests', 'Tokens'].forEach(function (n) { tiles.push({ name: n + ', 30 days', value: '—', note: 'not read', tone: '', fill: null }); });
+  }
+  var chart = null;
+  if (activity) {
+    var max = 0;
+    var peak = 0;
+    activity.days.forEach(function (/** @type {any} */ x, /** @type {number} */ i) { if (x.cost > max) { max = x.cost; peak = i; } });
+    chart = { top: niceCeil(max), peak: max > 0 ? peak : null };
+  }
+  var models = !activity ? [] : activity.models.map(function (/** @type {any} */ m) {
+    var slash = m.model.indexOf('/');
+    return {
+      author: slash > 0 ? m.model.slice(0, slash + 1) : '',
+      name: slash > 0 ? m.model.slice(slash + 1) : m.model,
+      providers: m.providers.length ? 'via ' + m.providers.join(', ') : '',
+      requests: Number(m.requests).toLocaleString('en-US'),
+      input: fmtTokens(m.promptTokens),
+      output: fmtTokens(m.completionTokens),
+      cost: fmtUsd(m.cost),
+      share: t && t.cost > 0 ? m.cost / t.cost : 0,
+    };
+  });
+  return { errors: errors, keyRefused: keyRefused, tiles: tiles, chart: chart, models: models };
+}
+
+/**
+ * The OpenRouter page's key form: `key` saves it, '' removes it.
+ * @param {string} key
+ * @param {string|null} proxyKey
+ */
+export function openRouterKeyRequest(key, proxyKey) {
+  return {
+    url: '/teamclaude/openrouter-key',
+    init: {
+      method: 'POST',
+      headers: { 'x-api-key': proxyKey || '', 'content-type': 'application/json' },
+      body: JSON.stringify({ key: key }),
+    },
+  };
+}
+
 /** How long the Quota page's banner says a Codex account got a new reset credit. */
 export const RESET_ALERT_NEW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -3559,6 +3669,7 @@ const SHARED_HELPERS = [
   accountSyncRequest, accountSyncUser, accountSyncOwnMode, accountSyncMembers, accountSyncLine, peerSyncCell, accountSyncApprovalHref, accountSyncSignInOutcome, accountSyncCancelOutcome, accountSyncOutcome,
   fmtTokens, fmtUsd, fmtUsdShort, niceCeil, insightsRangeText, spansYears, insightsChange, insightsBucketLabel, insightsSeries, stackSeries, seriesStats, recordedFrom, insightsDayKey, bucketAt, labelStep, pricedRequests, cacheHitRate, peakBucket, providerRows, topModels, fleetMissingText,
   costEstimated, sinceText, insightsTotals, runningTotals, rollingAverage, insightsTrend, calendarNote, insightsHeadline, insightsPace, monthTotals, calendarGrid, breakdownRows,
+  orDayLabel, openRouterView, openRouterKeyRequest,
 ].map(fn => fn.toString()).join('\n\n');
 
 // The constants ride along: `problems` closes over the thresholds and
@@ -4205,6 +4316,45 @@ const PAGE = `<!doctype html>
   .acbars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .acact { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line); }
   .acact .btn.rm { margin-left: auto; }
+  /* OpenRouter page: the Overview's tiles and chart card, plus a key form and
+     a model table. Spend is a chart series, so it takes the first series
+     colour rather than green, which means healthy everywhere else. */
+  .ormeta { font: 13px/1.6 var(--mono); color: var(--dim); margin: 0 0 14px; }
+  .orsetup { padding: 20px 24px; max-width: 720px; }
+  .orsetup h2 { margin: 8px 0 6px; font-size: 19px; font-weight: 700; letter-spacing: -.02em; text-transform: none; color: var(--text); }
+  .orsetup p { color: var(--dim); max-width: 64ch; }
+  .orsetup p.bad { color: var(--bad); }
+  .orform { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+  .orform input { flex: 1 1 280px; min-width: 0; font: 13px var(--mono); padding: 7px 12px; border-radius: 8px; border: 1px solid var(--line2); background: var(--bg); color: var(--text); }
+  .orform .btn { font-size: 13px; padding: 7px 16px; border-radius: 8px; }
+  /* The Overview's primary look (text on its own background), not the accent:
+     white on the light accent blue is under 3:1. */
+  .orform .btn.primary { background: var(--text); border-color: var(--text); color: var(--bg); font-weight: 600; }
+  .orform .btn.primary:hover { color: var(--bg); filter: brightness(.92); }
+  .orform input:focus-visible, .orform .btn:focus-visible, .oractions .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .orhow { margin-top: 12px; font-size: 12.5px; }
+  /* Text to copy, not a link: the page links to no other origin. */
+  .orhow .orurl { font-family: var(--mono); color: var(--text); user-select: all; }
+  #orStatus:not(:empty) { margin-top: 8px; }
+  .orwarn { display: flex; gap: 8px; align-items: baseline; margin-bottom: 14px; color: var(--text); }
+  .orwarn::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: var(--warn); flex: none; transform: translateY(-1px); }
+  .ortiles { margin-top: 0; }
+  .orchart { margin-top: 16px; }
+  .ortablew { overflow-x: auto; margin: 12px -8px 0; }
+  .ortable { font: 12.5px/1.4 var(--mono); }
+  .ortable th, .ortable td { padding: 8px; }
+  .ortable tr:last-child td { border-bottom: 0; }
+  .ortable td.m { font-family: var(--sans); font-size: 13px; min-width: 200px; }
+  .ortable td.m span { color: var(--dim); }
+  .ortable td.m b { font-weight: 600; }
+  .ortable td.m small { display: block; color: var(--dim); font-size: 12px; margin-top: 2px; }
+  .orshare { display: flex; align-items: center; gap: 8px; }
+  .orshare span { min-width: 4ch; }
+  .orshare i { width: 72px; height: 4px; border-radius: 2px; background: var(--track); overflow: hidden; flex: none; }
+  .orshare i b { display: block; height: 100%; background: var(--is1); }
+  .orfoot { margin-top: 16px; display: flex; gap: 12px 24px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; font-size: 12px; color: var(--dim); }
+  .orfoot p { max-width: 80ch; }
+  .oractions { display: flex; gap: 8px; }
   @media (max-width: 1080px) {
     .ovtiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .ovgrid { grid-template-columns: minmax(0, 1fr); }
@@ -4374,6 +4524,30 @@ const PAGE = `<!doctype html>
       <div id="accountCards" class="acgrid"></div>
     </section>
 
+    <section id="page-openrouter" style="display:none">
+      <p id="orMeta" class="ormeta" style="display:none"></p>
+      <div id="orBody"></div>
+      <div id="orSetup" class="ovcard orsetup" style="display:none">
+        <span id="orSetupLabel" class="ovlabel"></span>
+        <h2 id="orSetupTitle"></h2>
+        <p id="orSetupText"></p>
+        <form id="orForm" class="orform">
+          <input id="orKey" type="password" placeholder="sk-or-v1-…" autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="OpenRouter management key">
+          <button id="orSave" class="btn primary" type="submit">Save key</button>
+          <button id="orCancel" class="btn" type="button">Cancel</button>
+        </form>
+        <p class="orhow">Create one at <span class="orurl">openrouter.ai/settings/management-keys</span>. Read-only is enough: it reads your balance and activity but cannot run models or change anything. It is saved in this proxy's config file and sent only to openrouter.ai.</p>
+        <p id="orStatus" class="cardnote"></p>
+      </div>
+      <div id="orFoot" class="orfoot" style="display:none">
+        <p id="orExplain">The balance is credits bought minus credits used, today included. Activity covers the last 30 completed UTC days, so today's spend shows up tomorrow.</p>
+        <div class="oractions">
+          <button id="orReplace" class="btn" type="button">Replace key</button>
+          <button id="orRemove" class="btn danger" type="button">Remove key</button>
+        </div>
+      </div>
+    </section>
+
     <section id="page-logs" style="display:none">
       <div class="lghead">
         <h1 class="lgtitle">Logs</h1>
@@ -4536,6 +4710,7 @@ const PAGE = `<!doctype html>
     { key: 'clients', label: 'Clients', section: 'Overview', icon: 'M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM2 20a6 6 0 0 1 12 0M16 11a3 3 0 1 0 0-6M18 20a6 6 0 0 0-3-5.2' },
     { key: 'insights', label: 'Insights', section: 'Overview', icon: 'M4 20V10M10 20V4M16 20v-7M22 20H2' },
     { key: 'accounts', label: 'Accounts', section: 'Accounts', icon: 'M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z' },
+    { key: 'openrouter', label: 'OpenRouter', section: 'Accounts', icon: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM15 9.2C14.4 8.5 13.3 8 12 8c-1.7 0-3 .8-3 2s1.3 1.7 3 2 3 .8 3 2-1.3 2-3 2c-1.3 0-2.4-.5-3-1.2M12 6v2M12 16v2' },
     { key: 'logs', label: 'Logs', section: 'Observe', icon: 'M6 3h12v18H6zM9 8h6M9 12h6M9 16h4' },
     { key: 'problems', label: 'Problems', section: 'Observe', icon: 'M12 3l10 18H2zM12 10v4M12 17v.5' },
     { key: 'routing', label: 'Routing', section: 'Control', icon: 'M6 6a2 2 0 1 0 0-.01M18 18a2 2 0 1 0 0-.01M6 8v4a4 4 0 0 0 4 4h6' },
@@ -6977,6 +7152,237 @@ ${SHARED_HELPERS}
       .finally(function () { ins.inFlight = false; if (ins.range + '|' + insightsScope() !== want) pollInsights(true); });
   }
 
+  // The OpenRouter page. Asked only while the page is shown, at most once a
+  // minute (the proxy caches its own read for as long), since every ask is
+  // two calls to openrouter.ai with the operator's key. orState.view is what
+  // the page shows when there is no reply to draw: 'operator' for a client
+  // key, 'missing' for a linked instance whose proxy has no such route.
+  var OPENROUTER_REFRESH_MS = 60 * 1000;
+  var orState = { data: null, asked: 0, inFlight: false, error: null, view: null, replacing: false, removeArmed: 0 };
+
+  function pollOpenRouter(force) {
+    if (orState.inFlight || (peer && !peerChecked)) return;
+    if (!force && Date.now() - orState.asked < OPENROUTER_REFRESH_MS) return;
+    orState.asked = Date.now();
+    orState.inFlight = true;
+    fetch(at('/teamclaude/openrouter'), { headers: { 'x-api-key': localStorage.getItem(KEY) || '' } })
+      .then(function (res) {
+        if (res.status === 401) { localStorage.removeItem(KEY); showKeybox(); return null; }
+        // The status poll got through with this key, so a refusal here is a
+        // client key, which may not read the operator's account.
+        if (res.status === 403) { orState.view = 'operator'; return null; }
+        if (res.status === 404) { orState.view = 'missing'; return null; }
+        if (!res.ok) throw new Error('status ' + res.status);
+        return res.json();
+      })
+      .then(function (d) {
+        if (d) { orState.data = d; orState.view = null; }
+        orState.error = null;
+        renderOpenRouter();
+      })
+      .catch(function (e) { orState.error = e.message; renderOpenRouter(); })
+      .finally(function () { orState.inFlight = false; });
+  }
+
+  function renderOpenRouter() {
+    var d = orState.data;
+    var meta = document.getElementById('orMeta');
+    var body = document.getElementById('orBody');
+    var setup = document.getElementById('orSetup');
+    var foot = document.getElementById('orFoot');
+    body.textContent = '';
+    hideInsightsTip();
+    var stop = orState.view === 'operator' ? 'Only the operator of this proxy can see the OpenRouter account. A client key cannot.'
+      : orState.view === 'missing' ? 'This instance runs a version without the OpenRouter page.'
+      : !d ? (orState.error ? 'Cannot read the OpenRouter page from the proxy: ' + orState.error : 'Reading your OpenRouter account…')
+      : null;
+    meta.style.display = 'none';
+    if (stop) {
+      body.appendChild(el('p', 'ovempty', stop));
+      setup.style.display = 'none';
+      foot.style.display = 'none';
+      return;
+    }
+    var v = d.configured ? openRouterView(d) : null;
+    var showSetup = !v || v.keyRefused || orState.replacing;
+    setup.style.display = showSetup ? '' : 'none';
+    document.getElementById('orCancel').style.display = d.configured && orState.replacing ? '' : 'none';
+    var text = document.getElementById('orSetupText');
+    text.className = v && v.keyRefused && !orState.replacing ? 'bad' : '';
+    if (!v) {
+      document.getElementById('orSetupLabel').textContent = 'Not connected';
+      document.getElementById('orSetupTitle').textContent = 'See your OpenRouter balance and usage here';
+      text.textContent = 'Paste an OpenRouter management key. The page then shows what is left on the account, what you spent each day for the last 30 days, and which models the money and tokens went to.';
+    } else if (orState.replacing || !v.keyRefused) {
+      document.getElementById('orSetupLabel').textContent = 'Connected';
+      document.getElementById('orSetupTitle').textContent = 'Replace the OpenRouter key';
+      text.textContent = 'The new key takes over at once. The old one stays valid on openrouter.ai until you delete it there.';
+    } else {
+      document.getElementById('orSetupLabel').textContent = 'Key refused';
+      document.getElementById('orSetupTitle').textContent = 'The saved key does not work';
+      text.textContent = v.errors.join(' ');
+    }
+    foot.style.display = v ? '' : 'none';
+    document.getElementById('orReplace').style.display = showSetup ? 'none' : '';
+    if (!v) return;
+    meta.textContent = 'Read from openrouter.ai at ' + ovClock(d.at) + ' · refreshes every minute while this page is open';
+    meta.style.display = '';
+    // Both halves refused alike: the setup card says it, and there is
+    // nothing read to draw or explain.
+    var nothing = v.keyRefused && v.tiles.every(function (t) { return t.value === '—'; });
+    document.getElementById('orExplain').style.display = nothing ? 'none' : '';
+    if (nothing) return;
+    v.errors.forEach(function (msg) { body.appendChild(el('p', 'orwarn', msg)); });
+    var tiles = el('div', 'ovtiles ortiles');
+    v.tiles.forEach(function (t) { tiles.appendChild(ovTile(t.name, t.value, '', t.note, t.tone, t.fill)); });
+    body.appendChild(tiles);
+    if (!v.chart) return;
+    body.appendChild(renderOpenRouterChart(d.activity.days, v.chart));
+    body.appendChild(renderOpenRouterModels(v.models));
+  }
+
+  function renderOpenRouterChart(days, chart) {
+    var card = el('div', 'ovcard ovchart orchart');
+    card.appendChild(el('h2', '', 'Spend per day'));
+    var total = 0;
+    days.forEach(function (x) { total += x.cost; });
+    card.appendChild(el('div', 'ovlegend', chart.peak == null ? 'UTC days' : 'UTC days · point at a bar for its requests and tokens'));
+    if (chart.peak == null) {
+      card.appendChild(el('p', 'ovempty', 'Nothing spent on OpenRouter credits in these ' + days.length + ' days.'));
+      return card;
+    }
+    var W = 1000, H = 176, padT = 22;
+    var y = function (val) { return padT + (1 - val / chart.top) * (H - padT); };
+    var plot = el('div', 'ovplot');
+    var svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', role: 'img',
+      'aria-label': 'OpenRouter spend per UTC day over ' + days.length + ' days, ' + fmtUsd(total) + ' in all. The data table below lists each day.' }, plot);
+    [chart.top / 2, chart.top].forEach(function (val) {
+      paint(svgEl('line', { x1: 0, x2: W, y1: y(val), y2: y(val), 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke' }, svg), null, 'var(--line)');
+      var lab = el('span', 'ovy', fmtUsdShort(val));
+      lab.style.top = (y(val) / H * 100) + '%';
+      plot.appendChild(lab);
+    });
+    paint(svgEl('line', { x1: 0, x2: W, y1: H, y2: H, 'stroke-width': 1, 'vector-effect': 'non-scaling-stroke' }, svg), null, 'var(--line2)');
+    var n = days.length, slot = W / n, bw = Math.min(24, slot * 0.62);
+    var xPct = function (i) { return ((i + 0.5) * slot / W * 100) + '%'; };
+    days.forEach(function (x, i) {
+      if (x.cost > 0) paint(svgEl('rect', { x: i * slot + (slot - bw) / 2, y: y(x.cost), width: bw, height: Math.max(1.5, H - y(x.cost)), rx: 2 }, svg), 'var(--is1)');
+      var hit = svgEl('rect', { x: i * slot, y: 0, width: slot, height: H, fill: 'transparent' }, svg);
+      var show = function (e) {
+        showInsightsTip(e, orDayLabel(x.date, true) + ' (UTC)', [
+          { label: 'Spent', value: fmtUsd(x.cost), color: 'var(--is1)' },
+          { label: 'Requests', value: Number(x.requests).toLocaleString('en-US') },
+          { label: 'Tokens', value: fmtTokens(x.tokens) },
+        ]);
+      };
+      hit.addEventListener('mousemove', show);
+      hit.addEventListener('click', show);
+      hit.addEventListener('mouseleave', hideInsightsTip);
+    });
+    var peak = el('span', 'ovpeak', fmtUsdShort(days[chart.peak].cost));
+    peak.style.left = xPct(chart.peak);
+    peak.style.top = (y(days[chart.peak].cost) / H * 100) + '%';
+    plot.appendChild(peak);
+    card.appendChild(plot);
+    var xs = el('div', 'ovx');
+    xs.appendChild(el('span', 'first', orDayLabel(days[0].date)));
+    var mid = Math.floor((n - 1) / 2);
+    var midLab = el('span', '', orDayLabel(days[mid].date));
+    midLab.style.left = xPct(mid);
+    xs.appendChild(midLab);
+    xs.appendChild(el('span', 'last', orDayLabel(days[n - 1].date)));
+    card.appendChild(xs);
+    var details = el('details', 'ovtable');
+    details.appendChild(el('summary', '', 'Data table'));
+    var table = el('table');
+    var hr = el('tr');
+    ['Day (UTC)', 'Spent', 'Requests', 'Tokens'].forEach(function (h) { hr.appendChild(el('th', '', h)); });
+    table.appendChild(hr);
+    days.forEach(function (x) {
+      var tr = el('tr');
+      [orDayLabel(x.date, true), fmtUsd(x.cost), Number(x.requests).toLocaleString('en-US'), fmtTokens(x.tokens)].forEach(function (c) { tr.appendChild(el('td', '', c)); });
+      table.appendChild(tr);
+    });
+    details.appendChild(table);
+    card.appendChild(details);
+    return card;
+  }
+
+  function renderOpenRouterModels(models) {
+    var card = el('div', 'ovcard ovchart orchart');
+    var head = el('div', 'ovfhead');
+    head.appendChild(el('h2', '', 'Models'));
+    head.appendChild(el('span', 'ovfcount', models.length ? 'by spend' : ''));
+    card.appendChild(head);
+    if (!models.length) {
+      card.appendChild(el('p', 'ovempty', 'No requests in these 30 days.'));
+      return card;
+    }
+    var wrap = el('div', 'ortablew');
+    var table = el('table', 'ortable');
+    var hr = el('tr');
+    // Spend first after the name: on a phone the table scrolls, and the
+    // money is what should be on screen without scrolling.
+    [['Model', ''], ['Spent', 'num'], ['Share', ''], ['Requests', 'num'], ['Input', 'num'], ['Output', 'num']].forEach(function (h) { hr.appendChild(el('th', h[1], h[0])); });
+    table.appendChild(hr);
+    models.forEach(function (m) {
+      var tr = el('tr');
+      var name = el('td', 'm');
+      if (m.author) name.appendChild(el('span', '', m.author));
+      name.appendChild(el('b', '', m.name));
+      if (m.providers) name.appendChild(el('small', '', m.providers));
+      tr.appendChild(name);
+      tr.appendChild(el('td', 'num', m.cost));
+      var share = el('td');
+      var wrapShare = el('div', 'orshare');
+      var bar = el('i');
+      var fillBar = el('b');
+      fillBar.style.width = Math.round(m.share * 1000) / 10 + '%';
+      bar.appendChild(fillBar);
+      wrapShare.appendChild(bar);
+      wrapShare.appendChild(el('span', '', m.share > 0 && m.share < 0.005 ? '<1%' : Math.round(m.share * 100) + '%'));
+      share.appendChild(wrapShare);
+      tr.appendChild(share);
+      [m.requests, m.input, m.output].forEach(function (c) { tr.appendChild(el('td', 'num', c)); });
+      table.appendChild(tr);
+    });
+    wrap.appendChild(table);
+    card.appendChild(wrap);
+    return card;
+  }
+
+  function saveOpenRouterKey(key, btn) {
+    var status = document.getElementById('orStatus');
+    btn.disabled = true;
+    status.className = 'cardnote';
+    status.textContent = key ? 'Saving…' : 'Removing…';
+    var r = openRouterKeyRequest(key, localStorage.getItem(KEY));
+    fetch(at(r.url), r.init)
+      .then(function (res) {
+        if (res.status === 401) { localStorage.removeItem(KEY); showKeybox(); return null; }
+        return res.json().catch(function () { return { ok: false, error: 'status ' + res.status }; });
+      })
+      .then(function (json) {
+        if (!json) return;
+        if (!json.ok) {
+          status.className = 'cardnote error';
+          status.textContent = (key ? 'The key was not saved: ' : 'The key was not removed: ') + (json.error || 'unknown error');
+          return;
+        }
+        status.textContent = '';
+        document.getElementById('orKey').value = '';
+        orState.replacing = false;
+        orState.data = null;
+        renderOpenRouter();
+        pollOpenRouter(true);
+      })
+      .catch(function (e) {
+        status.className = 'cardnote error';
+        status.textContent = 'Cannot reach the proxy: ' + e.message;
+      })
+      .finally(function () { btn.disabled = false; });
+  }
+
   function svgEl(tag, attrs, parent) {
     var n = document.createElementNS(SVGNS, tag);
     for (var k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) n.setAttribute(k, attrs[k]);
@@ -8714,6 +9120,7 @@ ${SHARED_HELPERS}
           if (ins.data && ins.drawn !== insightsDrawnKey()) renderInsights();
           pollInsights(false);
         }
+        if (currentPage === 'openrouter') pollOpenRouter(false);
       })
       .catch(function (e) {
         var err = document.getElementById('err');
@@ -8773,6 +9180,7 @@ ${SHARED_HELPERS}
     if (drawsRequestStrips(currentPage) && lastStatus && !logsRefused) pollLogs();
     hideInsightsTip();
     if (page.key === 'insights') { renderInsights(); pollInsights(false); }
+    if (page.key === 'openrouter') { renderOpenRouter(); pollOpenRouter(false); }
     if (page.key === 'settings' && lastStatus) { renderLinks(lastStatus); renderSync(lastStatus); }
     // Read afresh on each visit: teamclaude connect may have changed a file since.
     if (page.key === 'clients') {
@@ -8854,6 +9262,42 @@ ${SHARED_HELPERS}
     if (lastStatus) renderAccountsPage(lastStatus);
   });
   document.getElementById('ovOpenLogs').addEventListener('click', function () { showPage('logs'); });
+  document.getElementById('orForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var key = document.getElementById('orKey').value.trim();
+    if (!key) {
+      var status = document.getElementById('orStatus');
+      status.className = 'cardnote error';
+      status.textContent = 'Paste the key first.';
+      return;
+    }
+    saveOpenRouterKey(key, document.getElementById('orSave'));
+  });
+  document.getElementById('orReplace').addEventListener('click', function () {
+    orState.replacing = true;
+    renderOpenRouter();
+    document.getElementById('orKey').focus();
+  });
+  document.getElementById('orCancel').addEventListener('click', function () {
+    orState.replacing = false;
+    document.getElementById('orKey').value = '';
+    document.getElementById('orStatus').textContent = '';
+    renderOpenRouter();
+  });
+  // Removing asks twice: OpenRouter shows a key only once, so a stray click
+  // would mean making a new one.
+  document.getElementById('orRemove').addEventListener('click', function () {
+    var btn = this;
+    if (Date.now() - orState.removeArmed > 5000) {
+      orState.removeArmed = Date.now();
+      btn.textContent = 'Click again to remove';
+      setTimeout(function () { if (Date.now() - orState.removeArmed >= 5000) btn.textContent = 'Remove key'; }, 5000);
+      return;
+    }
+    orState.removeArmed = 0;
+    btn.textContent = 'Remove key';
+    saveOpenRouterKey('', btn);
+  });
   document.getElementById('instance').addEventListener('change', function () { pickInstance(this.value); });
   document.getElementById('instanceBack').addEventListener('click', function () { pickInstance(''); });
   document.getElementById('forgetKey').addEventListener('click', forgetKey);
