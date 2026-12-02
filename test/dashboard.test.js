@@ -193,7 +193,7 @@ test('the Fable column is named for the newest Fable model the fleet served', ()
   ]), 'Fable 5.1');
 });
 
-test('a summary card pools one column across the enabled accounts that report it', () => {
+test('a pool sums one column across the enabled accounts that report it', () => {
   const now = 1_000;
   const pool = poolSummary([
     { name: 'a', quota: { unified7d: 0.2, unified7dReset: now + 5_000 } },
@@ -205,11 +205,8 @@ test('a summary card pools one column across the enabled accounts that report it
   assert.equal(pool.count, 2);
   assert.ok(Math.abs(pool.left - 0.9) < 1e-9);
   assert.deepEqual(pool.segments.map((/** @type {any} */ x) => x.name), ['a', 'b']);
-  assert.deepEqual(pool.soonest, { name: 'b', resetAt: now + 2_000 });
   // `d` has a weekly column with no reading: counted, not guessed.
   assert.equal(pool.unknown, 1);
-  // A reset already past is not "the soonest".
-  assert.equal(poolSummary([{ name: 'a', quota: { unified7d: 0.1, unified7dReset: now - 1 } }], 2, 'Fable', now).soonest, null);
 });
 
 test('tabs list Claude, Codex, then each backend host, with counts', () => {
@@ -241,7 +238,6 @@ test('the five-hour pool uses session readings and resets independently of weekl
     { name: 'a', left: 0.8, tone: 'ok' },
     { name: 'b', left: 0.25, tone: 'warn' },
   ]);
-  assert.deepEqual(pool.soonest, { name: 'b', resetAt: now + 3600000 });
   assert.equal(pool.unknown, 1);
 });
 
@@ -406,6 +402,12 @@ test('quotaRow\'s line under the name says why an account is blocked, that it is
   assert.deepEqual(spent.facts[0], ['Blocked', 'local switch threshold reached', 'bad'], 'the reason is still in the drawer');
   // A rate-limit hold is not the spent window's doing, so it keeps the line.
   assert.equal(quotaRow({ name: 'f', provider: 'anthropic', unavailable: 'throttled', quota: ledgerQuota(now, { h5: 1, d7: 0.1 }) }, { status: {}, now }).sub.text, 'blocked: upstream 429 hold');
+
+  // Whatever takes the line, the drawer still names the plan.
+  const spentPlan = quotaRow({ name: 'g', provider: 'anthropic', plan: 'Max 20x', unavailable: 'error', quota: ledgerQuota(now, { h5: 1, d7: 0.1 }) }, { status: {}, now });
+  assert.equal(spentPlan.sub.text.includes('Max 20x'), false);
+  assert.deepEqual(spentPlan.facts.find(f => f[0] === 'Plan'), ['Plan', 'Max 20x', '']);
+  assert.equal(quotaRow({ name: 'h', provider: 'anthropic', quota: {} }, { status: {}, now }).facts.some(f => f[0] === 'Plan'), false, 'no plan, no fact');
 });
 
 test('quotaRow is back when the latest spent window resets, and names that window', () => {
@@ -528,6 +530,14 @@ test('quotaSection\'s head is one string: how many accounts serve, who is curren
   assert.equal(quotaSection('anthropic', [{ account: { name: 'solo', provider: 'anthropic', disabled: true, quota: {} } }], { status: {}, now }).head, '1 account · 0 serving');
   // A disabled account serves nothing, however much it has left.
   assert.equal(quotaSection('anthropic', [{ account: { name: 'a', provider: 'anthropic', quota: {} } }, { account: { name: 'b', provider: 'anthropic', disabled: true, quota: {} } }], { status: { currentAccount: 'a' }, now }).head, '2 accounts · 1 serving · current a');
+});
+
+test('quotaSection widens the action column where a row carries Refresh quota', () => {
+  const now = Date.now();
+  const unread = { account: { name: 'g', provider: 'anthropic', quota: {} }, probe: { name: 'g', status: 'never' } };
+  const section = quotaSection('anthropic', [unread], { status: {}, now });
+  assert.ok(section.rows[0].actions.includes('refresh'), 'an account with no reading keeps the button on its row');
+  assert.equal(section.wideActions, true);
 });
 
 test('quotaSection widens the action column where a reset credit makes a longer button', () => {

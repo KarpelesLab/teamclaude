@@ -2000,15 +2000,15 @@ export function accountQuotaExhausted(account, now) {
 
 // One provider's quota pooled, for its Quota section: how much of one column is
 // left across the accounts that report it (five accounts at 80% left read
-// "4.0 / 5 left"), a segment per account, and the soonest reset among them.
-// `slot` is an accountMeters column. A disabled account is left out, since
-// nothing will spend it; one with no reading for the column is counted as
-// unknown, not guessed at.
+// "4.0 / 5 left"), a segment per account, and how many of them are spent and
+// when the first of those is back. `slot` is an accountMeters column. A
+// disabled account is left out, since nothing will spend it; one with no
+// reading for the column is counted as unknown, not guessed at.
 /** @param {any[]} accounts @param {number} slot @param {string} [fable] @param {number} [now] */
 export function poolSummary(accounts, slot, fable, now) {
   var at = now == null ? Date.now() : now;
-  /** @type {{ label: string|null, count: number, left: number, segments: Array<any>, soonest: any, unknown: number, spent: number, nextBack: number|null }} */
-  var out = { label: null, count: 0, left: 0, segments: [], soonest: null, unknown: 0, spent: 0, nextBack: null };
+  /** @type {{ label: string|null, count: number, left: number, segments: Array<any>, unknown: number, spent: number, nextBack: number|null }} */
+  var out = { label: null, count: 0, left: 0, segments: [], unknown: 0, spent: 0, nextBack: null };
   (accounts || []).forEach(function (a) {
     if (!a || a.disabled) return;
     var m = accountMeters(a, fable, at).slots[slot];
@@ -2022,9 +2022,6 @@ export function poolSummary(accounts, slot, fable, now) {
     out.left += m.left;
     out.segments.push({ name: a.name, left: m.left, tone: m.tone });
     var r = typeof m.resetAt === 'number' ? m.resetAt : NaN;
-    if (isFinite(r) && r > at && (!out.soonest || r < out.soonest.resetAt)) out.soonest = { name: a.name, resetAt: r };
-    // Spent windows, apart from the soonest reset of any: the Quota page's pool
-    // footer says how many are spent and when the first of them is back.
     if (exhaustedMeter(m, at)) {
       out.spent++;
       if (isFinite(r) && r > at && (out.nextBack == null || r < out.nextBack)) out.nextBack = r;
@@ -2619,6 +2616,8 @@ export function quotaRow(account, ctx) {
   var facts = [];
   if (blockedText) facts.push(['Blocked', blockedText, 'bad']);
   if (denialText) facts.push(['Denied', denialText, 'bad']);
+  // The line under the name gives the plan only while nothing louder needs it.
+  if (plan) facts.push(['Plan', plan, '']);
   if (meters.text) facts.push(['Reading', meters.text, '']);
   if (credit) facts.push(['Credit', credit, '']);
   if (outside) facts.push(['Outside use', outside, '']);
@@ -2765,7 +2764,8 @@ export function quotaSection(group, entries, ctx) {
       nextBackAt: backs.length ? backs[0] : null, lastBackAt: backs.length ? backs[backs.length - 1] : null,
       shown: chosen != null ? chosen : members.length > 3 ? false : true,
     },
-    wideActions: rows.some(function (r) { return r.resetsLeft != null || r.actions.indexOf('reset') >= 0; }),
+    // "Confirm reset" and "Refresh quota" are the two labels too long for the narrow column.
+    wideActions: rows.some(function (r) { return r.resetsLeft != null || r.actions.indexOf('reset') >= 0 || r.actions.indexOf('refresh') >= 0; }),
   };
 }
 
@@ -4047,7 +4047,8 @@ const PAGE = `<!doctype html>
   #page-quota .q-act .btn:disabled { color: var(--dim); }
   #page-quota .q-act .btn.danger, #page-quota .q-act .btn.danger:hover { background: transparent; border-color: var(--bad); color: var(--bad); }
   .q-resets { font-size: 12px; color: var(--faint); }
-  .q-fold { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--dim); }
+  .q-fold { padding: 12px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--dim); }
+  .q-foldc { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
   .q-fold .btn { margin-left: auto; }
   .q-drawer { padding: 20px 12px 24px 32px; border-bottom: 1px solid var(--line); background: var(--panel); }
   .q-detail { display: grid; gap: 20px; }
@@ -5335,7 +5336,7 @@ ${SHARED_HELPERS}
     var table = el('div', 'q-table');
     table.setAttribute('role', 'table');
     table.setAttribute('aria-label', section.label + ' accounts');
-    // The action column is as wide as its widest button: "Confirm reset" where a reset credit exists.
+    // The action column is as wide as its widest button: "Confirm reset" or "Refresh quota" where a row has one.
     table.style.cssText = '--n:' + Math.max(1, section.columns.length) + ';--act:' + (section.wideActions ? '136px' : '96px');
     if (section.rows.length || (ex.shown && ex.rows.length)) {
       var thead = el('div', 'q-tr q-thead');
@@ -5356,17 +5357,22 @@ ${SHARED_HELPERS}
     }
     section.rows.forEach(function (r) { quotaRowInto(table, r, section, s); });
     if (ex.count) {
+      // A row of the table like the drawer, so a screen reader meets no stray child.
       var fold = el('div', 'q-fold');
+      fold.setAttribute('role', 'row');
+      var foldCell = el('div', 'q-foldc');
+      foldCell.setAttribute('role', 'cell');
       var text = ex.count + ' exhausted';
       if (ex.nextBackAt != null) text += ' · next back in ' + fmtUntil((ex.nextBackAt - Date.now()) / 1000);
       if (ex.count > 1 && ex.lastBackAt != null) text += ' · all back by ' + fmtClock(ex.lastBackAt);
-      fold.appendChild(el('span', '', text));
+      foldCell.appendChild(el('span', '', text));
       var toggle = quotaControl('fold:' + section.group, button('btn', ex.shown ? 'Hide exhausted' : 'Show ' + ex.count + ' exhausted', function () {
         quotaShown[section.group] = !ex.shown;
         quotaRender();
       }));
       toggle.setAttribute('aria-expanded', String(ex.shown));
-      fold.appendChild(toggle);
+      foldCell.appendChild(toggle);
+      fold.appendChild(foldCell);
       table.appendChild(fold);
       if (ex.shown) ex.rows.forEach(function (r) { quotaRowInto(table, r, section, s); });
     }
