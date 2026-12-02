@@ -1129,9 +1129,12 @@ export async function installComposeUpdate(opts = {}) {
     if (wroteUpdater && updaterFile) await rm(updaterFile, { force: true }).catch(() => {});
     return /** @type {{ ok: false, error: string }} */ ({ ok: false, error });
   };
-  // Read before the units are rewritten: the button an earlier install set up,
-  // which this one cannot set up again.
-  const staleUpdater = c.kind === 'systemd' && !plan.dashboard ? await installedUpdaterFile(c) : null;
+  // Read before the units are rewritten: the updater file an earlier install
+  // wrote. It goes unless this install wrote that same file, because a proxy
+  // that still finds it offers a button no unit watches: this install could
+  // not set the button up, or the data directory has moved.
+  const earlierUpdater = c.kind === 'systemd' ? await installedUpdaterFile(c) : null;
+  const staleUpdater = earlierUpdater && earlierUpdater !== updaterFile ? earlierUpdater : null;
 
   await mkdir(dirname(units.servicePath), { recursive: true });
   await writeFile(units.servicePath, units.serviceText, { mode: 0o644 });

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -596,6 +596,53 @@ test('a build that fails and a command that dies under set -e both end as failed
     const two = await t.status();
     assert.equal(two.state, 'failed');
     assert.match(two.message, /stopped unexpectedly/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('a click a hand run refuses says so, rather than leaving the last result on the page', async (tc) => {
+  if (spawnSync('flock', ['--version']).error) {
+    tc.skip('flock is not installed');
+    return;
+  }
+  const t = await setup();
+  /** @type {import('node:child_process').ChildProcess | undefined} */
+  let holder;
+  try {
+    await mkdir(join(t.repo, '.git'), { recursive: true });
+    holder = spawn('flock', [join(t.repo, '.git', 'redeploy.lock'), 'sh', '-c', 'echo held; exec sleep 60'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    await new Promise((resolve) => holder?.stdout?.once('data', resolve));
+    // The last run finished; the one holding the lock now was started by hand and reports nothing.
+    await writeFile(t.files.status, '{"state":"updated"}\n');
+    await writeFile(t.files.request, '{}');
+    const r = t.runWith(t.reporting, '--no-pull');
+    assert.equal(r.status, 1);
+    const final = await t.status();
+    assert.equal(final.state, 'failed');
+    assert.match(final.message, /Another update is already running/);
+    assert.equal(existsSync(t.files.request), false);
+  } finally {
+    if (holder?.pid) process.kill(-holder.pid, 'SIGKILL');
+    await t.cleanup();
+  }
+});
+
+test('a directory, or a link to one, planted at the status or log name is never written into', async () => {
+  const t = await setup();
+  try {
+    await t.mark('new_is_healthy');
+    const hostDir = join(t.root, 'host-dir');
+    await mkdir(hostDir);
+    await symlink(hostDir, t.reporting.TEAMCLAUDE_UPDATE_STATUS);
+    await mkdir(t.reporting.TEAMCLAUDE_UPDATE_LOG);
+    const r = t.runWith(t.reporting, '--no-pull');
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(await readdir(hostDir), [], 'nothing lands in the host directory the link pointed at');
+    assert.deepEqual(await readdir(t.reporting.TEAMCLAUDE_UPDATE_LOG), [], 'nothing lands in a directory at the log name');
+    // The link was a name in the data directory, and the status replaced it.
+    assert.ok((await lstat(t.reporting.TEAMCLAUDE_UPDATE_STATUS)).isFile());
+    assert.equal((await t.status()).state, 'updated');
   } finally {
     await t.cleanup();
   }

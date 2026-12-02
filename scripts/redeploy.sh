@@ -86,6 +86,11 @@ json_or_null() { if [ -n "$1" ]; then json_str "$1"; else printf null; fi; }
 # fails the write instead of following a link.
 fresh_name() { printf '%s.%s.%s%s.tmp' "$1" "$$" "$RANDOM" "$RANDOM"; }
 
+# Rename $1 over the name $2 and never into a directory found there: plain mv
+# moves the file into a directory, or into the directory a link points at.
+# GNU mv takes -T for that, and BSD mv (macOS) -h for a link.
+place() { mv -fT "$1" "$2" 2>/dev/null || mv -fh "$1" "$2" 2>/dev/null; }
+
 # report STATE STEP MESSAGE rewrites the status file, when the environment
 # names one. STEP is pull, build, start or switch, or - once the run is over.
 # The write is a fresh file and a rename, so the proxy never reads half of it
@@ -105,7 +110,7 @@ report() {
     set -C
     printf '{"state":%s,"step":%s,"mode":%s,"from":%s,"to":%s,"startedAt":%s,"finishedAt":%s,"message":%s}\n' \
       "$(json_str "$1")" "$step" "$(json_or_null "$mode")" "$(json_or_null "$from")" "$(json_or_null "$to")" \
-      "$(json_str "$started")" "$finished" "$(json_str "$3")" >"$tmp" && mv -f "$tmp" "$status_file"
+      "$(json_str "$started")" "$finished" "$(json_str "$3")" >"$tmp" && place "$tmp" "$status_file"
   ) 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
 }
 
@@ -120,7 +125,11 @@ fail_with() {
 # start this run again at once, and again, until the service manager's start
 # limit switches the path unit off for good. The continuation of a run (the
 # re-exec after a pull) has nothing left to delete.
-if [ -n "$request_file" ] && [ -z "${TEAMCLAUDE_REDEPLOY_RUN:-}" ]; then rm -f "$request_file" 2>/dev/null || true; fi
+clicked=
+if [ -n "$request_file" ] && [ -z "${TEAMCLAUDE_REDEPLOY_RUN:-}" ] && [ -e "$request_file" ]; then
+  clicked=1
+  rm -f "$request_file" 2>/dev/null || true
+fi
 
 # Run from the checkout root, wherever the script is called from, so
 # docker compose finds the docker-compose.yml that sits next to the source.
@@ -132,7 +141,17 @@ cd "$(dirname "$0")/.."
 # the lock still held (TEAMCLAUDE_REDEPLOY_RUN says so), so they only re-check it.
 if command -v flock >/dev/null; then
   [ -n "${TEAMCLAUDE_REDEPLOY_RUN:-}" ] || exec 9>"$(git rev-parse --git-dir)/redeploy.lock"
-  flock -n 9 || die "another redeploy is already running"
+  if ! flock -n 9; then
+    # Runs the host starts share one service unit and never overlap, so the
+    # holder is usually a run by hand, which reports nothing. A click it
+    # refused then says so rather than leaving the last run's result on the
+    # page. A holder that reports keeps its own status.
+    if [ -n "$clicked" ] && [ -n "$status_file" ] && ! grep -q '"state":"running"' "$status_file" 2>/dev/null; then
+      started=$(now)
+      report failed - "Another update is already running on this host; click Update again when it has finished"
+    fi
+    die "another redeploy is already running"
+  fi
 
 fi
 
@@ -170,10 +189,11 @@ if [ -n "$log_file" ] && [ -z "${TEAMCLAUDE_REDEPLOY_LOGGED:-}" ]; then
   if exec 3>"$log_tmp"; then logged=1; else logged=; fi
   set +C
   umask "$old_umask"
-  if [ -n "$logged" ] && mv -f "$log_tmp" "$log_file" 2>/dev/null; then
+  if [ -n "$logged" ] && place "$log_tmp" "$log_file"; then
     TEAMCLAUDE_REDEPLOY_LOGGED=1 scripts/redeploy.sh "$@" 3>&- 2>&1 | { tee -a /dev/fd/3 2>/dev/null || cat; } || rc=${PIPESTATUS[0]}
   else
     # A log that cannot be made must not stop an update.
+    if [ -n "$logged" ]; then rm -f "$log_tmp" 2>/dev/null || true; fi
     TEAMCLAUDE_REDEPLOY_LOGGED=1 scripts/redeploy.sh "$@" 3>&- || rc=$?
   fi
   exit "$rc"

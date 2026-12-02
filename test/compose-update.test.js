@@ -1182,6 +1182,33 @@ test('installing again where the button cannot work takes the old button down', 
   }
 });
 
+test('installing again after the data directory moved removes the updater file at the old place', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    const moved = join(t.home, 'data2');
+    await mkdir(moved);
+    t.docker.stdout = JSON.stringify(composeJson(moved));
+    const again = await installComposeUpdate(t.base);
+    assert.equal(again.ok, true);
+    assert.equal(existsSync(t.files.updater), false, 'no proxy finds a button at the old place');
+    assert.ok(existsSync(updateFiles(join(moved, 'teamclaude.json')).updater));
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('installing again in the same place keeps the updater file', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    assert.ok(existsSync(t.files.updater));
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('uninstall removes the path unit and the updater file as well', async () => {
   const t = await setup();
   try {
