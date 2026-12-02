@@ -843,6 +843,109 @@ export function selfInstanceLabel(self) {
   return self && typeof self.name === 'string' && self.name ? self.name : 'This machine';
 }
 
+/**
+ * GET or POST for one machine's update (/teamclaude/update). The page sends it
+ * to a linked machine through the relay, the way every other call to one goes.
+ * The POST has no body: the host's updater decides what to pull.
+ *
+ * @param {'GET'|'POST'} method
+ * @param {string|null|undefined} key
+ */
+export function updateRequest(method, key) {
+  return { url: '/teamclaude/update', init: { method: method, headers: { 'x-api-key': key || '' } } };
+}
+
+/**
+ * What one machine's row in the Updates card says, from the last answer to its
+ * GET. `read.status` is the HTTP status, 0 when the request itself failed; the
+ * proxy serving the page is replaced while it updates, so a failed request
+ * there is a few seconds of "Reconnecting…", not an error. `read.last` is the
+ * last good answer, which tells an update in progress apart from a machine
+ * that is simply down. `ago` turns a timestamp into "5m ago".
+ *
+ * `busy` is whether to keep asking quickly; `canUpdate` whether the button is on.
+ *
+ * @param {{ status: number, body: any, last?: any, posting?: boolean }|null|undefined} read  null before the first answer
+ * @param {(ts: any) => string} ago
+ * @returns {{ state: string, version: string, kind: string, text: string, busy: boolean, canUpdate: boolean, log: string[]|null, posting: boolean }}
+ */
+export function updateRowView(read, ago) {
+  var short = function (/** @type {any} */ rev) { return typeof rev === 'string' && rev ? rev.slice(0, 7) : ''; };
+  var inFlight = function (/** @type {any} */ v) { return !!v && (v.phase === 'requested' || v.phase === 'running'); };
+  var posting = !!(read && read.posting);
+  var out = { state: 'ok', version: '—', kind: '', text: '', busy: posting, canUpdate: false, log: /** @type {string[]|null} */ (null), posting: posting };
+  if (!read) return Object.assign(out, { state: 'checking', text: 'Checking…' });
+  var status = read.status;
+  var body = read.body && typeof read.body === 'object' ? read.body : {};
+  var last = read.last && typeof read.last === 'object' ? read.last : null;
+  var running = function (/** @type {any} */ v) {
+    var r = v && v.running;
+    return r && r.version ? r.version + (short(r.revision) ? ' (' + short(r.revision) + ')' : '') : '—';
+  };
+  if (status === 0 || (status === 502 && body.unreachable)) {
+    // Mid-update the machine is expected to vanish for a moment.
+    if (status === 0 || inFlight(last)) return Object.assign(out, { state: 'reconnecting', version: running(last), kind: 'warn', text: 'Reconnecting…', busy: inFlight(last) || posting });
+    return Object.assign(out, { state: 'offline', kind: 'error', text: 'Offline' });
+  }
+  if (status === 404) return Object.assign(out, { state: 'unsupported', kind: 'warn', text: 'Runs a version without the Update button; update it once by hand.' });
+  if (status === 401 || status === 403) return Object.assign(out, { state: 'denied', kind: 'error', text: 'This key is not allowed to update this machine.' });
+  if (status !== 200 || body.ok === false) {
+    return Object.assign(out, { state: 'error', kind: 'error', text: 'Could not read its update status (HTTP ' + status + ')' + (typeof body.error === 'string' && body.error ? ': ' + body.error : '') + '.' });
+  }
+  var run = body.run && typeof body.run === 'object' ? body.run : {};
+  var phase = body.phase;
+  var stuck = !!body.stuck;
+  /** @type {{ [step: string]: string }} */
+  var steps = {
+    pull: 'Pulling from GitHub…',
+    build: 'Building the new version; the current one keeps serving…',
+    start: 'Starting the new version beside the current one…',
+    switch: 'Moving traffic to the new version…',
+  };
+  /** @type {{ [phase: string]: { kind: string, text: string } }} */
+  var phases = {
+    unavailable: { kind: 'warn', text: 'Not set up. On its host, run `teamclaude update compose install` in the checkout docker compose builds.' },
+    idle: { kind: 'ok', text: 'Ready' + (body.updater && body.updater.every ? ' · checks for updates every ' + body.updater.every : '') },
+    requested: stuck
+      ? { kind: 'warn', text: 'The host has not picked this up. Check `teamclaude update compose status` on that host.' }
+      : { kind: '', text: 'Waiting for the host to start…' },
+    running: stuck
+      ? { kind: 'warn', text: 'This update seems to have stopped (started ' + ago(run.startedAt) + ').' }
+      : { kind: '', text: steps[run.step] || 'Updating…' },
+    updated: { kind: 'ok', text: ('Updated ' + (short(run.from) ? short(run.from) + ' → ' : 'to ') + short(run.to) + ' ' + ago(run.finishedAt || run.startedAt)).trim() },
+    current: { kind: 'ok', text: ('Up to date (' + (short(run.to) || short(run.from) || short(body.running && body.running.revision)) + ') ' + ago(run.finishedAt || run.startedAt)).trim() },
+    failed: { kind: 'error', text: 'Update failed: ' + (run.message || 'no reason given') },
+    'rolled-back': { kind: 'warn', text: 'The new version did not come up; the previous one is back. ' + (run.message || '') },
+  };
+  var p = phases[phase] || { kind: 'warn', text: 'Unknown update state' + (phase ? ' (' + phase + ')' : '') + '.' };
+  var lines = Array.isArray(body.log) ? body.log.map(String) : [];
+  return Object.assign(out, {
+    version: running(body),
+    kind: p.kind,
+    text: p.text.trim(),
+    busy: inFlight(body) || posting,
+    canUpdate: phase !== 'unavailable' && !!phases[phase] && (!inFlight(body) || stuck) && !posting,
+    log: phase === 'failed' || phase === 'rolled-back' ? lines : null,
+  });
+}
+
+/**
+ * What a POST to /teamclaude/update answered, for the note beside the row.
+ * Null when it went through: the row's own status says what happens next.
+ *
+ * @param {number} status  0 when the request itself failed
+ * @param {any} body
+ * @returns {{ kind: string, text: string }|null}
+ */
+export function updateOutcome(status, body) {
+  if (status === 202) return null;
+  var why = body && typeof body.error === 'string' && body.error ? body.error : '';
+  if (status === 0) return { kind: 'error', text: 'Could not send the request. Try again in a moment.' };
+  if (status === 404) return { kind: 'warn', text: 'Runs a version without the Update button; update it once by hand.' };
+  if (status === 401 || status === 403) return { kind: 'error', text: 'This key is not allowed to update this machine.' };
+  return { kind: 'error', text: 'Could not start the update' + (why ? ': ' + why : ' (HTTP ' + status + ')') };
+}
+
 // What to tell the operator afterwards. The endpoint answers `ok` for the choice
 // being recorded and `eligible` for whether traffic will actually follow it —
 // two different things, and a bare "done" would be a lie for a spent target.
@@ -3542,7 +3645,7 @@ export const REDEEM_UNCERTAIN_TEXT = 'no answer to the reset; it may still have 
 const SHARED_HELPERS = [
   scopedWeeklyRows, accountTokens, modelLabel, recentModelLabels, providerLabel, thresholdBadgeText, accountBadges, sessionRows, sessionPinsText, filterSessionRows, sortRows, uniqSorted,
   switchRequest, switchOutcome, accountControlRequest, accountControlOutcome, thresholdRequest, thresholdPercentText, thresholdOutcome, routeRows, refusedUpstream, problems, usageFor,
-  probeIntervalOptions, probeIntervalRequest, probeIntervalOutcome, instanceNameRequest, instanceNameOutcome, instanceAddressRequest, instanceAddressOutcome, linkSelfWithAddress, selfInstanceLabel,
+  probeIntervalOptions, probeIntervalRequest, probeIntervalOutcome, instanceNameRequest, instanceNameOutcome, instanceAddressRequest, instanceAddressOutcome, linkSelfWithAddress, selfInstanceLabel, updateRequest, updateRowView, updateOutcome,
   passwordLoginRequest, passwordLoginOutcome, dashboardLoginRequest, dashboardLoginOutcome,
   outsideSpendHideRequest, outsideSpendHideOutcome, outsideSpendText, forecastText, fleetForecastText, showSessionRow, showWeeklyRow, callerCan, callerNotice, cardNoteKey, accountEmailLine, cardNoteFor, backendQuotaRows,
   canRefreshQuota, refreshQuotaRequest, refreshQuotaOutcome, creditText,
@@ -3792,6 +3895,11 @@ const PAGE = `<!doctype html>
   .links ol li + li { margin-top: 6px; }
   .links .issued .line input { flex: 1 1 220px; min-width: 0; }
   .links td.sync .btn { margin-left: 6px; }
+  .upd .ckh .btn { margin-left: auto; }
+  .upd code { font: 12px var(--mono); overflow-wrap: anywhere; }
+  .upd td.us { overflow-wrap: anywhere; }
+  .upd pre.log { max-height: 180px; overflow: auto; margin: 6px 0 0; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .upd .st + .btn, .upd .st + .st { margin-left: 8px; }
   /* The store of your own instances, under the callback.net controls. */
   .links .ownsync { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
   .links .ownsync .hint { margin: 4px 0 0; }
@@ -4079,6 +4187,17 @@ const PAGE = `<!doctype html>
     .links td.sync .btn { display: block; margin: 4px 0 0; }
     .links td .btn.rm { min-width: 0; }
     #linkList th, #linkList td { padding-left: 5px; padding-right: 5px; }
+  }
+  /* On a phone each machine is a small block: name and button on one line, its version and status under. */
+  @media (max-width: 560px) {
+    #updList { display: block; }
+    #updList tr.h { display: none; }
+    #updList tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: 'm b' 'v v' 's s'; gap: 2px 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+    #updList td { border: 0; padding: 0; }
+    #updList td.um { grid-area: m; font-weight: 600; }
+    #updList td.uv { grid-area: v; color: var(--dim); }
+    #updList td.us { grid-area: s; }
+    #updList td.ub { grid-area: b; }
   }
   .ovhero { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 18px 32px; align-items: start; margin-top: 4px; }
   .ovhero::before { content: ""; position: absolute; inset: -40px 0 -90px 35%; background: radial-gradient(55% 65% at 55% 60%, color-mix(in srgb, var(--ok) 9%, transparent), transparent 70%); pointer-events: none; }
@@ -4475,6 +4594,11 @@ const PAGE = `<!doctype html>
           <div><b>Proxy key</b><span class="tag">Forget the key this browser stored and enter another.</span></div>
           <button id="forgetKey" class="btn" type="button">Change key</button>
         </div>
+      </div>
+      <div id="updates" class="card ckeys links upd" style="display:none">
+        <div class="ckh"><b>Updates</b><button id="updAll" class="btn" type="button" disabled>Update all</button></div>
+        <table id="updList"></table>
+        <p class="hint">Each machine pulls the branch its checkout follows, builds it while the current version keeps serving, checks the new one, then moves traffic over without dropping requests.</p>
       </div>
       <div id="acctSync" class="card ckeys links" style="display:none">
         <div class="ckh"><b>Account sync</b><span class="hint">Share Claude, Codex and Grok sign-ins between your own machines: an account signed in on one is then signed in on all of them, and they take turns renewing it so none signs another out. Either one of your machines keeps the sign-ins for the others, or they go through your callback.net account.</span></div>
@@ -5563,6 +5687,136 @@ ${SHARED_HELPERS}
       tr.appendChild(actions);
       table.appendChild(tr);
     });
+  }
+
+  // The Updates card. One row per machine this page can update: the one it
+  // shows, and each machine linked to it, reached through the relay. Each is
+  // read on its own, so one that is down or slow never holds up the others.
+  var UPD_FAST_MS = 3000;
+  var UPD_SLOW_MS = 60000;
+  // By target: '' is the machine the page shows, else a linked machine's name.
+  // Each: { status, body, last (the last good body), posting, note }.
+  var updRows = Object.create(null);
+  var updLogOpen = Object.create(null);
+  var updReading = false;
+  var updTimer = null;
+  var updDrawn = '';
+
+  function updMachines() {
+    if (!lastStatus || !callerCan(lastStatus.caller, '/teamclaude/update')) return [];
+    // A linked machine's own links are not ours to reach, as for account sync.
+    if (peer) return [{ target: '', label: peer }];
+    var list = [{ target: '', label: selfInstanceLabel(lastStatus.instance) }];
+    (Array.isArray(lastStatus.peers) ? lastStatus.peers : []).forEach(function (p) { list.push({ target: p.name, label: p.name }); });
+    return list;
+  }
+
+  function updView(m) {
+    var row = updRows[m.target];
+    return updateRowView(row ? { status: row.status, body: row.body, last: row.last, posting: row.posting } : null, fmtAgo);
+  }
+
+  function updStore(target, status, body) {
+    var row = updRows[target] || (updRows[target] = {});
+    row.status = status;
+    row.body = body && typeof body === 'object' ? body : {};
+    if (status === 200 && row.body.ok) {
+      row.last = row.body;
+      // What the click started is now on the page; its note is done with.
+      if (row.body.phase === 'requested' || row.body.phase === 'running') row.note = null;
+    }
+  }
+
+  function updRead(target) {
+    var r = updateRequest('GET', localStorage.getItem(KEY));
+    return fetch(syncAt(target, r.url), r.init).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (j) { updStore(target, res.status, j); });
+    }, function () { updStore(target, 0, {}); });
+  }
+
+  function loadUpdates() {
+    if (updReading || !lastStatus) return;
+    updReading = true;
+    var ms = updMachines();
+    Object.keys(updRows).forEach(function (t) { if (!ms.some(function (m) { return m.target === t; })) delete updRows[t]; });
+    var done = function () { updReading = false; renderUpdates(); updSchedule(); };
+    Promise.all(ms.map(function (m) { return updRead(m.target); })).then(done, done);
+  }
+
+  // Quickly while a machine is updating, rarely otherwise, and only while the
+  // card is on screen.
+  function updSchedule() {
+    if (updTimer) { clearTimeout(updTimer); updTimer = null; }
+    if (currentPage !== 'settings') return;
+    var busy = updMachines().some(function (m) { return updView(m).busy; });
+    updTimer = setTimeout(function () { updTimer = null; if (currentPage === 'settings') loadUpdates(); }, busy ? UPD_FAST_MS : UPD_SLOW_MS);
+  }
+
+  function updStart(m) {
+    var row = updRows[m.target] || (updRows[m.target] = {});
+    row.posting = true;
+    row.note = null;
+    renderUpdates();
+    var r = updateRequest('POST', localStorage.getItem(KEY));
+    return fetch(syncAt(m.target, r.url), r.init).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (j) { return updateOutcome(res.status, j); });
+    }, function () { return updateOutcome(0, null); }).then(function (note) {
+      row.posting = false;
+      row.note = note;
+      // What it says now, rather than waiting for the next poll.
+      return updRead(m.target);
+    }).then(function () { renderUpdates(); updSchedule(); });
+  }
+
+  function renderUpdates() {
+    var card = document.getElementById('updates');
+    var ms = updMachines();
+    card.style.display = ms.length ? '' : 'none';
+    if (!ms.length) return;
+    var rows = ms.map(function (m) { return { m: m, v: updView(m), note: (updRows[m.target] || {}).note || null, open: !!updLogOpen[m.target] }; });
+    document.getElementById('updAll').disabled = !rows.some(function (r) { return r.v.canUpdate; });
+    // Rebuilt only when something shown changed, so a poll does not swallow a
+    // click that is half made or reset a log being scrolled.
+    var key = JSON.stringify(rows);
+    if (key === updDrawn) return;
+    updDrawn = key;
+    var table = document.getElementById('updList');
+    table.textContent = '';
+    var hr = el('tr', 'h');
+    ['Machine', 'Version', 'Status', ''].forEach(function (h, i) { hr.appendChild(el('th', i === 3 ? 'num' : '', h)); });
+    table.appendChild(hr);
+    rows.forEach(function (r) {
+      var tr = el('tr');
+      tr.appendChild(el('td', 'um', r.m.label));
+      tr.appendChild(el('td', 'uv', r.v.version));
+      var st = el('td', 'us');
+      // A command in the text sits between backticks (x60): shown as code.
+      var line = el('span', 'st ' + r.v.kind);
+      r.v.text.split('\\x60').forEach(function (part, i) { line.appendChild(el(i % 2 ? 'code' : 'span', '', part)); });
+      st.appendChild(line);
+      if (r.v.log) {
+        st.appendChild(button('btn', r.open ? 'Hide log' : 'Show log', function () { updLogOpen[r.m.target] = !r.open; renderUpdates(); }));
+        if (r.open) st.appendChild(el('pre', 'log', r.v.log.length ? r.v.log.join('\\n') : 'The log is empty.'));
+      }
+      if (r.note) st.appendChild(el('div', 'st ' + r.note.kind, r.note.text));
+      tr.appendChild(st);
+      var act = el('td', 'num ub');
+      var b = button('btn', r.v.posting ? 'Updating…' : 'Update', function () { updStart(r.m); });
+      b.disabled = !r.v.canUpdate;
+      act.appendChild(b);
+      tr.appendChild(act);
+      table.appendChild(tr);
+    });
+  }
+
+  // Asked when the card is on screen and a machine has no answer yet; the
+  // timer and a visit to Settings do the rest.
+  function updKick() {
+    if (!lastStatus) return;
+    renderUpdates();
+    if (currentPage !== 'settings' || updReading) return;
+    if (updMachines().some(function (m) { return !updRows[m.target]; })) loadUpdates();
+    else if (!updTimer) updSchedule();
   }
 
   function loadLinkSelf() {
@@ -7971,6 +8225,7 @@ ${SHARED_HELPERS}
     renderClientKeys(s);
     renderLinks(s);
     renderSync(s);
+    updKick();
     renderClients(s.clients);
     renderDimensions(s.usageDimensions);
     // The control means nothing with no usage table under it. The payload
@@ -8773,7 +9028,8 @@ ${SHARED_HELPERS}
     if (drawsRequestStrips(currentPage) && lastStatus && !logsRefused) pollLogs();
     hideInsightsTip();
     if (page.key === 'insights') { renderInsights(); pollInsights(false); }
-    if (page.key === 'settings' && lastStatus) { renderLinks(lastStatus); renderSync(lastStatus); }
+    if (page.key === 'settings' && lastStatus) { renderLinks(lastStatus); renderSync(lastStatus); loadUpdates(); }
+    if (page.key !== 'settings' && updTimer) { clearTimeout(updTimer); updTimer = null; }
     // Read afresh on each visit: teamclaude connect may have changed a file since.
     if (page.key === 'clients') {
       if (connectState === 'done') connectState = 'unasked';
@@ -8830,6 +9086,10 @@ ${SHARED_HELPERS}
 
   document.getElementById('reload').addEventListener('click', function () { doControl('/teamclaude/reload', 'config reload', this); });
   document.getElementById('probe').addEventListener('click', function () { doControl('/teamclaude/probe', 'quota probe', this); });
+  // Every machine whose button is on, each on its own: one that refuses does not stop the rest.
+  document.getElementById('updAll').addEventListener('click', function () {
+    updMachines().filter(function (m) { return updView(m).canUpdate; }).forEach(updStart);
+  });
   document.getElementById('thrSet').addEventListener('click', function () { doThreshold(this); });
   document.getElementById('nameSet').addEventListener('click', function () { doInstanceName(this); });
   document.getElementById('nameVal').addEventListener('keydown', function (e) {

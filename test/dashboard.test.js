@@ -1356,7 +1356,9 @@ function bootPage({ storedKey = null, storedTheme = null, storedInstance = null,
   const timers = [];
   const timerFns = manualTimers
     ? [(fn) => { timers.push(fn); return timers.length; }, (id) => { if (id) timers[id - 1] = null; }]
-    : [setTimeout, clearTimeout];
+    // A timer the page leaves pending (the Updates card's next read) must not
+    // hold the test process open until it fires.
+    : [(fn, ms) => { const t = setTimeout(fn, ms); t.unref(); return t; }, clearTimeout];
   // documentElement is real enough to record the theme attribute, so a test can
   // assert what the page actually sets rather than that it merely did not throw.
   const rootAttrs = new Map();
@@ -3204,8 +3206,9 @@ test('linkBackNotice blocks a machine without a key, and only warns about one on
 });
 
 // The Account sync card's reads, answered as by a server without it: the
-// Linked instances tests are about that card's own requests.
-const NO_ACCOUNT_SYNC = (url) => (url.includes('/account-sync') ? { status: 501, body: { ok: false } } : null);
+// Linked instances tests are about that card's own requests. The Updates
+// card's reads are answered as by a version without it, for the same reason.
+const NO_ACCOUNT_SYNC = (url) => (url.includes('/account-sync') ? { status: 501, body: { ok: false } } : url.endsWith('/update') ? { status: 404, body: {} } : null);
 
 /** Boot the page on Settings, as opened at `origin`, and run `fn` with it. */
 async function onSettings(fn, { origin = 'http://100.64.0.1:3456', autoAnswer = NO_ACCOUNT_SYNC, ...boot } = {}) {
@@ -3795,12 +3798,12 @@ test('Account sync: Sign out is armed by a first click and sent by the second', 
     assert.equal(page.requests[0].url, '/teamclaude/account-sync/sign-out');
     await page.answerTo('/teamclaude/account-sync/sign-out', 200, { ok: true, wasSignedIn: true, revoked: true });
     assert.ok(shown(page, /^Signed out\. Account sync is off/));
-  }, { autoAnswer: null, manualTimers: true });
+  }, { autoAnswer: (url) => (url.endsWith('/update') ? { status: 404, body: {} } : null), manualTimers: true });
 });
 
 test('Account sync: hidden from a client key, and asks nothing', async () => {
   await onSettings(async (page) => {
-    await page.answer(200, { accounts: [], caller: { kind: 'client', client: 'laptop', refused: ['/teamclaude/peer-links/add', '/teamclaude/account-sync/start'] } });
+    await page.answer(200, { accounts: [], caller: { kind: 'client', client: 'laptop', refused: ['/teamclaude/peer-links/add', '/teamclaude/account-sync/start', '/teamclaude/update'] } });
     assert.equal(page.byId('acctSync').style.display, 'none');
     assert.equal(page.requests.length, 0);
   }, { storedKey: 'tc-client', autoAnswer: null });
