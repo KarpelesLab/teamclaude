@@ -2,8 +2,9 @@
 // the /switch skill appear with no setup: the plugin in claude-code/ (skill and
 // hook) and a session-only statusLine that chains to the one already configured.
 
-import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -54,9 +55,37 @@ export function isTeamclaudeStatusLine(/** @type {string} */ command) {
 // Double quotes read the same in POSIX shells and cmd.exe; `\`, `"` and `$` are escaped for POSIX.
 const quote = (/** @type {string} */ s) => `"${s.replace(/[\\"$]/g, c => `\\${c}`)}"`;
 
-/** The command that runs this install's CLI with `args`. */
-export function cliCommand(/** @type {string} */ args) {
-  return `${quote(process.execPath)} ${quote(CLI_PATH)} ${args}`;
+/**
+ * The command that runs this install's CLI with `args`. On Windows the paths use
+ * `/`, which Git Bash and cmd.exe both read as a separator and neither escapes.
+ * @param {string} args
+ * @param {NodeJS.Platform} platform
+ */
+export function cliCommand(args, platform = process.platform) {
+  const path = (/** @type {string} */ p) => quote(platform === 'win32' ? p.replaceAll('\\', '/') : p);
+  return `${path(process.execPath)} ${path(CLI_PATH)} ${args}`;
+}
+
+/**
+ * One argument for the command line cmd.exe runs: quoted, so a space or `&` stays
+ * inside it. null for text cmd.exe would still change there (`"`, `%`).
+ * @param {string} arg
+ */
+export function cmdQuote(arg) {
+  return /["%]/.test(arg) ? null : `"${arg}"`;
+}
+
+/**
+ * The settings JSON as a file under the temp directory, named by its content, so
+ * concurrent runs share one file and none needs removing.
+ * @param {string} json
+ */
+export function settingsFile(json) {
+  const dir = join(tmpdir(), 'teamclaude-run');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `settings-${createHash('sha256').update(json).digest('hex').slice(0, 16)}.json`);
+  writeFileSync(file, json, { mode: 0o600 });
+  return file;
 }
 
 /**
@@ -68,12 +97,17 @@ export function cliCommand(/** @type {string} */ args) {
  * @param {NodeJS.Platform} platform
  */
 export function surfaceArgs(claudeArgs, projectDir, env = process.env, platform = process.platform) {
-  // shortcut: run spawns through cmd.exe on Windows, which splits a path with spaces and strips the JSON's quotes; quote for cmd to enable it there.
-  if (platform === 'win32') return [];
-  const out = ['--plugin-dir', PLUGIN_DIR];
+  // On Windows run spawns through cmd.exe: paths go quoted, and the JSON goes
+  // in a file, since its quotes would have to survive cmd.exe and a .cmd shim.
+  const win = platform === 'win32';
+  const pluginDir = win ? cmdQuote(PLUGIN_DIR) : PLUGIN_DIR;
+  if (!pluginDir) return [];
+  const out = ['--plugin-dir', pluginDir];
   if (claudeArgs.some(a => a === '--settings' || a.startsWith('--settings='))) return out;
   const existing = configuredStatusLine(projectDir, env);
   if (existing && isTeamclaudeStatusLine(existing.command)) return out;
-  const statusLine = { ...existing, type: 'command', command: cliCommand(existing ? 'statusline --chain' : 'statusline') };
-  return [...out, '--settings', JSON.stringify({ statusLine })];
+  const statusLine = { ...existing, type: 'command', command: cliCommand(existing ? 'statusline --chain' : 'statusline', platform) };
+  const json = JSON.stringify({ statusLine });
+  const settings = win ? cmdQuote(settingsFile(json)) : json;
+  return settings ? [...out, '--settings', settings] : out;
 }

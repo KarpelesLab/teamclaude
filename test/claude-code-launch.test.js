@@ -7,7 +7,7 @@ import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { closedPort } from '../test-helpers/spawn-server.js';
-import { PLUGIN_DIR, configuredStatusLine, isTeamclaudeStatusLine, surfaceArgs } from '../src/claude-code-launch.js';
+import { PLUGIN_DIR, cmdQuote, configuredStatusLine, isTeamclaudeStatusLine, surfaceArgs } from '../src/claude-code-launch.js';
 
 async function withDirs(fn) {
   const root = await mkdtemp(join(tmpdir(), 'teamclaude-launch-'));
@@ -95,6 +95,21 @@ test('teamclaude\'s own status line is recognised in its installed and clone for
   assert.ok(!isTeamclaudeStatusLine('node ~/.claude/statusline/index.js'), 'a HUD under a statusline/ folder is not ours');
 });
 
-test('nothing is added on Windows, where run launches claude through cmd.exe', () => {
-  assert.deepEqual(surfaceArgs([], '.', {}, 'win32'), []);
+test('on Windows the plugin path is quoted for cmd.exe and the settings go in a file', () => withDirs(async ({ userDir, project, env }) => {
+  await writeFile(join(userDir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'omc-hud', padding: 2 } }));
+  const args = surfaceArgs([], project, env, 'win32');
+  assert.deepEqual(args.slice(0, 2), ['--plugin-dir', `"${PLUGIN_DIR}"`]);
+  assert.equal(args[2], '--settings');
+  assert.match(args[3], /^"[^"%]+\.json"$/);
+  const { statusLine } = JSON.parse(readFileSync(args[3].slice(1, -1), 'utf8'));
+  assert.match(statusLine.command, / statusline --chain$/);
+  assert.ok(!statusLine.command.includes('\\'), 'paths in the command use /');
+  assert.equal(statusLine.padding, 2);
+  assert.deepEqual(surfaceArgs(['--settings', 'x.json'], project, env, 'win32'), ['--plugin-dir', `"${PLUGIN_DIR}"`]);
+}));
+
+test('cmdQuote keeps spaces and cmd.exe operators inside one argument, and refuses what cmd.exe would still change', () => {
+  assert.equal(cmdQuote('C:\\Program Files (x86)\\a&b'), '"C:\\Program Files (x86)\\a&b"');
+  assert.equal(cmdQuote('C:\\100%\\x'), null);
+  assert.equal(cmdQuote('a"b'), null);
 });
