@@ -4338,3 +4338,41 @@ test('each card keeps the controls its Accounts row had', async () => {
     assert.ok(page.findLast(e => e.textContent === label && e.listens('click')), label);
   }
 });
+
+// The OpenRouter page: a read still out when a new key is saved belongs to
+// the old key, and a failed removal is said where the Remove button is, not
+// in the key form, which is hidden while the account reads.
+const openRouterRead = (/** @type {number} */ remaining) => ({
+  configured: true, at: Date.now(),
+  credits: { purchased: 10, used: 10 - remaining, remaining },
+  activity: { error: 'OpenRouter answered HTTP 502', status: 502 },
+});
+
+test('the OpenRouter page drops a read that was out when a new key was saved, and asks again', async () => {
+  const page = bootPage();
+  await page.answer(200, { accounts: [] });
+  page.click('OpenRouter');
+  assert.deepEqual(page.requests.map(r => r.url), ['/teamclaude/openrouter']);
+  page.byId('orKey').value = 'sk-or-v1-new';
+  page.byId('orForm').fire('submit', { preventDefault() {} });
+  await page.answerTo('/teamclaude/openrouter-key', 200, { ok: true, configured: true });
+  const before = page.built.length;
+  await page.answerTo('/teamclaude/openrouter', 200, openRouterRead(1));
+  assert.ok(!page.built.slice(before).some(e => e.textContent === '$1.00'), "the old key's balance is not drawn");
+  assert.deepEqual(page.requests.map(r => r.url), ['/teamclaude/openrouter'], 'asked again for the new key');
+  await page.answer(200, openRouterRead(2));
+  assert.ok(page.built.slice(before).some(e => e.textContent === '$2.00'), "the new key's balance is drawn");
+});
+
+test('a failed key removal on the OpenRouter page is reported beside the Remove button', async () => {
+  const page = bootPage({ manualTimers: true });
+  await page.answer(200, { accounts: [] });
+  page.click('OpenRouter');
+  await page.answerTo('/teamclaude/openrouter', 200, openRouterRead(5));
+  assert.equal(page.byId('orSetup').style.display, 'none', 'the key form is hidden while the account reads');
+  page.byId('orRemove').fire('click');
+  assert.deepEqual(page.requests, [], 'the first click only arms it');
+  page.byId('orRemove').fire('click');
+  await page.answerTo('/teamclaude/openrouter-key', 500, { ok: false, error: 'the config file is read-only' });
+  assert.equal(page.byId('orFootStatus').textContent, 'The key was not removed: the config file is read-only');
+});

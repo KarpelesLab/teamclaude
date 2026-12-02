@@ -4347,7 +4347,7 @@ const PAGE = `<!doctype html>
   .orshare i b { display: block; height: 100%; background: var(--is1); }
   .orfoot { margin-top: 16px; display: flex; gap: 12px 24px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; font-size: 12px; color: var(--dim); }
   .orfoot p { max-width: 80ch; }
-  .oractions { display: flex; gap: 8px; }
+  .oractions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   @media (max-width: 1080px) {
     .ovtiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .ovgrid { grid-template-columns: minmax(0, 1fr); }
@@ -4537,6 +4537,7 @@ const PAGE = `<!doctype html>
         <div class="oractions">
           <button id="orReplace" class="btn" type="button">Replace key</button>
           <button id="orRemove" class="btn danger" type="button">Remove key</button>
+          <span id="orFootStatus" class="cardnote"></span>
         </div>
       </div>
     </section>
@@ -7146,13 +7147,16 @@ ${SHARED_HELPERS}
   }
 
   var OPENROUTER_REFRESH_MS = 60 * 1000;
-  var orState = { data: null, asked: 0, inFlight: false, error: null, blockedBy: null, replacing: false, removeArmed: 0 };
+  var orState = { data: null, asked: 0, inFlight: false, error: null, blockedBy: null, replacing: false, removeArmed: 0, gen: 0 };
 
   function pollOpenRouter(force) {
     if (orState.inFlight || (peer && !peerChecked)) return;
     if (!force && Date.now() - orState.asked < OPENROUTER_REFRESH_MS) return;
     orState.asked = Date.now();
     orState.inFlight = true;
+    // A key saved while this read is out bumps gen: its reply is for the old
+    // key, so it is dropped and the page asks again.
+    var gen = orState.gen;
     fetch(at('/teamclaude/openrouter'), { headers: { 'x-api-key': localStorage.getItem(KEY) || '' } })
       .then(function (res) {
         if (res.status === 401) { localStorage.removeItem(KEY); showKeybox(); return null; }
@@ -7162,12 +7166,13 @@ ${SHARED_HELPERS}
         return res.json();
       })
       .then(function (d) {
+        if (gen !== orState.gen) return;
         if (d) { orState.data = d; orState.blockedBy = null; }
         orState.error = null;
         renderOpenRouter();
       })
-      .catch(function (e) { orState.error = e.message; renderOpenRouter(); })
-      .finally(function () { orState.inFlight = false; });
+      .catch(function (e) { if (gen !== orState.gen) return; orState.error = e.message; renderOpenRouter(); })
+      .finally(function () { orState.inFlight = false; if (gen !== orState.gen) pollOpenRouter(true); });
   }
 
   function renderOpenRouter() {
@@ -7333,8 +7338,7 @@ ${SHARED_HELPERS}
     return card;
   }
 
-  function saveOpenRouterKey(key, btn) {
-    var status = document.getElementById('orStatus');
+  function saveOpenRouterKey(key, btn, status) {
     btn.disabled = true;
     status.className = 'cardnote';
     status.textContent = key ? 'Saving…' : 'Removing…';
@@ -7354,6 +7358,7 @@ ${SHARED_HELPERS}
         status.textContent = '';
         document.getElementById('orKey').value = '';
         orState.replacing = false;
+        orState.gen++;
         orState.data = null;
         renderOpenRouter();
         pollOpenRouter(true);
@@ -9253,7 +9258,7 @@ ${SHARED_HELPERS}
       status.textContent = 'Paste the key first.';
       return;
     }
-    saveOpenRouterKey(key, document.getElementById('orSave'));
+    saveOpenRouterKey(key, document.getElementById('orSave'), document.getElementById('orStatus'));
   });
   document.getElementById('orReplace').addEventListener('click', function () {
     orState.replacing = true;
@@ -9278,7 +9283,7 @@ ${SHARED_HELPERS}
     }
     orState.removeArmed = 0;
     btn.textContent = 'Remove key';
-    saveOpenRouterKey('', btn);
+    saveOpenRouterKey('', btn, document.getElementById('orFootStatus'));
   });
   document.getElementById('instance').addEventListener('change', function () { pickInstance(this.value); });
   document.getElementById('instanceBack').addEventListener('click', function () { pickInstance(''); });
