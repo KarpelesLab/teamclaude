@@ -119,6 +119,7 @@
   },
   "instanceName": "hermes",
   "instanceAddress": "http://100.64.0.1:3456",
+  "openRouter": { "managementKey": "sk-or-v1-set-from-the-dashboard" },
   "peers": [
     {
       "name": "server",

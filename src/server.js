@@ -34,7 +34,7 @@ import { classificationPath } from './classification-path.js';
 import { serveManagementMcp } from './mcp-tools.js';
 import { codexSpentWindows, isAccountWideCodexWindow } from './codex-quota.js';
 import { atomicConfigUpdate } from './config.js';
-import { ConfigOpError, addClientKey, addPeer, clientKeyNames, peerAddress, removePeer, revokeClientKey, setInstanceAddress, setInstanceName, setOutsideSpendHidePercent, setProbeSeconds, showClientKey, setThreshold, thresholdRatio } from './config-ops.js';
+import { ConfigOpError, addClientKey, addPeer, clientKeyNames, peerAddress, removePeer, revokeClientKey, setInstanceAddress, setInstanceName, setOpenRouterKey, setOutsideSpendHidePercent, setProbeSeconds, showClientKey, setThreshold, thresholdRatio } from './config-ops.js';
 import { outsideSpendHidePercent } from './outside-spend.js';
 import { WebSignInError } from './web-login.js';
 import { configuredLogin, createDashboardLogin, loginHostAllowed, passwordLoginAvailable, setDashboardLogin } from './dashboard-login.js';
@@ -46,6 +46,7 @@ import { clientAgent, logsAfter, requestPrompt } from './event-log.js';
 import { insightsRange } from './usage-history.js';
 import { CLIENTS, CLIENT_IDS, clientStatus, loopbackOrigin, parseClientIds, runClientAction } from './client-connect.js';
 import { fleetInsights, insightsScope } from './fleet-insights.js';
+import { createOpenRouterReader } from './openrouter.js';
 import { askPeerToLinkBack, configuredPeers, createPeerDirectory, hostInstanceName, instanceAddress, instanceName, joinPeerMesh, parsePeerUrl, relayToPeer, selfLinkInfo, testPeerLink } from './peers.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -781,6 +782,8 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   ['/teamclaude/probe-interval', 'a client key cannot change settings'],
   ['/teamclaude/instance-name', 'a client key cannot change settings'],
   ['/teamclaude/instance-address', 'a client key cannot change settings'],
+  // Stores the key the OpenRouter page reads the operator's account with.
+  ['/teamclaude/openrouter-key', 'a client key cannot change settings'],
   ['/teamclaude/outside-spend-hide', 'a client key cannot change settings'],
   // The password answers with the proxy key, so setting it is handing that out.
   ['/teamclaude/dashboard-login', 'a client key cannot change settings'],
@@ -907,6 +910,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   const upstream = config.upstream || 'https://api.anthropic.com';
   const holdMs = (config.holdSeconds || 0) * 1000;
   const peerDirectory = createPeerDirectory();
+  // One reader per server, so its one-minute reuse holds across page loads.
+  // `hooks.openRouterFetch` lets a test stand in for openrouter.ai.
+  const openRouter = createOpenRouterReader(hooks.openRouterFetch ? { fetchImpl: hooks.openRouterFetch } : {});
   // Two clicks in quick succession must not both read a settings file before
   // either writes it.
   const connectQueue = serialQueue();
@@ -1523,6 +1529,21 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(body));
+        return;
+      }
+
+      // The OpenRouter page's data (openrouter.js): balance, spend and the
+      // models used, read with the management key in the config. The key is
+      // the operator's, so a client key may not read the account it opens.
+      if (req.method === 'GET' && req.url === '/teamclaude/openrouter') {
+        if (req.tcClient) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'a client key cannot read the OpenRouter account' }));
+          return;
+        }
+        const stats = await openRouter.read(config.openRouter?.managementKey);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(stats));
         return;
       }
 
@@ -2192,6 +2213,39 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         const view = instanceView(config);
         console.log(`[TeamClaude] Instance name ${view.custom ? `set to "${safeLine(view.name, 80)}"` : 'cleared; using the host name'} (dashboard)`);
         reply(200, { ok: true, ...view });
+        return;
+      }
+
+      // OpenRouter key endpoint: the OpenRouter page's key field.
+      // Body: {"key": "<management key>"}, or "" to remove it. Written under
+      // the config lock, then reloaded. The key is never echoed or logged.
+      if (req.method === 'POST' && req.url === '/teamclaude/openrouter-key') {
+        const reply = (/** @type {number} */ status, /** @type {any} */ body) => {
+          res.writeHead(status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(body));
+        };
+        const body = await readControlJson(req, res);
+        if (!body) return;
+        if (!hooks.reload) { reply(501, { ok: false, error: 'OpenRouter key change not supported' }); return; }
+        let configured = false;
+        try {
+          await atomicConfigUpdate((/** @type {Record<string, any>} */ c) => { configured = setOpenRouterKey(c, body.key); });
+        } catch (err) {
+          const message = /** @type {Error} */ (err).message;
+          const bad = err instanceof ConfigOpError;
+          console.error('[TeamClaude] OpenRouter key change failed:', message);
+          reply(bad ? 400 : 500, { ok: false, error: bad ? message : 'OpenRouter key change failed; see the proxy log' });
+          return;
+        }
+        try {
+          await hooks.reload();
+        } catch (err) {
+          console.error('[TeamClaude] Reload after an OpenRouter key change failed:', /** @type {Error} */ (err).message);
+          reply(500, { ok: false, error: 'saved to the config file, but the reload failed; see the proxy log' });
+          return;
+        }
+        console.log(`[TeamClaude] OpenRouter key ${configured ? 'saved' : 'removed'} (dashboard)`);
+        reply(200, { ok: true, configured });
         return;
       }
 

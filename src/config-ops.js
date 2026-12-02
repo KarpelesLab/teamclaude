@@ -710,6 +710,27 @@ export function setInstanceName(config, raw) {
 }
 
 /**
+ * Save the OpenRouter management key (`openRouter.managementKey`) the
+ * dashboard's OpenRouter page reads balance and activity with. Only a plain
+ * printable key is stored. An empty key drops `openRouter`, and nothing is
+ * read from OpenRouter again.
+ *
+ * @param {Config} config
+ * @param {unknown} raw
+ * @returns {boolean}  whether a key is set afterwards
+ */
+export function setOpenRouterKey(config, raw) {
+  if (typeof raw !== 'string') throw new ConfigOpError('the OpenRouter key must be text');
+  const key = raw.trim();
+  if (!key) { delete config.openRouter; return false; }
+  if (key.length > 256 || !/^[\x21-\x7e]+$/.test(key)) {
+    throw new ConfigOpError('An OpenRouter key is up to 256 characters with no spaces. Paste it whole.');
+  }
+  config.openRouter = { managementKey: key };
+  return true;
+}
+
+/**
  * Set the address other machines reach this one at (`instanceAddress`): what
  * the dashboard offers first when it hands out this machine's link, ahead of
  * the address the page was opened at and the proxy's guess from its own
