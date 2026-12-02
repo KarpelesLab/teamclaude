@@ -1049,12 +1049,12 @@ export function renderComposeUpdate(opts = {}) {
  * rename, so the proxy never reads half of it. Private to the user: it names
  * nothing secret, but nothing else needs to read it.
  * @param {ComposeContext} c
- * @param {ComposePlan & { dashboard: DashboardPlan }} plan
+ * @param {string} file  the updater file, as the host sees it
+ * @param {string | null} every  the timer's interval, null for `--every off`
  * @returns {Promise<string | null>} null when written, otherwise why not
  */
-async function writeUpdaterFile(c, plan) {
-  const file = plan.dashboard.files.updater;
-  const body = `${JSON.stringify({ kind: 'systemd', every: plan.everyLabel, installedAt: c.now().toISOString() })}\n`;
+async function writeUpdaterFile(c, file, every) {
+  const body = `${JSON.stringify({ kind: 'systemd', every, installedAt: c.now().toISOString() })}\n`;
   const temp = `${file}.${process.pid}.tmp`;
   try {
     await writeFile(temp, body, { mode: 0o600 });
@@ -1096,7 +1096,7 @@ export async function installComposeUpdate(opts = {}) {
 
   let wroteUpdater = false;
   if (plan.dashboard) {
-    const failed = await writeUpdaterFile(c, /** @type {any} */ (plan));
+    const failed = await writeUpdaterFile(c, plan.dashboard.files.updater, plan.everyLabel);
     if (failed && plan.seconds == null) {
       return { ok: false, error: `--every off leaves only the dashboard's Update button, and it cannot work here: ${failed}.` };
     }

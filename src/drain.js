@@ -181,27 +181,23 @@ export function moveClientsOnDrain(server, drain) {
   // Ahead of the server's own listener, which may answer within this same emit:
   // after that the response can no longer be told to close.
   server.prependListener('request', (/** @type {import('node:http').IncomingMessage} */ req, /** @type {import('node:http').ServerResponse} */ res) => {
-    // Bookkeeping, and nothing that serves a request depends on it: a failure
-    // here must not become one for the request.
-    try {
-      // An HTTP/2 stream is the session's business, handled below.
-      if (req.httpVersionMajor >= 2) return;
-      const socket = req.socket;
-      let open = h1.get(socket);
-      if (!open) {
-        open = new Set();
-        h1.set(socket, open);
-        socket.once('close', () => { h1.delete(socket); });
-      }
-      const mine = open;
-      mine.add(res);
-      if (drain.isDraining()) res.setHeader('Connection', 'close');
-      res.once('close', () => {
-        mine.delete(res);
-        // Not the socket's set any more: it closed, or was handed to a tunnel.
-        if (mine.size === 0 && h1.get(socket) === mine && drain.isDraining()) socket.destroySoon();
-      });
-    } catch { /* see above */ }
+    // An HTTP/2 stream is the session's business, handled below.
+    if (req.httpVersionMajor >= 2) return;
+    const socket = req.socket;
+    let open = h1.get(socket);
+    if (!open) {
+      open = new Set();
+      h1.set(socket, open);
+      socket.once('close', () => { h1.delete(socket); });
+    }
+    const mine = open;
+    mine.add(res);
+    if (drain.isDraining()) res.setHeader('Connection', 'close');
+    res.once('close', () => {
+      mine.delete(res);
+      // Not the socket's set any more: it closed, or was handed to a tunnel.
+      if (mine.size === 0 && h1.get(socket) === mine && drain.isDraining()) socket.destroySoon();
+    });
   });
   const handedOver = (/** @type {unknown} */ _req, /** @type {import('node:net').Socket} */ socket) => { h1.delete(socket); };
   server.on('connect', handedOver);

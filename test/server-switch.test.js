@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
+import { EventEmitter } from 'node:events';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 
@@ -231,14 +232,14 @@ function remoteRequest(server, { headers = {}, body = '{}' } = {}) {
   req.method = 'POST';
   req.url = '/teamclaude/switch';
   req.headers = headers;
-  req.socket = { remoteAddress: '203.0.113.9' };
+  req.socket = Object.assign(new EventEmitter(), { remoteAddress: '203.0.113.9' });
 
-  const res = {
+  const res = Object.assign(new EventEmitter(), {
     status: null,
     chunks: '',
     writeHead(status) { this.status = status; return this; },
     end(chunk) { if (chunk) this.chunks += chunk; this._done(); },
-  };
+  });
   const finished = new Promise(resolve => { res._done = resolve; });
   server.emit('request', req, res);
   return finished.then(() => ({ status: res.status, body: JSON.parse(res.chunks || '{}') }));
