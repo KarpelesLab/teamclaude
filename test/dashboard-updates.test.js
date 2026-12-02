@@ -339,18 +339,20 @@ test('a machine that is down while another updates does not stop the other\'s ro
   assert.deepEqual(page.shown().map(r => r.status), ['Pulling from GitHub…', 'Reconnecting…', 'Ready']);
 });
 
-test('Show log opens the lines as plain text and Hide log closes them', async () => {
+test('Show log opens the lines as plain text, under the machine, and Hide log closes them', async () => {
   const lines = ['pull ok', 'build: <b>exit 1</b>'];
   const page = await boot({ '/teamclaude/update': OK_SELF('failed', { run: run('failed', { message: 'build failed' }), log: lines }) });
-  const cell = () => page.shown()[0].statusCell;
-  assert.equal(byClass(cell(), 'log').length, 0, 'closed to start with');
+  const logs = () => byClass(page.byId('updList'), 'log');
+  assert.equal(logs().length, 0, 'closed to start with');
   page.clickLabelled('Show log');
-  const pre = byClass(cell(), 'log');
+  const pre = logs();
   assert.equal(pre.length, 1);
   assert.equal(pre[0].textContent, 'pull ok\nbuild: <b>exit 1</b>', 'set as text, so the markup in a line is not read as markup');
   assert.equal(pre[0].tag, 'pre');
+  assert.equal(byClass(page.shown()[0].statusCell, 'log').length, 0, 'in a row of its own, not squeezed into the status cell');
+  assert.equal(page.shown().length, 1, 'the log row is not a machine');
   page.clickLabelled('Hide log');
-  assert.equal(byClass(cell(), 'log').length, 0);
+  assert.equal(logs().length, 0);
 });
 
 test('the card reads again when Settings is shown, and stops asking when it is left', async () => {

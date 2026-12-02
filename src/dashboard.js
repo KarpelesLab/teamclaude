@@ -3898,6 +3898,8 @@ const PAGE = `<!doctype html>
   .upd .ckh .btn { margin-left: auto; }
   .upd code { font: 12px var(--mono); overflow-wrap: anywhere; }
   .upd td.us { overflow-wrap: anywhere; }
+  /* A machine's name and version stay on one line; the status is what wraps. */
+  #updList td.um, #updList td.uv { white-space: nowrap; }
   .upd pre.log { max-height: 180px; overflow: auto; margin: 6px 0 0; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
   .upd .st + .btn, .upd .st + .st { margin-left: 8px; }
   /* The store of your own instances, under the callback.net controls. */
@@ -4198,6 +4200,8 @@ const PAGE = `<!doctype html>
     #updList td.uv { grid-area: v; color: var(--dim); }
     #updList td.us { grid-area: s; }
     #updList td.ub { grid-area: b; }
+    #updList tr.ulog { display: block; padding-top: 0; }
+    #updList td.um, #updList td.uv { white-space: normal; overflow-wrap: anywhere; }
   }
   .ovhero { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 18px 32px; align-items: start; margin-top: 4px; }
   .ovhero::before { content: ""; position: absolute; inset: -40px 0 -90px 35%; background: radial-gradient(55% 65% at 55% 60%, color-mix(in srgb, var(--ok) 9%, transparent), transparent 70%); pointer-events: none; }
@@ -5794,10 +5798,7 @@ ${SHARED_HELPERS}
       var line = el('span', 'st ' + r.v.kind);
       r.v.text.split('\\x60').forEach(function (part, i) { line.appendChild(el(i % 2 ? 'code' : 'span', '', part)); });
       st.appendChild(line);
-      if (r.v.log) {
-        st.appendChild(button('btn', r.open ? 'Hide log' : 'Show log', function () { updLogOpen[r.m.target] = !r.open; renderUpdates(); }));
-        if (r.open) st.appendChild(el('pre', 'log', r.v.log.length ? r.v.log.join('\\n') : 'The log is empty.'));
-      }
+      if (r.v.log) st.appendChild(button('btn', r.open ? 'Hide log' : 'Show log', function () { updLogOpen[r.m.target] = !r.open; renderUpdates(); }));
       if (r.note) st.appendChild(el('div', 'st ' + r.note.kind, r.note.text));
       tr.appendChild(st);
       var act = el('td', 'num ub');
@@ -5806,6 +5807,19 @@ ${SHARED_HELPERS}
       act.appendChild(b);
       tr.appendChild(act);
       table.appendChild(tr);
+      // The log gets a row of its own, the table's full width, so it does not
+      // squeeze the machine's name. Opened at its end: why a run failed is in
+      // its last lines, after the build output.
+      if (r.v.log && r.open) {
+        var lr = el('tr', 'ulog');
+        var cell = el('td');
+        cell.colSpan = 4;
+        var pre = el('pre', 'log', r.v.log.length ? r.v.log.join('\\n') : 'The log is empty.');
+        cell.appendChild(pre);
+        lr.appendChild(cell);
+        table.appendChild(lr);
+        pre.scrollTop = pre.scrollHeight;
+      }
     });
   }
 
