@@ -329,7 +329,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
     // HTTP/2 server leaves it undefined; timeout + undefined would be NaN.
     /** @type {any} */ (srv).keepAliveTimeoutBuffer ??= 1_000;
     srv.on('request', createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, drain }));
-    if (drain) moveClientsOnDrain(srv, drain);
+    if (drain) moveClientsOnDrain(srv, drain, ['upgrade']);
     // Remote Control's real-time channel is a WebSocket (Upgrade handshake),
     // which never fires 'request' — only 'upgrade', with a raw socket instead
     // of a response object (h1-only; falls back to blind h2 passthrough is not

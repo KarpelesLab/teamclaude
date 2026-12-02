@@ -36,7 +36,6 @@ grace=${TEAMCLAUDE_REDEPLOY_GRACE:-900}
 request_file=${TEAMCLAUDE_UPDATE_REQUEST:-}
 status_file=${TEAMCLAUDE_UPDATE_STATUS:-}
 log_file=${TEAMCLAUDE_UPDATE_LOG:-}
-handoff_name=$service-handoff
 pull=1
 force=0
 # What the status file says. run_state stays empty until this run owns the lock.
@@ -81,20 +80,29 @@ json_str() {
 }
 json_or_null() { if [ -n "$1" ]; then json_str "$1"; else printf null; fi; }
 
+# A name beside $1 that nothing can have planted: the data directory is shared
+# with the container, so a predictable temp name could already be a symlink to
+# a file of the host's. Written with set -C (O_EXCL), so even a guessed name
+# fails the write instead of following a link.
+fresh_name() { printf '%s.%s.%s%s.tmp' "$1" "$$" "$RANDOM" "$RANDOM"; }
+
 # report STATE STEP MESSAGE rewrites the status file, when the environment
 # names one. STEP is pull, build, start or switch, or - once the run is over.
-# The write is a temp file and a rename, so the proxy never reads half of it,
-# and it never fails the run: a status that cannot be written is only a status.
+# The write is a fresh file and a rename, so the proxy never reads half of it
+# and a link planted at the status name is replaced, not followed. It never
+# fails the run: a status that cannot be written is only a status.
 # umask 077 is scoped to the write: git and docker must keep the user's umask,
 # or the checkout (and the image built from it) would come out mode 0600.
 report() {
   run_state=$1
   [ -n "$status_file" ] || return 0
-  local step=null finished=null tmp=$status_file.$$.tmp
+  local step=null finished=null tmp
+  tmp=$(fresh_name "$status_file")
   [ "$2" = - ] || step=$(json_str "$2")
   [ "$1" = running ] || finished=$(json_str "$(now)")
   (
     umask 077
+    set -C
     printf '{"state":%s,"step":%s,"mode":%s,"from":%s,"to":%s,"startedAt":%s,"finishedAt":%s,"message":%s}\n' \
       "$(json_str "$1")" "$step" "$(json_or_null "$mode")" "$(json_or_null "$from")" "$(json_or_null "$to")" \
       "$(json_str "$started")" "$finished" "$(json_str "$3")" >"$tmp" && mv -f "$tmp" "$status_file"
@@ -108,6 +116,12 @@ fail_with() {
   exit 1
 }
 
+# The request goes before anything that can fail. Left in place, it would
+# start this run again at once, and again, until the service manager's start
+# limit switches the path unit off for good. The continuation of a run (the
+# re-exec after a pull) has nothing left to delete.
+if [ -n "$request_file" ] && [ -z "${TEAMCLAUDE_REDEPLOY_RUN:-}" ]; then rm -f "$request_file" 2>/dev/null || true; fi
+
 # Run from the checkout root, wherever the script is called from, so
 # docker compose finds the docker-compose.yml that sits next to the source.
 cd "$(dirname "$0")/.."
@@ -118,13 +132,8 @@ cd "$(dirname "$0")/.."
 # the lock still held (TEAMCLAUDE_REDEPLOY_RUN says so), so they only re-check it.
 if command -v flock >/dev/null; then
   [ -n "${TEAMCLAUDE_REDEPLOY_RUN:-}" ] || exec 9>"$(git rev-parse --git-dir)/redeploy.lock"
-  if ! flock -n 9; then
-    # The run that holds the lock answers the click. Left in place, the request
-    # would start this refused run again at once, and again, until the service
-    # manager's start limit switches the path unit off for good.
-    if [ -n "$request_file" ]; then rm -f "$request_file" 2>/dev/null || true; fi
-    die "another redeploy is already running"
-  fi
+  flock -n 9 || die "another redeploy is already running"
+
 fi
 
 # One run is everything from the first status to the final one, across the
@@ -135,10 +144,6 @@ if [ -n "${TEAMCLAUDE_REDEPLOY_RUN:-}" ]; then
 else
   started=$(now)
   export TEAMCLAUDE_REDEPLOY_RUN=$started
-  # The request is deleted now, not at the end: a click that arrives while
-  # this run works leaves a new file, and the host's path unit starts one more run.
-  if [ -n "$request_file" ]; then rm -f "$request_file" 2>/dev/null || true; fi
-  if [ -n "$log_file" ]; then (umask 077; : >"$log_file") 2>/dev/null || true; fi
   if [ "$pull" = 1 ]; then
     report running pull "Pulling the latest commits"
   else
@@ -151,9 +156,26 @@ fi
 # complete before this script exits: nothing is left to be killed by the
 # service manager mid-write. If tee cannot open the log, cat keeps the output
 # flowing; a bad log path must not stop an update.
+# The log is a fresh file, opened once here and renamed over the log's name, and
+# the output goes through that open descriptor: whatever is at the name before
+# or after (a link the container planted) never decides where the output goes.
 if [ -n "$log_file" ] && [ -z "${TEAMCLAUDE_REDEPLOY_LOGGED:-}" ]; then
   rc=0
-  TEAMCLAUDE_REDEPLOY_LOGGED=1 scripts/redeploy.sh "$@" 2>&1 | { tee -a "$log_file" 2>/dev/null || cat; } || rc=${PIPESTATUS[0]}
+  log_tmp=$(fresh_name "$log_file")
+  # Created and opened in one step (set -C is O_EXCL), so there is no moment
+  # between the two for the name to be swapped.
+  old_umask=$(umask)
+  umask 077
+  set -C
+  if exec 3>"$log_tmp"; then logged=1; else logged=; fi
+  set +C
+  umask "$old_umask"
+  if [ -n "$logged" ] && mv -f "$log_tmp" "$log_file" 2>/dev/null; then
+    TEAMCLAUDE_REDEPLOY_LOGGED=1 scripts/redeploy.sh "$@" 3>&- 2>&1 | { tee -a /dev/fd/3 2>/dev/null || cat; } || rc=${PIPESTATUS[0]}
+  else
+    # A log that cannot be made must not stop an update.
+    TEAMCLAUDE_REDEPLOY_LOGGED=1 scripts/redeploy.sh "$@" 3>&- || rc=$?
+  fi
   exit "$rc"
 fi
 
@@ -314,24 +336,59 @@ handoff_flag() {
   [ "$value" = 1 ]
 }
 
+# A start time that sorts as text. Docker prints RFC 3339 in UTC and trims
+# trailing zeros from the fraction, so the fraction is padded to nine digits.
+started_key() {
+  local t frac
+  t=$(docker inspect -f '{{.State.StartedAt}}' "$1" 2>/dev/null) || return 1
+  t=${t%Z}
+  frac=
+  case $t in *.*) frac=${t#*.}; t=${t%%.*} ;; esac
+  frac="${frac}000000000"
+  printf '%s.%s\n' "$t" "${frac:0:9}"
+}
+
 # A run that died between starting the temporary copy and retiring it leaves
-# that container behind, and perhaps a stopped service container. Everything is
-# derived from what exists, so the next run settles whichever point the last
-# one died at. The service container is brought up as it is, never recreated:
-# a recreate could swap a build that was never checked in for one that works.
-# Nothing is retired unless the service container answers.
+# that container behind, beside a service container in any state: untouched,
+# draining, stopped, or already recreated. Everything is derived from what
+# exists, so the next run settles whichever point the last one died at, and
+# nothing that serves is stopped before something else answers.
 reconcile() {
   docker container inspect "$handoff_name" >/dev/null 2>&1 || return 0
   say "$handoff_name was left by an update that did not finish; settling it first"
   report running start "Cleaning up after an update that did not finish"
-  docker compose up -d --no-build --no-recreate "$service" && wait_for answers_service \
-    || die "an earlier update did not finish and $service does not answer; $handoff_name was left running so something keeps serving"
+  local svc serving
+  # A copy that does not answer never took over, so the service container is
+  # what serves: the copy goes, and the service container is left as it is.
+  if ! wait_for answers "$handoff_name"; then
+    docker rm -f "$handoff_name" >/dev/null 2>&1 || true
+    docker compose up -d --no-build --no-recreate "$service" && wait_for answers_service \
+      || die "an earlier update did not finish and $service does not answer"
+    serving=$(docker inspect -f '{{.Image}}' "$(service_cid -aq)")
+  else
+    # The copy answers. The service container's own answer can be trusted only
+    # when it started after the copy: an older one is the container the
+    # interrupted run was retiring, and what answered for it may be the copy.
+    svc=$(service_cid -aq)
+    if [ -n "$svc" ] && [ "$(docker inspect -f '{{.State.Running}}' "$svc")" = true ] \
+      && [[ $(started_key "$svc") > $(started_key "$handoff_name") ]] && wait_for answers_service; then
+      serving=$(docker inspect -f '{{.Image}}' "$svc")
+    else
+      # Finish what the interrupted run started: the old container drains, and
+      # a new service container runs the copy's image, the one that answered.
+      if [ -n "$svc" ]; then
+        docker stop -t "$grace" "$svc" >/dev/null || die "an earlier update did not finish and the old $service container could not be stopped; $handoff_name was left running beside it"
+      fi
+      serving=$(docker inspect -f '{{.Image}}' "$handoff_name")
+      docker tag "$serving" "$image"
+      docker compose up -d --no-build --force-recreate "$service" && wait_for answers_service \
+        || die "an earlier update did not finish and a new $service container does not answer; $handoff_name was left running so something keeps serving"
+    fi
+    retire_handoff || die "$service answers again, but $handoff_name could not be removed; remove it with 'docker rm -f $handoff_name'"
+  fi
   # The tag names what is serving, so a later `compose up` cannot start a build
   # that was never checked.
-  local serving
-  serving=$(docker inspect -f '{{.Image}}' "$(service_cid -aq)")
   [ "$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null)" = "$serving" ] || docker tag "$serving" "$image"
-  retire_handoff || die "$service answers again, but $handoff_name could not be removed; remove it with 'docker rm -f $handoff_name'"
 }
 
 # The temporary copy stops accepting connections at once and exits when its
@@ -428,6 +485,11 @@ docker compose config --services 2>/dev/null | grep -qx "$service" \
   || die "no compose service named '$service' here ($(pwd)). Run this from the checkout that has your docker-compose.yml, or set TEAMCLAUDE_SERVICE / COMPOSE_FILE."
 image=$(docker compose config --images "$service")
 [ -n "$image" ] || die "service '$service' has no image name to tag"
+# Container names are global to the Docker host, so the temporary copy's name
+# carries the compose project: two projects with the same service name never
+# start, settle or retire each other's copy.
+project=$(docker compose config 2>/dev/null | sed -n 's/^name: *//p' | head -n 1)
+handoff_name=${project:+$project-}$service-handoff
 
 # teamclaude:local -> teamclaude:previous (the tag is only stripped when it
 # is after the last slash, so a registry port is not mistaken for one).

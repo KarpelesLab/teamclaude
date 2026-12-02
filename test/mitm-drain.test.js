@@ -130,7 +130,7 @@ async function tunnelFixture(t, alpn) {
   const am = new AccountManager([{ name: 'acct', type: 'apikey', apiKey: 'sk-fake' }], 0.98);
   const proxy = http.createServer();
   allowLoopbackForward(proxy);
-  moveClientsOnDrain(proxy, drain);
+  moveClientsOnDrain(proxy, drain, ['connect', 'upgrade']);
   proxy.on('connect', createConnectHandler({
     config: { upstream: `http://127.0.0.1:${upPort}` },
     accountManager: am,

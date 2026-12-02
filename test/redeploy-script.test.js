@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -33,11 +33,12 @@ if [ "$1" = exec ]; then echo "exec $2 $3 \${!#}" >> "$s/calls"; else echo "$*" 
 [ -z "$TEAMCLAUDE_UPDATE_STATUS" ] || [ ! -f "$TEAMCLAUDE_UPDATE_STATUS" ] || cat "$TEAMCLAUDE_UPDATE_STATUS" >> "$s/statuses"
 [ -z "$TEAMCLAUDE_UPDATE_REQUEST" ] || [ ! -e "$TEAMCLAUDE_UPDATE_REQUEST" ] || echo present >> "$s/request_seen"
 # cid1 is the service container; cid2 or its name is the handoff container.
-who() { case $1 in cid1) echo service ;; cid2 | teamclaude-handoff) echo handoff ;; esac; }
+who() { case $1 in cid1) echo service ;; cid2 | tc-teamclaude-handoff) echo handoff ;; esac; }
 service_exists() { [ -f "$s/running" ] || [ -f "$s/service_stopped" ]; }
 if [ "$1" = compose ]; then
   shift
   case "$1 $2" in
+    "config ") echo "name: tc" ;;
     "config --services") echo teamclaude ;;
     "config --images") echo teamclaude:local ;;
     "ps -q" | "ps -aq")
@@ -47,7 +48,7 @@ if [ "$1" = compose ]; then
     build*) [ -f "$s/build_fails" ] && exit 1; echo new > "$s/local" ;;
     run*)
       [ -f "$s/run_fails" ] && exit 1
-      get local > "$s/handoff"; touch "$s/handoff_running"; echo teamclaude-handoff ;;
+      get local > "$s/handoff"; touch "$s/handoff_running"; echo tc-teamclaude-handoff ;;
     up*)
       case "$*" in
         *--no-recreate*)
@@ -72,8 +73,12 @@ case $1 in
       *revision*) get revision ;;
       "{{.Image}}") if [ "$(who "$4")" = handoff ]; then get handoff; else get container; fi ;;
       *State.Status*) if [ "$(who "$4")" = service ] && [ -f "$s/service_stopped" ]; then echo exited; else echo running; fi ;;
-      *State.Running*) if [ "$(who "$4")" = handoff ] && [ ! -f "$s/handoff_running" ]; then echo false; else echo true; fi ;;
-      *State.StartedAt*) echo "started:$(who "$4")" ;;
+      *State.Running*)
+        if [ "$(who "$4")" = handoff ] && [ ! -f "$s/handoff_running" ]; then echo false
+        elif [ "$(who "$4")" = service ] && [ -f "$s/service_stopped" ]; then echo false
+        else echo true; fi ;;
+      # A test that compares start times marks them; the rest see a placeholder.
+      *State.StartedAt*) get "started_$(who "$4")" || echo "started:$(who "$4")" ;;
       *NetworkMode*) if [ -f "$s/host_network" ]; then echo host; else echo bridge; fi ;;
       *Config.Env*) if [ "$(who "$4")" = handoff ]; then get "image_env_$(get handoff)"; else get container_env; fi ;;
       *Healthcheck*) echo "true" ;;
@@ -476,6 +481,29 @@ test('reports each step and ends on a final state, with the log and the journal 
   }
 });
 
+test('a link planted at the status or log name is replaced, never followed', async () => {
+  // The data directory is shared with the container, so a compromised proxy
+  // could point these names at a file of the host's.
+  const t = await setup();
+  try {
+    await t.mark('new_is_healthy');
+    const hostFile = join(t.root, 'host-file');
+    await writeFile(hostFile, 'the host\'s own content\n');
+    await symlink(hostFile, t.reporting.TEAMCLAUDE_UPDATE_STATUS);
+    await symlink(hostFile, t.reporting.TEAMCLAUDE_UPDATE_LOG);
+    const r = t.runWith(t.reporting, '--no-pull');
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(await readFile(hostFile, 'utf8'), 'the host\'s own content\n');
+    for (const name of [t.reporting.TEAMCLAUDE_UPDATE_STATUS, t.reporting.TEAMCLAUDE_UPDATE_LOG]) {
+      assert.ok((await lstat(name)).isFile(), `${name} is a file of its own now`);
+    }
+    assert.equal((await t.status()).state, 'updated');
+    assert.match(await readFile(t.reporting.TEAMCLAUDE_UPDATE_LOG, 'utf8'), /Done:/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('a hand run without the reporting variables writes no status and no log', async () => {
   const t = await setup();
   try {
@@ -624,16 +652,16 @@ test('handoff: the new version starts beside the old, the old drains, and the co
     assert.deepEqual(await changes(t), [
       'tag old teamclaude:previous',
       'compose build',
-      'compose run -d --no-deps --name teamclaude-handoff teamclaude',
+      'compose run -d --no-deps --name tc-teamclaude-handoff teamclaude',
       // Each container is asked on its own, with its own start time.
-      'exec teamclaude-handoff node started:handoff',
+      'exec tc-teamclaude-handoff node started:handoff',
       'stop -t 7 cid1',
       'compose up -d --no-build --force-recreate teamclaude',
       // The handoff container is listed first by `compose ps`; the service
       // container is still the one that is asked.
       'exec cid1 node started:service',
-      'stop -t 7 teamclaude-handoff',
-      'rm teamclaude-handoff',
+      'stop -t 7 tc-teamclaude-handoff',
+      'rm tc-teamclaude-handoff',
     ]);
     assert.equal(await t.state('container'), 'new');
     assert.equal(await t.state('previous'), 'old');
@@ -665,7 +693,7 @@ test('handoff: the old container drains for 900 seconds unless told otherwise', 
     const r = t.run('--no-pull');
     assert.equal(r.status, 0, r.stderr);
     const stops = (await changes(t)).filter((c) => c.startsWith('stop '));
-    assert.deepEqual(stops, ['stop -t 900 cid1', 'stop -t 900 teamclaude-handoff']);
+    assert.deepEqual(stops, ['stop -t 900 cid1', 'stop -t 900 tc-teamclaude-handoff']);
   } finally {
     await t.cleanup();
   }
@@ -683,10 +711,10 @@ test('handoff: a new version that does not start leaves the old container untouc
     assert.deepEqual(calls, [
       'tag old teamclaude:previous',
       'compose build',
-      'compose run -d --no-deps --name teamclaude-handoff teamclaude',
-      'exec teamclaude-handoff node started:handoff',
-      'logs --tail 40 teamclaude-handoff',
-      'rm -f teamclaude-handoff',
+      'compose run -d --no-deps --name tc-teamclaude-handoff teamclaude',
+      'exec tc-teamclaude-handoff node started:handoff',
+      'logs --tail 40 tc-teamclaude-handoff',
+      'rm -f tc-teamclaude-handoff',
       'tag teamclaude:previous teamclaude:local',
     ]);
     assert.match(r.stdout, /fake log line/);
@@ -731,8 +759,8 @@ test('handoff: a service container that fails after the switch is rolled back wh
     assert.deepEqual(await changes(t), [
       'tag old teamclaude:previous',
       'compose build',
-      'compose run -d --no-deps --name teamclaude-handoff teamclaude',
-      'exec teamclaude-handoff node started:handoff',
+      'compose run -d --no-deps --name tc-teamclaude-handoff teamclaude',
+      'exec tc-teamclaude-handoff node started:handoff',
       'stop -t 900 cid1',
       'compose up -d --no-build --force-recreate teamclaude',
       'exec cid1 node started:service',
@@ -741,8 +769,8 @@ test('handoff: a service container that fails after the switch is rolled back wh
       'compose up -d --no-build --force-recreate teamclaude',
       'exec cid1 node started:service',
       // Only after the previous image answers is the copy let go.
-      'stop -t 900 teamclaude-handoff',
-      'rm teamclaude-handoff',
+      'stop -t 900 tc-teamclaude-handoff',
+      'rm tc-teamclaude-handoff',
     ]);
     assert.equal(await t.state('container'), 'old');
     assert.equal(await t.state('local'), 'old');
@@ -766,12 +794,12 @@ test('handoff: if the previous image does not answer either, the copy is left se
     const r = t.runWith(t.reporting, '--no-pull');
     assert.equal(r.status, 1);
     const calls = await changes(t);
-    assert.ok(!calls.includes('stop -t 900 teamclaude-handoff'), calls.join('\n'));
+    assert.ok(!calls.includes('stop -t 900 tc-teamclaude-handoff'), calls.join('\n'));
     assert.ok(existsSync(join(t.stub, 'handoff_running')));
     const final = await t.status();
     assert.equal(final.state, 'failed');
     assert.match(final.message, /did not come back/);
-    assert.match(final.message, /teamclaude-handoff was left serving/);
+    assert.match(final.message, /tc-teamclaude-handoff was left serving/);
   } finally {
     await t.cleanup();
   }
@@ -878,42 +906,86 @@ test('the restart path reports a rollback and a rollback that cannot be done', a
   }
 });
 
-/** A leftover handoff container, as an interrupted run leaves it, running the new image. */
+/**
+ * A leftover handoff container, as an interrupted run leaves it: it runs the
+ * new image, it answered before the run went on, and it started after the
+ * service container did.
+ */
 async function leftover(/** @type {Awaited<ReturnType<typeof setup>>} */ t) {
   await t.allowHandoff();
   await t.mark('local', 'new\n');
   await t.mark('handoff', 'new\n');
   await t.mark('handoff_running');
+  await t.mark('new_is_healthy');
+  await t.mark('started_service', '2000-01-01T00:00:00Z\n');
+  await t.mark('started_handoff', '2000-01-01T00:00:05.5Z\n');
   // The checkout is already what the service container runs, so once the
   // leftover is settled the run has nothing else to do.
   await t.mark('revision', `${git(t.repo, 'rev-parse', 'HEAD')}\n`);
 }
 
-test('reconcile: a handoff container left behind is retired once the service container answers', async () => {
+test('reconcile: an old service container is retired and recreated on the copy\'s image before the copy goes', async () => {
   const t = await setup();
   try {
     await leftover(t);
     const r = t.runWith(t.reporting, '--no-pull');
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(await changes(t), [
-      // Never a recreate: the build that is tagged may not have been checked.
-      'compose up -d --no-build --no-recreate teamclaude',
-      'exec cid1 node started:service',
-      // The tag goes back to what is serving.
-      'tag old teamclaude:local',
-      'stop -t 900 teamclaude-handoff',
-      'rm teamclaude-handoff',
+      'exec tc-teamclaude-handoff node 2000-01-01T00:00:05.5Z',
+      // Older than the copy: it is the container the interrupted run was retiring.
+      'stop -t 900 cid1',
+      'tag new teamclaude:local',
+      'compose up -d --no-build --force-recreate teamclaude',
+      'exec cid1 node 2000-01-01T00:00:00Z',
+      'stop -t 900 tc-teamclaude-handoff',
+      'rm tc-teamclaude-handoff',
     ]);
     assert.equal(existsSync(join(t.stub, 'handoff')), false);
-    assert.equal(await t.state('local'), 'old');
-    assert.equal(await t.state('container'), 'old');
+    assert.equal(await t.state('container'), 'new');
     assert.equal((await t.status()).state, 'current');
   } finally {
     await t.cleanup();
   }
 });
 
-test('reconcile: a stopped service container is started again before the copy goes', async () => {
+test('reconcile: a service container newer than the copy is trusted, and only the copy goes', async () => {
+  const t = await setup();
+  try {
+    await leftover(t);
+    // The run died after it recreated the service container on the new image.
+    await t.mark('container', 'new\n');
+    await t.mark('started_service', '2000-01-01T00:00:10.25Z\n');
+    const r = t.runWith(t.reporting, '--no-pull');
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(await changes(t), [
+      'exec tc-teamclaude-handoff node 2000-01-01T00:00:05.5Z',
+      'exec cid1 node 2000-01-01T00:00:10.25Z',
+      'stop -t 900 tc-teamclaude-handoff',
+      'rm tc-teamclaude-handoff',
+    ]);
+    assert.equal(await t.state('container'), 'new');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('reconcile: start times compare by value, not by how many digits Docker printed', async () => {
+  const t = await setup();
+  try {
+    await leftover(t);
+    await t.mark('container', 'new\n');
+    // .5 is later than .25, though "5" sorts before "25" as text without padding.
+    await t.mark('started_handoff', '2000-01-01T00:00:05.25Z\n');
+    await t.mark('started_service', '2000-01-01T00:00:05.5Z\n');
+    const r = t.runWith(t.reporting, '--no-pull');
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!(await changes(t)).includes('stop -t 900 cid1'), 'the newer service container is not retired');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('reconcile: a stopped service container is recreated on the copy\'s image before the copy goes', async () => {
   const t = await setup();
   try {
     await leftover(t);
@@ -923,9 +995,8 @@ test('reconcile: a stopped service container is started again before the copy go
     const r = t.runWith(t.reporting, '--no-pull');
     assert.equal(r.status, 0, r.stderr);
     const calls = await changes(t);
-    assert.deepEqual(calls.slice(0, 2), ['compose up -d --no-build --no-recreate teamclaude', 'exec cid1 node started:service']);
-    assert.ok(calls.indexOf('stop -t 900 teamclaude-handoff') > calls.indexOf('exec cid1 node started:service'), calls.join('\n'));
-    assert.equal(await t.state('container'), 'old');
+    assert.ok(calls.indexOf('compose up -d --no-build --force-recreate teamclaude') < calls.indexOf('stop -t 900 tc-teamclaude-handoff'), calls.join('\n'));
+    assert.equal(await t.state('container'), 'new');
     assert.ok(existsSync(join(t.stub, 'running')));
     assert.equal(existsSync(join(t.stub, 'handoff')), false);
   } finally {
@@ -933,7 +1004,7 @@ test('reconcile: a stopped service container is started again before the copy go
   }
 });
 
-test('reconcile: the copy is kept when the service container does not answer, because it may be all that serves', async () => {
+test('reconcile: the copy is kept when the new service container does not answer, because it may be all that serves', async () => {
   const t = await setup();
   try {
     await leftover(t);
@@ -941,11 +1012,30 @@ test('reconcile: the copy is kept when the service container does not answer, be
     const r = t.runWith(t.reporting, '--no-pull');
     assert.equal(r.status, 1);
     const calls = await changes(t);
-    assert.ok(!calls.some((c) => c.startsWith('stop ') || c.startsWith('rm ')), calls.join('\n'));
+    assert.ok(!calls.some((c) => c.endsWith('tc-teamclaude-handoff') && (c.startsWith('stop ') || c.startsWith('rm '))), calls.join('\n'));
     assert.ok(existsSync(join(t.stub, 'handoff_running')));
     const final = await t.status();
     assert.equal(final.state, 'failed');
-    assert.match(final.message, /teamclaude-handoff was left running/);
+    assert.match(final.message, /tc-teamclaude-handoff was left running/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('reconcile: a copy that does not answer never took over, so it goes and the service container is left as it is', async () => {
+  const t = await setup();
+  try {
+    await leftover(t);
+    await rm(join(t.stub, 'new_is_healthy'));
+    const r = t.runWith(t.reporting, '--no-pull');
+    assert.equal(r.status, 0, r.stderr);
+    const calls = await changes(t);
+    assert.ok(calls.includes('rm -f tc-teamclaude-handoff'), calls.join('\n'));
+    assert.ok(calls.includes('compose up -d --no-build --no-recreate teamclaude'), calls.join('\n'));
+    assert.ok(!calls.includes('stop -t 900 cid1'), 'the serving container is not touched');
+    assert.equal(await t.state('container'), 'old');
+    // The tag goes back to what serves, so a later compose up cannot start the unchecked build.
+    assert.equal(await t.state('local'), 'old');
   } finally {
     await t.cleanup();
   }
@@ -960,7 +1050,7 @@ test('reconcile: then the run carries on and updates as usual', async () => {
     assert.equal(r.status, 0, r.stderr);
     const calls = await changes(t);
     // The leftover is gone before anything is built, and a fresh handoff follows.
-    assert.ok(calls.indexOf('rm teamclaude-handoff') < calls.findIndex((c) => c === 'compose build'), calls.join('\n'));
+    assert.ok(calls.indexOf('rm tc-teamclaude-handoff') < calls.findIndex((c) => c === 'compose build'), calls.join('\n'));
     assert.ok(calls.some((c) => c.startsWith('compose run')), calls.join('\n'));
     assert.equal(await t.state('container'), 'new');
     assert.equal((await t.status()).state, 'updated');

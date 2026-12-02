@@ -26,6 +26,7 @@
 // chance to finish putting the previous image back.
 
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -1055,9 +1056,11 @@ export function renderComposeUpdate(opts = {}) {
  */
 async function writeUpdaterFile(c, file, every) {
   const body = `${JSON.stringify({ kind: 'systemd', every, installedAt: c.now().toISOString() })}\n`;
-  const temp = `${file}.${process.pid}.tmp`;
+  // The data directory is shared with the container, so the temp name is
+  // unguessable and created exclusively: a link planted there is never followed.
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
-    await writeFile(temp, body, { mode: 0o600 });
+    await writeFile(temp, body, { mode: 0o600, flag: 'wx' });
     await rename(temp, file);
     return null;
   } catch (err) {
@@ -1074,6 +1077,16 @@ async function writeUpdaterFile(c, file, every) {
 function markerFrom(text, name) {
   const m = text ? new RegExp(`^# teamclaude-compose-${name}=(.*)$`, 'm').exec(text) : null;
   return m ? m[1] : null;
+}
+
+/**
+ * The updater file an earlier install wrote, as its units remember it.
+ * @param {ComposeContext} c
+ * @returns {Promise<string | null>}
+ */
+async function installedUpdaterFile(c) {
+  return markerFrom(await readFile(composeUpdatePathUnitPath(c.home, c.xdgConfig), 'utf8').catch(() => null), 'updater')
+    ?? markerFrom(await readFile(composeUpdateServicePath(c.home, c.xdgConfig), 'utf8').catch(() => null), 'updater');
 }
 
 /**
@@ -1116,6 +1129,9 @@ export async function installComposeUpdate(opts = {}) {
     if (wroteUpdater && updaterFile) await rm(updaterFile, { force: true }).catch(() => {});
     return /** @type {{ ok: false, error: string }} */ ({ ok: false, error });
   };
+  // Read before the units are rewritten: the button an earlier install set up,
+  // which this one cannot set up again.
+  const staleUpdater = c.kind === 'systemd' && !plan.dashboard ? await installedUpdaterFile(c) : null;
 
   await mkdir(dirname(units.servicePath), { recursive: true });
   await writeFile(units.servicePath, units.serviceText, { mode: 0o644 });
@@ -1152,6 +1168,16 @@ export async function installComposeUpdate(opts = {}) {
     if (cleanFailed) return fail(cleanFailed);
     await rm(units.timerPath, { force: true });
   }
+  // A button an earlier install set up and this one cannot: its path unit would
+  // keep starting a service that no longer deletes the request, over and over,
+  // and the proxy would keep offering a button that does nothing.
+  if (!plan.dashboard && units.pathPath && c.exists(units.pathPath)) {
+    const unwatched = c.run('systemctl', ['--user', 'disable', '--now', COMPOSE_UPDATE_PATH]);
+    const unwatchFailed = stopFailure(unwatched, `systemctl disable exited ${unwatched.code}`);
+    if (unwatchFailed) return fail(unwatchFailed);
+    await rm(units.pathPath, { force: true });
+  }
+  if (staleUpdater) await rm(staleUpdater, { force: true }).catch(() => {});
   // A oneshot that has already started keeps running across daemon-reload.
   // Stopping the service would signal it mid-rollback, so this path never does.
   const reloaded = c.run('systemctl', ['--user', 'daemon-reload']);
@@ -1218,8 +1244,7 @@ export async function uninstallComposeUpdate(opts = {}) {
   const pathUnit = composeUpdatePathUnitPath(c.home, c.xdgConfig);
   // Where the proxy looks for the updater is written in the units, and the
   // units are about to go.
-  const updater = markerFrom(await readFile(pathUnit, 'utf8').catch(() => null), 'updater')
-    ?? markerFrom(await readFile(service, 'utf8').catch(() => null), 'updater');
+  const updater = await installedUpdaterFile(c);
   // disable --now of the timer leaves a oneshot that has already started.
   // `systemctl stop` on the service would kill it mid-rollback, so that is not done.
   const disabled = c.run('systemctl', ['--user', 'disable', '--now', COMPOSE_UPDATE_TIMER]);

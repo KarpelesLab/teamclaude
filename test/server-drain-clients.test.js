@@ -243,7 +243,7 @@ test('connections are left alone once the drain has been lifted', T, async t => 
 
 function startBareServer(drain) {
   const server = http.createServer((req, res) => res.end('ok'));
-  moveClientsOnDrain(server, drain);
+  moveClientsOnDrain(server, drain, ['connect', 'upgrade']);
   // The tunnel and the WebSocket stand-in just echo.
   const echo = (_req, socket, reply) => { socket.write(reply); socket.on('data', d => socket.write(d)); socket.on('error', () => {}); };
   server.on('connect', (req, socket) => echo(req, socket, 'HTTP/1.1 200 Connection Established\r\n\r\n'));

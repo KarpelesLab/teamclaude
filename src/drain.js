@@ -167,9 +167,12 @@ export function resolveDrainTimeoutSeconds(config) {
  *
  * @param {import('node:events').EventEmitter} server  an http.Server, or an Http2SecureServer with allowHTTP1
  * @param {DrainState} drain
+ * @param {('connect'|'upgrade')[]} handOvers  the events on which this server gives a socket to
+ *   a handler of its own. Only those are listened to: a listener on any other
+ *   would change what Node does with it (an unhandled CONNECT is destroyed).
  * @returns {void}
  */
-export function moveClientsOnDrain(server, drain) {
+export function moveClientsOnDrain(server, drain, handOvers) {
   /**
    * HTTP/1 sockets that have carried a request, with the responses still open on each.
    * @type {Map<import('node:net').Socket, Set<import('node:http').ServerResponse>>}
@@ -200,8 +203,7 @@ export function moveClientsOnDrain(server, drain) {
     });
   });
   const handedOver = (/** @type {unknown} */ _req, /** @type {import('node:net').Socket} */ socket) => { h1.delete(socket); };
-  server.on('connect', handedOver);
-  server.on('upgrade', handedOver);
+  for (const event of handOvers) server.on(event, handedOver);
 
   server.on('session', (/** @type {import('node:http2').ServerHttp2Session} */ session) => {
     if (drain.isDraining()) { session.close(); return; }

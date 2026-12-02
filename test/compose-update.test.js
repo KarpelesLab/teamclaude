@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1152,6 +1153,30 @@ test('a path unit that cannot be enabled takes the updater file back, so the pro
     if (res.ok) return;
     assert.match(res.error, /enable failed/);
     assert.equal(await readFile(t.files.updater, 'utf8').catch((e) => e.code), 'ENOENT');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('installing again where the button cannot work takes the old button down', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    const pathUnit = composeUpdatePathUnitPath(t.home, t.base.xdgConfig);
+    assert.ok(existsSync(pathUnit) && existsSync(t.files.updater));
+    // The data directory is no longer a bind mount Compose reports.
+    t.docker.code = 1;
+    t.calls.length = 0;
+    const again = await installComposeUpdate(t.base);
+    assert.equal(again.ok, true);
+    if (!again.ok) return;
+    assert.equal(again.dashboard, null);
+    // Left in place, the path unit would start a service that no longer
+    // deletes the request, again and again, and the proxy would still offer the button.
+    assert.ok(t.calls.includes(`systemctl --user disable --now ${COMPOSE_UPDATE_PATH}`), t.calls.join('\n'));
+    assert.equal(existsSync(pathUnit), false);
+    assert.equal(existsSync(t.files.updater), false);
+    assert.doesNotMatch(await readFile(composeUpdateServicePath(t.home, t.base.xdgConfig), 'utf8'), /TEAMCLAUDE_UPDATE_REQUEST/);
   } finally {
     await t.cleanup();
   }

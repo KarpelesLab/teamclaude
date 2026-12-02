@@ -1,6 +1,8 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { createDrainState, resolveDrainTimeoutSeconds } from '../src/drain.js';
+import http from 'node:http';
+import net from 'node:net';
+import { createDrainState, moveClientsOnDrain, resolveDrainTimeoutSeconds } from '../src/drain.js';
 
 // The drain state in isolation: the flag, the in-flight count the listener
 // keeps, and the wait that graceful shutdown blocks on. The server-level
@@ -116,4 +118,23 @@ test('a listener that has been removed is not told, and one that throws does not
   assert.deepEqual(told, ['kept']);
   assert.equal(drain.isDraining(), true);
   assert.match(logged.join('\n'), /listener broke/);
+});
+
+test('a server that handles no CONNECT keeps Node\'s answer to one: the socket is closed', async () => {
+  // The MITM terminating server handles upgrades but not CONNECT. A listener
+  // the drain added for CONNECT would make Node hand the socket over to nobody,
+  // and it would stay open.
+  const server = http.createServer((_req, res) => res.end('ok'));
+  moveClientsOnDrain(server, createDrainState(), ['upgrade']);
+  assert.equal(server.listenerCount('connect'), 0);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+    const socket = net.connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    socket.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+    await new Promise((resolve) => socket.on('close', resolve));
+  } finally {
+    server.close();
+  }
 });

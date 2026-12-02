@@ -2503,7 +2503,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   const forward = createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, egress, clientUsage, dimensionUsage, drain });
   const server = http.createServer(requestHandler);
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
-  moveClientsOnDrain(server, drain);
+  moveClientsOnDrain(server, drain, ['connect', 'upgrade']);
 
   // What bounds a directory of one-shot dumps is deleting the expired ones, not
   // rotating a growing file. Swept once at startup, because a backlog is usually
