@@ -73,8 +73,8 @@ export function createDrainState() {
       }
     },
 
-    // Called each time a drain starts, after an undrain as well, and not at
-    // all for a drain that is already on. Returns the way to stop listening.
+    // Called each time a drain starts, after an undrain as well. Returns the
+    // way to stop listening.
     onStart(listener) {
       startListeners.add(listener);
       return () => { startListeners.delete(listener); };

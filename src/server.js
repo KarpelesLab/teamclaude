@@ -838,7 +838,6 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   ['/teamclaude/drain', 'a client key cannot drain the proxy'],
   ['/teamclaude/undrain', 'a client key cannot drain the proxy'],
   // Starts a deploy on the host, and the GET names the host's files and log.
-  // The map is read for POSTs; the GET asks for its own refusal below.
   ['/teamclaude/update', 'a client key cannot update the proxy'],
 ]);
 
@@ -908,9 +907,7 @@ export function instanceView(config) {
 export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, drain: sharedDrain = null } = {}) {
   const boundHost = () => bindHost || config.proxy?.host;
   const drain = sharedDrain ?? createDrainState();
-  // What this process is, for the update panel: the application states it once
-  // (hooks.getRunning, the same values /teamclaude/status reports under
-  // `server`). A server built without it, as the tests do, says what it can.
+  // A server built without hooks.getRunning, as the tests do, says what it can.
   const createdAt = new Date().toISOString();
   const runningView = () => hooks.getRunning?.() ?? { version: 'unknown', revision: null, startedAt: createdAt };
   const upstream = config.upstream || 'https://api.anthropic.com';
@@ -1592,9 +1589,8 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // The dashboard's Update button (host-update.js). The proxy in a container
       // cannot update itself, so it only asks: POST writes a request file beside
       // the config and the updater on the host does the rest, reporting back in
-      // files the GET reads. Operator only: the GET names the host's files and
-      // log, the POST starts a deploy. The POST is refused to a client key by
-      // CLIENT_KEY_REFUSED_PATHS, which reads POSTs only, so the GET asks itself.
+      // files the GET reads. CLIENT_KEY_REFUSED_PATHS is checked for POSTs
+      // only, so this route refuses a client key itself, for the GET as well.
       if (req.url === '/teamclaude/update' && (req.method === 'GET' || req.method === 'POST')) {
         const reply = (/** @type {number} */ code, /** @type {Record<string, any>} */ payload) => {
           res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });

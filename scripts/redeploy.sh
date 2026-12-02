@@ -351,9 +351,8 @@ handoff_possible() {
   docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$image" | handoff_flag
 }
 
-# The new version runs beside the old one, takes over, and only then does the
-# old one stop, so the port always has a listener. The old container is not
-# touched until the new version has answered.
+# The new version runs beside the old one, and the old one is touched only
+# once the new one has answered, so the port always has a listener.
 handoff_update() {
   mode=handoff
   report running start "Starting $new beside $old"

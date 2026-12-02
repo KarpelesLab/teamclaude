@@ -329,9 +329,6 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
     // HTTP/2 server leaves it undefined; timeout + undefined would be NaN.
     /** @type {any} */ (srv).keepAliveTimeoutBuffer ??= 1_000;
     srv.on('request', createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, drain }));
-    // When the drain starts, clients leave this server's connections for new ones
-    // (drain.js): an h2 session gets its GOAWAY, an idle h1 connection is closed.
-    // The tunnel itself is never ended, a stream may be in flight inside it.
     if (drain) moveClientsOnDrain(srv, drain);
     // Remote Control's real-time channel is a WebSocket (Upgrade handshake),
     // which never fires 'request' — only 'upgrade', with a raw socket instead

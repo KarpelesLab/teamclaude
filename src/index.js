@@ -1472,8 +1472,7 @@ async function serverCommand() {
     // window runs out. In handoff mode with the key unset there is no window: the
     // process manager's own stop timeout bounds it, because the newer process is
     // already serving and nothing is waiting on this one. A second signal still
-    // goes straight to exit (the check at the top of shutdown). Otherwise this
-    // block is skipped and the code below is what has always run. Relays that
+    // goes straight to exit (the check at the top of shutdown). Relays that
     // are not counted (see drain.js) are cut when the process exits.
     const drainSeconds = resolveDrainTimeoutSeconds(config);
     if (drainSeconds !== null || handoff) {
