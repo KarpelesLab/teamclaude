@@ -1,4 +1,5 @@
-// A host timer that keeps a docker compose checkout up to date.
+// A host updater that keeps a docker compose checkout up to date: a timer, a
+// button in the dashboard, or both.
 //
 // The proxy inside the image cannot do this. The image has no git checkout,
 // no Docker socket and no npm, and it sets TEAMCLAUDE_DISABLE_AUTOUPDATE, so
@@ -9,6 +10,14 @@
 // keeps serving, and `docker compose up -d`, and which puts the previous
 // image back when the new container does not come up healthy.
 //
+// The dashboard's Update button reaches the same script. A click makes the
+// proxy write a request file next to its config (src/host-update.js), in the
+// directory the host bind-mounts into the container, and a systemd path unit
+// on the host starts the service when that file appears. Install works out
+// where the directory is on the host by asking Compose, and says so when it
+// cannot, since a button that does nothing is worse than no button. `--every
+// off` installs the path unit alone.
+//
 // Nothing is scheduled until `teamclaude update compose install`. The npm
 // auto-update stays what it is: a global install, never a git checkout.
 // The unit keeps the Docker and Compose settings captured at install. A
@@ -18,27 +27,35 @@
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { envVar } from './brand.js';
+import { updateFiles } from './host-update.js';
 import { serviceKind, systemdQuote } from './service.js';
 
 export const COMPOSE_UPDATE_LABEL = 'com.karpeleslab.teamclaude.compose-update';
 export const COMPOSE_UPDATE_SERVICE = 'teamclaude-compose-update.service';
 export const COMPOSE_UPDATE_TIMER = 'teamclaude-compose-update.timer';
+export const COMPOSE_UPDATE_PATH = 'teamclaude-compose-update.path';
 
 const MIN_SECONDS = 15 * 60;
 const MAX_SECONDS = 30 * 24 * 60 * 60;
 const COMPOSE_NAMES = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'];
 
-export const COMPOSE_UPDATE_USAGE = `Usage: teamclaude update compose <install|uninstall|status|print> [--every 1d] [--env KEY=VALUE]
+export const COMPOSE_UPDATE_USAGE = `Usage: teamclaude update compose <install|uninstall|status|print> [--every 1d|off] [--env KEY=VALUE]
 
 Installs a per-user timer that runs scripts/redeploy.sh in this checkout:
 git pull, docker compose build, docker compose up -d. The running proxy stays
 up during the build, and an unhealthy new container is rolled back. Nothing
 runs until you install it. The interval is 15m to 30d; the default is 1d.
+
+On Linux it also installs a path unit that runs the same script when someone
+clicks Update in the dashboard, and the dashboard shows how the update is going.
+That needs the proxy's data directory to be a bind mount, so the host can see
+the files the two sides share; install says when it cannot find one. With
+--every off there is no timer and the button is the only way to update.
 
 The timer does not see your shell. Docker and Compose settings that choose
 the daemon or the project are copied in when they are set at install, and a
@@ -69,9 +86,18 @@ command refuses to install from there.`;
  * @property {boolean} [inContainer]
  * @property {string} [platform]
  * @property {(name: string) => string | null} [lookup]
- * @property {(cmd: string, args: string[]) => CommandResult} [run]
+ * @property {RunCommand} [run]
  * @property {(path: string) => boolean} [exists]
  * @property {(line: string) => void} [log]
+ * @property {() => Date} [now]
+ */
+
+/**
+ * @callback RunCommand
+ * @param {string} cmd
+ * @param {string[]} args
+ * @param {{ cwd?: string, env?: NodeJS.ProcessEnv }} [options]
+ * @returns {CommandResult}
  */
 
 /**
@@ -86,9 +112,10 @@ command refuses to install from there.`;
  * @property {boolean} inContainer
  * @property {string} platform
  * @property {(name: string) => string | null} lookup
- * @property {(cmd: string, args: string[]) => CommandResult} run
+ * @property {RunCommand} run
  * @property {(path: string) => boolean} exists
  * @property {(line: string) => void} log
+ * @property {() => Date} now
  */
 
 /** Package root = one directory above this file's src/ directory. */
@@ -97,12 +124,10 @@ function packageRoot() {
 }
 
 /**
- * @param {string} cmd
- * @param {string[]} args
- * @returns {CommandResult}
+ * @type {RunCommand}
  */
-function defaultRun(cmd, args) {
-  const r = spawnSync(cmd, args, { encoding: 'utf8' });
+function defaultRun(cmd, args, options = {}) {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', ...options });
   return { code: r.status ?? 1, stdout: String(r.stdout || ''), stderr: String(r.stderr || '') };
 }
 
@@ -138,6 +163,7 @@ function context(opts = {}) {
     run: opts.run ?? defaultRun,
     exists: opts.exists ?? existsSync,
     log: opts.log ?? console.log,
+    now: opts.now ?? (() => new Date()),
   };
 }
 
@@ -307,6 +333,7 @@ const TARGETING_ENV = [
   'COMPOSE_PATH_SEPARATOR',
   'COMPOSE_ENV_FILES',
   'TEAMCLAUDE_REDEPLOY_TIMEOUT',
+  'TEAMCLAUDE_REDEPLOY_GRACE',
 ];
 
 const RESERVED_ENV = new Set(['PATH', 'COMPOSE_FILE', 'TEAMCLAUDE_SERVICE', 'TEAMROUTER_SERVICE']);
@@ -444,6 +471,14 @@ export function composeUpdateTimerPath(home, xdgConfig) {
   return join(xdgConfig || join(home, '.config'), 'systemd', 'user', COMPOSE_UPDATE_TIMER);
 }
 
+/**
+ * @param {string} home
+ * @param {string | null} xdgConfig
+ */
+export function composeUpdatePathUnitPath(home, xdgConfig) {
+  return join(xdgConfig || join(home, '.config'), 'systemd', 'user', COMPOSE_UPDATE_PATH);
+}
+
 /** @param {string} home */
 export function composeUpdateAgentPath(home) {
   return join(home, 'Library', 'LaunchAgents', `${COMPOSE_UPDATE_LABEL}.plist`);
@@ -455,16 +490,32 @@ export function composeUpdateLogPath(home) {
 }
 
 /**
+ * @typedef {Object} DashboardPlan  where the dashboard's Update button and the host meet
+ * @property {string} configPath  the proxy's config file, as the host sees it
+ * @property {import('./host-update.js').UpdateFiles} files  the files beside it, as the host sees them
+ */
+
+/**
  * @typedef {Object} ComposePlan
- * @property {number} seconds
- * @property {string} everyLabel
+ * @property {number | null} seconds  null for `--every off`
+ * @property {string | null} everyLabel
  * @property {string} checkout
  * @property {string} script
  * @property {string} pathEnv
  * @property {string | null} composeFileEnv
  * @property {string | null} serviceName
  * @property {[string, string][]} deploymentEnv
+ * @property {DashboardPlan | null} dashboard  null when the button cannot work, and dashboardNote says why
+ * @property {string | null} dashboardNote
  */
+
+/**
+ * @param {string} every
+ * @returns {boolean} true for `--every off`: no timer, only the dashboard's button
+ */
+function isOff(every) {
+  return String(every ?? '').trim().toLowerCase() === 'off';
+}
 
 /**
  * @param {ComposeContext} c
@@ -476,9 +527,13 @@ function inspect(c) {
     return { ok: false, error: 'Refusing to install from inside the container. Run this on the host, in the checkout that has your docker-compose.yml.' };
   }
   if (c.uid === 0) return { ok: false, error: 'Refusing to install a timer as root. Run it as the user who owns the checkout.' };
-  const seconds = parseEvery(c.every);
-  if (seconds == null) {
-    return { ok: false, error: `--every ${JSON.stringify(c.every)} is not an interval between 15m and 30d (for example 15m, 12h, 1d).` };
+  const off = isOff(c.every);
+  const seconds = off ? null : parseEvery(c.every);
+  if (!off && seconds == null) {
+    return { ok: false, error: `--every ${JSON.stringify(c.every)} is not an interval between 15m and 30d (for example 15m, 12h, 1d), or off.` };
+  }
+  if (off && c.kind === 'launchd') {
+    return { ok: false, error: '--every off leaves only the dashboard\'s Update button, which needs Linux for now. Pick an interval for the launchd timer, for example --every 1d.' };
   }
   const script = join(c.root, 'scripts', 'redeploy.sh');
   if (!c.exists(script)) {
@@ -496,17 +551,154 @@ function inspect(c) {
   const named = envVar('SERVICE', c.env);
   const deployed = deploymentEnvironment(c, compose.files ?? []);
   if (deployed.ok === false) return { ok: false, error: deployed.error };
-  return {
-    ok: true,
+  // A checkout path that cannot go into a unit is refused before anything
+  // runs, so Compose is not asked about a unit that will not be written.
+  try {
+    systemdPath(c.root);
+    systemdField(script);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  /** @type {ComposePlan} */
+  const plan = {
     seconds,
-    everyLabel: formatEvery(seconds),
+    everyLabel: seconds == null ? null : formatEvery(seconds),
     checkout: c.root,
     script,
     pathEnv: updaterPath(gitBin, dockerBin),
     composeFileEnv: compose.env ?? null,
     serviceName: named ? named : null,
     deploymentEnv: deployed.pairs,
+    dashboard: null,
+    dashboardNote: null,
   };
+  if (c.kind === 'launchd') {
+    plan.dashboardNote = 'the dashboard\'s Update button needs Linux for now';
+  } else {
+    const found = locateUpdateFiles(c, plan, dockerBin);
+    if (found.ok === false) plan.dashboardNote = found.reason;
+    else plan.dashboard = { configPath: found.configPath, files: found.files };
+  }
+  if (off && !plan.dashboard) {
+    return { ok: false, error: `--every off leaves only the dashboard's Update button, and it cannot work here: ${plan.dashboardNote}. Pick an interval, for example --every 1d, to install the timer without the button.` };
+  }
+  return { ok: true, ...plan };
+}
+
+const DEFAULT_CONFIG_PATH = '/data/teamclaude.json';
+
+/**
+ * @param {unknown} environment  a compose service's `environment`, a map or a list of KEY=VALUE
+ * @returns {Record<string, string>}
+ */
+function environmentMap(environment) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  if (Array.isArray(environment)) {
+    for (const item of environment) {
+      const m = /^([^=]+)=(.*)$/s.exec(String(item));
+      if (m) out[m[1]] = m[2];
+    }
+  } else if (environment && typeof environment === 'object') {
+    for (const [key, value] of Object.entries(environment)) {
+      if (typeof value === 'string') out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Where the update files are on the host, from what Compose says about the
+ * service. The proxy writes them beside its config file, so they are on the
+ * host only when a bind mount covers that file's directory. This is the one
+ * place that rule lives: normalized `docker compose config --format json` in,
+ * paths or the reason there are none out. A named volume is not a path the
+ * host can watch, and a mount of the config file alone leaves the files beside
+ * it inside the container.
+ *
+ * @param {unknown} compose  the parsed JSON
+ * @param {string} service
+ * @returns {{ ok: true, configPath: string, containerPath: string, files: import('./host-update.js').UpdateFiles } | { ok: false, reason: string }}
+ */
+export function updateLocation(compose, service) {
+  /** @type {any} */
+  const svc = compose && typeof compose === 'object' ? /** @type {any} */ (compose).services?.[service] : null;
+  if (!svc || typeof svc !== 'object') {
+    return { ok: false, reason: `the compose file has no service named ${JSON.stringify(service)}` };
+  }
+  const env = environmentMap(svc.environment);
+  const named = env.TEAMROUTER_CONFIG !== undefined ? env.TEAMROUTER_CONFIG : env.TEAMCLAUDE_CONFIG;
+  const containerPath = named || DEFAULT_CONFIG_PATH;
+  if (!containerPath.startsWith('/')) {
+    return { ok: false, reason: `the proxy's config path in the container (${containerPath}) is not absolute` };
+  }
+  /** @type {{ type: string, source: string, target: string, at: string }[]} */
+  const covering = [];
+  for (const v of Array.isArray(svc.volumes) ? svc.volumes : []) {
+    if (!v || typeof v.target !== 'string') continue;
+    const at = v.target.replace(/\/+$/, '') || '/';
+    const covers = containerPath === at || containerPath.startsWith(at === '/' ? '/' : `${at}/`);
+    if (covers) covering.push({ type: String(v.type), source: String(v.source ?? ''), target: v.target, at });
+  }
+  // The most specific mount is the one Docker serves the file from.
+  covering.sort((a, b) => b.at.length - a.at.length);
+  const dir = containerPath.slice(0, containerPath.lastIndexOf('/')) || '/';
+  const mount = covering[0];
+  if (!mount) {
+    return { ok: false, reason: `nothing is mounted at ${dir}, so the files the proxy writes beside ${containerPath} stay inside the container` };
+  }
+  if (mount.at === containerPath) {
+    return { ok: false, reason: `${containerPath} is mounted as a single file, so the files the proxy writes beside it stay inside the container; mount its directory instead` };
+  }
+  if (mount.type !== 'bind') {
+    const what = mount.type === 'volume' ? `a named volume${mount.source ? ` (${mount.source})` : ''}` : `a ${mount.type} mount`;
+    return { ok: false, reason: `${mount.target} is ${what}, which the host cannot watch; bind-mount a host directory there (for example ./data:${mount.target})` };
+  }
+  if (!isAbsolute(mount.source)) {
+    return { ok: false, reason: `the bind mount at ${mount.target} has no absolute host path (${mount.source || 'empty'})` };
+  }
+  const configPath = mount.source.replace(/\/+$/, '') + containerPath.slice(mount.at === '/' ? 0 : mount.at.length);
+  if (/[\x00-\x1f\x7f]/.test(configPath)) {
+    return { ok: false, reason: `the host path ${JSON.stringify(configPath)} has a control character in it` };
+  }
+  return { ok: true, configPath, containerPath, files: updateFiles(configPath) };
+}
+
+/**
+ * Ask Compose, the way the unit will: the same checkout, the same compose
+ * file and project variables, so the project it resolves here is the one the
+ * updater will see. `config` reads files and never contacts the daemon.
+ * @param {ComposeContext} c
+ * @param {ComposePlan} plan
+ * @param {string} dockerBin
+ * @returns {{ ok: true, configPath: string, files: import('./host-update.js').UpdateFiles } | { ok: false, reason: string }}
+ */
+function locateUpdateFiles(c, plan, dockerBin) {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { HOME: c.home };
+  for (const assignment of environmentAssignments(plan)) {
+    const eq = assignment.indexOf('=');
+    env[assignment.slice(0, eq)] = assignment.slice(eq + 1);
+  }
+  const out = c.run(dockerBin, ['compose', 'config', '--format', 'json'], { cwd: plan.checkout, env });
+  if (out.code !== 0) {
+    const why = out.stderr.trim().split('\n')[0] || `exit ${out.code}`;
+    return { ok: false, reason: `docker compose config failed (${why})` };
+  }
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(out.stdout);
+  } catch {
+    return { ok: false, reason: 'docker compose config did not print JSON' };
+  }
+  const found = updateLocation(parsed, plan.serviceName || 'teamclaude');
+  if (found.ok === false) return { ok: false, reason: found.reason };
+  const dir = dirname(found.configPath);
+  if (!c.exists(dir)) {
+    return { ok: false, reason: `${dir} does not exist yet; start the proxy once so Compose creates it, then install again` };
+  }
+  return { ok: true, configPath: found.configPath, files: found.files };
 }
 
 /**
@@ -637,9 +829,21 @@ function deploymentEnvironment(c, files) {
 }
 
 /**
+ * @typedef {Object} RenderedUnits
+ * @property {true} ok
+ * @property {string} serviceText
+ * @property {string | null} timerText  null for `--every off`, and on launchd
+ * @property {string | null} pathText   null without the dashboard button
+ * @property {string} servicePath
+ * @property {string | null} timerPath
+ * @property {string | null} pathPath
+ * @property {string | null} logFile
+ */
+
+/**
  * @param {ComposeContext} c
  * @param {ComposePlan} plan
- * @returns {{ ok: false, error: string } | { ok: true, serviceText: string, timerText: string | null, servicePath: string, timerPath: string | null, logFile: string | null }}
+ * @returns {{ ok: false, error: string } | RenderedUnits}
  */
 function renderUnits(c, plan) {
   try {
@@ -649,17 +853,21 @@ function renderUnits(c, plan) {
         ok: true,
         serviceText: renderPlist(plan, logFile),
         timerText: null,
+        pathText: null,
         servicePath: composeUpdateAgentPath(c.home),
         timerPath: null,
+        pathPath: null,
         logFile,
       };
     }
     return {
       ok: true,
       serviceText: renderSystemdService(plan),
-      timerText: renderTimer(plan),
+      timerText: plan.seconds == null ? null : renderTimer(plan, plan.seconds),
+      pathText: plan.dashboard ? renderPathUnit(plan.dashboard) : null,
       servicePath: composeUpdateServicePath(c.home, c.xdgConfig),
       timerPath: composeUpdateTimerPath(c.home, c.xdgConfig),
+      pathPath: composeUpdatePathUnitPath(c.home, c.xdgConfig),
       logFile: null,
     };
   } catch (err) {
@@ -677,6 +885,12 @@ function environmentAssignments(plan) {
   if (plan.composeFileEnv) assignments.push(`COMPOSE_FILE=${plan.composeFileEnv}`);
   if (plan.serviceName) assignments.push(`TEAMCLAUDE_SERVICE=${plan.serviceName}`);
   for (const [key, value] of plan.deploymentEnv) assignments.push(`${key}=${value}`);
+  // Where redeploy.sh reports to. Without these it runs as it does by hand.
+  if (plan.dashboard) {
+    assignments.push(`TEAMCLAUDE_UPDATE_REQUEST=${plan.dashboard.files.request}`);
+    assignments.push(`TEAMCLAUDE_UPDATE_STATUS=${plan.dashboard.files.status}`);
+    assignments.push(`TEAMCLAUDE_UPDATE_LOG=${plan.dashboard.files.log}`);
+  }
   return assignments;
 }
 
@@ -693,8 +907,7 @@ Documentation=https://github.com/KarpelesLab/teamclaude
 [Service]
 Type=oneshot
 # teamclaude-compose-checkout=${plan.checkout}
-# teamclaude-compose-every=${plan.everyLabel}
-# scripts/redeploy.sh pulls --ff-only, builds while the old container serves,
+${plan.dashboard ? `# teamclaude-compose-updater=${plan.dashboard.files.updater}\n` : ''}# scripts/redeploy.sh pulls --ff-only, builds while the old container serves,
 # restarts, and puts the previous image back if the new one is not healthy.
 WorkingDirectory=${systemdPath(plan.checkout)}
 ExecStart=${systemdField(plan.script)}
@@ -707,9 +920,12 @@ ${env.join('\n')}
 `;
 }
 
-/** @param {ComposePlan} plan */
-function renderTimer(plan) {
-  const calendar = calendarFor(plan.seconds);
+/**
+ * @param {ComposePlan} plan
+ * @param {number} seconds  the interval, which `plan.seconds` only has when there is a timer
+ */
+function renderTimer(plan, seconds) {
+  const calendar = calendarFor(seconds);
   // OnStartupSec alone is in the past for a login that is already older
   // than the interval, and the man page says that elapses immediately.
   // Pairing it with OnUnitActiveSec is what makes the later runs repeat.
@@ -718,7 +934,7 @@ function renderTimer(plan) {
   const when = calendar
     ? `OnCalendar=${calendar}\nPersistent=true`
     : `OnStartupSec=${plan.everyLabel}\nOnUnitActiveSec=${plan.everyLabel}`;
-  const delay = randomizedDelay(plan.seconds);
+  const delay = randomizedDelay(seconds);
   const delayLine = delay ? `\nRandomizedDelaySec=${delay}` : '';
   return `[Unit]
 Description=Update TeamClaude with git pull, docker compose build, and docker compose up -d
@@ -731,6 +947,29 @@ AccuracySec=1min${delayLine}
 
 [Install]
 WantedBy=timers.target
+`;
+}
+
+/**
+ * The path unit starts the service while the request file exists. The run
+ * deletes the file as it starts, so a click is one run, and a click that
+ * arrives during a run leaves a new file that starts one more when it ends.
+ * @param {DashboardPlan} dashboard
+ */
+function renderPathUnit(dashboard) {
+  const { request, updater } = dashboard.files;
+  return `[Unit]
+Description=Update TeamClaude when the dashboard asks for it
+Documentation=https://github.com/KarpelesLab/teamclaude
+
+[Path]
+# teamclaude-compose-request=${request}
+# teamclaude-compose-updater=${updater}
+PathExists=${systemdPath(request)}
+Unit=${COMPOSE_UPDATE_SERVICE}
+
+[Install]
+WantedBy=paths.target
 `;
 }
 
@@ -775,11 +1014,14 @@ ${env.join('\n')}
 }
 
 /**
- * @param {{ servicePath: string, timerPath: string | null, serviceText: string, timerText: string | null }} units
+ * @param {RenderedUnits} units
+ * @param {string | null} note  why the dashboard button is not set up, if it is not
  */
-function formatForPrint(units) {
+function formatForPrint(units, note) {
   const parts = [`# ${units.servicePath}`, units.serviceText];
   if (units.timerPath && units.timerText) parts.push(`# ${units.timerPath}`, units.timerText);
+  if (units.pathPath && units.pathText) parts.push(`# ${units.pathPath}`, units.pathText);
+  if (note) parts.push(`# The dashboard's Update button will not work: ${note}.`);
   const text = parts.join('\n');
   return text.endsWith('\n') ? text : `${text}\n`;
 }
@@ -798,18 +1040,51 @@ export function renderComposeUpdate(opts = {}) {
   if (plan.ok === false) return { ok: false, error: plan.error };
   const units = renderUnits(c, plan);
   if (units.ok === false) return { ok: false, error: units.error };
-  return { ok: true, text: formatForPrint(units) };
+  return { ok: true, text: formatForPrint(units, plan.dashboardNote) };
+}
+
+/**
+ * `updater` is how the proxy knows a host updater exists, so it is written
+ * only once the rest is known to be possible, and it is a temp file and a
+ * rename, so the proxy never reads half of it. Private to the user: it names
+ * nothing secret, but nothing else needs to read it.
+ * @param {ComposeContext} c
+ * @param {ComposePlan & { dashboard: DashboardPlan }} plan
+ * @returns {Promise<string | null>} null when written, otherwise why not
+ */
+async function writeUpdaterFile(c, plan) {
+  const file = plan.dashboard.files.updater;
+  const body = `${JSON.stringify({ kind: 'systemd', every: plan.everyLabel, installedAt: c.now().toISOString() })}\n`;
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    await writeFile(temp, body, { mode: 0o600 });
+    await rename(temp, file);
+    return null;
+  } catch (err) {
+    await rm(temp, { force: true }).catch(() => {});
+    return `could not write ${file} (${err instanceof Error ? err.message : String(err)})`;
+  }
+}
+
+/**
+ * @param {string | null} text  a unit file
+ * @param {string} name  `request` or `updater`
+ * @returns {string | null}
+ */
+function markerFrom(text, name) {
+  const m = text ? new RegExp(`^# teamclaude-compose-${name}=(.*)$`, 'm').exec(text) : null;
+  return m ? m[1] : null;
 }
 
 /**
  * @param {ComposeUpdateOpts} [opts]
- * @returns {Promise<{ ok: true, file: string, checkout: string, every: string } | { ok: false, error: string }>}
+ * @returns {Promise<{ ok: true, file: string, checkout: string, every: string, dashboard: { request: string, updater: string } | null, dashboardNote: string | null } | { ok: false, error: string }>}
  */
 export async function installComposeUpdate(opts = {}) {
   const c = context(opts);
-  const plan = inspect(c);
+  let plan = inspect(c);
   if (plan.ok === false) return { ok: false, error: plan.error };
-  const units = renderUnits(c, plan);
+  let units = renderUnits(c, plan);
   if (units.ok === false) return { ok: false, error: units.error };
 
   // Before the plist is replaced. bootout of a running job kills redeploy.sh,
@@ -819,9 +1094,33 @@ export async function installComposeUpdate(opts = {}) {
     if (busy) return { ok: false, error: busy };
   }
 
+  let wroteUpdater = false;
+  if (plan.dashboard) {
+    const failed = await writeUpdaterFile(c, /** @type {any} */ (plan));
+    if (failed && plan.seconds == null) {
+      return { ok: false, error: `--every off leaves only the dashboard's Update button, and it cannot work here: ${failed}.` };
+    }
+    if (failed) {
+      // The timer still works, so install it, and say the button does not.
+      plan = { ...plan, dashboard: null, dashboardNote: failed };
+      units = renderUnits(c, plan);
+      if (units.ok === false) return { ok: false, error: units.error };
+    } else {
+      wroteUpdater = true;
+    }
+  }
+  const updaterFile = plan.dashboard ? plan.dashboard.files.updater : null;
+  /** @param {string} error */
+  const fail = async (error) => {
+    // No unit is going to act on a request, so the proxy must not offer one.
+    if (wroteUpdater && updaterFile) await rm(updaterFile, { force: true }).catch(() => {});
+    return /** @type {{ ok: false, error: string }} */ ({ ok: false, error });
+  };
+
   await mkdir(dirname(units.servicePath), { recursive: true });
   await writeFile(units.servicePath, units.serviceText, { mode: 0o644 });
   if (units.timerPath && units.timerText) await writeFile(units.timerPath, units.timerText, { mode: 0o644 });
+  if (units.pathPath && units.pathText) await writeFile(units.pathPath, units.pathText, { mode: 0o644 });
 
   const captured = plan.deploymentEnv.map(([key]) => key);
   if (c.kind === 'launchd') {
@@ -838,24 +1137,60 @@ export async function installComposeUpdate(opts = {}) {
     c.log(`[TeamClaude] Checkout: ${plan.checkout}`);
     if (captured.length) c.log(`[TeamClaude] Deployment environment: ${captured.join(', ')}`);
     c.log(`[TeamClaude] Logs: ${units.logFile}`);
-    return { ok: true, file: units.servicePath, checkout: plan.checkout, every: plan.everyLabel };
+    c.log(`[TeamClaude] The dashboard's Update button needs Linux for now; it is not set up.`);
+    return { ok: true, file: units.servicePath, checkout: plan.checkout, every: plan.everyLabel ?? 'off', dashboard: null, dashboardNote: plan.dashboardNote };
   }
 
+  // `--every off` after an install that had a timer: the timer has to go, or
+  // it keeps firing. A timer that was never loaded is not an error.
+  if (plan.seconds == null && units.timerPath && c.exists(units.timerPath)) {
+    const disabled = c.run('systemctl', ['--user', 'disable', '--now', COMPOSE_UPDATE_TIMER]);
+    const disableFailed = stopFailure(disabled, `systemctl disable exited ${disabled.code}`);
+    if (disableFailed) return fail(disableFailed);
+    const cleaned = c.run('systemctl', ['--user', 'clean', COMPOSE_UPDATE_TIMER, '--what=state']);
+    const cleanFailed = stopFailure(cleaned, `systemctl clean exited ${cleaned.code}`);
+    if (cleanFailed) return fail(cleanFailed);
+    await rm(units.timerPath, { force: true });
+  }
   // A oneshot that has already started keeps running across daemon-reload.
   // Stopping the service would signal it mid-rollback, so this path never does.
   const reloaded = c.run('systemctl', ['--user', 'daemon-reload']);
-  if (reloaded.code !== 0) return { ok: false, error: reloaded.stderr.trim() || `systemctl daemon-reload exited ${reloaded.code}` };
+  if (reloaded.code !== 0) return fail(reloaded.stderr.trim() || `systemctl daemon-reload exited ${reloaded.code}`);
   // --now starts the timer, not the oneshot. The oneshot runs when the
   // timer elapses. enable of the service would not schedule anything.
-  const enabled = c.run('systemctl', ['--user', 'enable', '--now', COMPOSE_UPDATE_TIMER]);
-  if (enabled.code !== 0) return { ok: false, error: enabled.stderr.trim() || `systemctl enable exited ${enabled.code}` };
-  c.log(`[TeamClaude] Compose auto-update installed: ${units.timerPath}`);
-  c.log(`[TeamClaude] Every ${plan.everyLabel}: git pull, docker compose build, docker compose up -d (${plan.script}).`);
+  if (plan.seconds != null) {
+    const enabled = c.run('systemctl', ['--user', 'enable', '--now', COMPOSE_UPDATE_TIMER]);
+    if (enabled.code !== 0) return fail(enabled.stderr.trim() || `systemctl enable exited ${enabled.code}`);
+  }
+  // --now on the path unit runs the service at once if a request is already
+  // waiting, which is what the click that wrote it meant.
+  if (plan.dashboard) {
+    const watching = c.run('systemctl', ['--user', 'enable', '--now', COMPOSE_UPDATE_PATH]);
+    if (watching.code !== 0) return fail(watching.stderr.trim() || `systemctl enable exited ${watching.code}`);
+  }
+  c.log(`[TeamClaude] Compose auto-update installed: ${units.timerPath && units.timerText ? units.timerPath : units.pathPath}`);
+  if (plan.seconds != null) {
+    c.log(`[TeamClaude] Every ${plan.everyLabel}: git pull, docker compose build, docker compose up -d (${plan.script}).`);
+  } else {
+    c.log(`[TeamClaude] No timer (--every off): it updates only when the dashboard asks (${plan.script}).`);
+  }
   c.log(`[TeamClaude] Checkout: ${plan.checkout}`);
   if (captured.length) c.log(`[TeamClaude] Deployment environment: ${captured.join(', ')}`);
   c.log(`[TeamClaude] Logs: journalctl --user --unit ${COMPOSE_UPDATE_SERVICE}`);
-  c.log('[TeamClaude] To keep the timer with no session open: loginctl enable-linger $USER');
-  return { ok: true, file: units.timerPath || units.servicePath, checkout: plan.checkout, every: plan.everyLabel };
+  if (plan.dashboard) {
+    c.log(`[TeamClaude] Dashboard Update button: on. A click writes ${plan.dashboard.files.request}, and ${COMPOSE_UPDATE_PATH} runs the update when it appears.`);
+  } else if (plan.dashboardNote) {
+    c.log(`[TeamClaude] The dashboard's Update button will not work: ${plan.dashboardNote}. The timer still updates this checkout.`);
+  }
+  c.log('[TeamClaude] To keep the updater with no session open: loginctl enable-linger $USER');
+  return {
+    ok: true,
+    file: units.timerPath && units.timerText ? units.timerPath : units.pathPath || units.servicePath,
+    checkout: plan.checkout,
+    every: plan.everyLabel ?? 'off',
+    dashboard: plan.dashboard ? { request: plan.dashboard.files.request, updater: plan.dashboard.files.updater } : null,
+    dashboardNote: plan.dashboardNote,
+  };
 }
 
 /**
@@ -880,17 +1215,34 @@ export async function uninstallComposeUpdate(opts = {}) {
   }
   const service = composeUpdateServicePath(c.home, c.xdgConfig);
   const timer = composeUpdateTimerPath(c.home, c.xdgConfig);
+  const pathUnit = composeUpdatePathUnitPath(c.home, c.xdgConfig);
+  // Where the proxy looks for the updater is written in the units, and the
+  // units are about to go.
+  const updater = markerFrom(await readFile(pathUnit, 'utf8').catch(() => null), 'updater')
+    ?? markerFrom(await readFile(service, 'utf8').catch(() => null), 'updater');
   // disable --now of the timer leaves a oneshot that has already started.
   // `systemctl stop` on the service would kill it mid-rollback, so that is not done.
   const disabled = c.run('systemctl', ['--user', 'disable', '--now', COMPOSE_UPDATE_TIMER]);
   const disableFailed = stopFailure(disabled, `systemctl disable exited ${disabled.code}`);
   if (disableFailed) return { ok: false, error: disableFailed };
+  const unwatched = c.run('systemctl', ['--user', 'disable', '--now', COMPOSE_UPDATE_PATH]);
+  const unwatchFailed = stopFailure(unwatched, `systemctl disable exited ${unwatched.code}`);
+  if (unwatchFailed) return { ok: false, error: unwatchFailed };
   // Drops the Persistent= stamp. A timer that was never loaded is not an error.
   const cleaned = c.run('systemctl', ['--user', 'clean', COMPOSE_UPDATE_TIMER, '--what=state']);
   const cleanFailed = stopFailure(cleaned, `systemctl clean exited ${cleaned.code}`);
   if (cleanFailed) return { ok: false, error: cleanFailed };
   await rm(service, { force: true });
   await rm(timer, { force: true });
+  await rm(pathUnit, { force: true });
+  // With nothing left to act on a request, the proxy must stop offering one.
+  if (updater) {
+    try {
+      await rm(updater, { force: true });
+    } catch (err) {
+      return { ok: false, error: `The units are removed, but ${updater} is not: ${err instanceof Error ? err.message : String(err)}. Delete it, or the dashboard keeps showing an Update button that does nothing.` };
+    }
+  }
   const reloaded = c.run('systemctl', ['--user', 'daemon-reload']);
   if (reloaded.code !== 0) return { ok: false, error: reloaded.stderr.trim() || reloaded.stdout.trim() || `systemctl daemon-reload exited ${reloaded.code}` };
   c.log(`[TeamClaude] Compose auto-update removed: ${timer}`);
@@ -971,8 +1323,21 @@ export function parseNextElapse(value) {
 }
 
 /**
+ * @typedef {Object} DashboardStatus  the dashboard's Update button, on the host's side
+ * @property {boolean} installed  the path unit is on disk
+ * @property {boolean} active  systemd is watching for the request file
+ * @property {string} file  the path unit
+ * @property {string | null} request  the file a click writes
+ * @property {string | null} updater  the file that tells the proxy this updater exists
+ * @property {boolean} updaterPresent  that file is there
+ */
+
+/**
+ * `installed` and `active` cover the updater as a whole: the timer, the path
+ * unit, or both. `file` is the timer's unit, or the path unit's when there is
+ * no timer. `dashboard` is null where the button does not exist (launchd).
  * @param {ComposeUpdateOpts} [opts]
- * @returns {Promise<{ supported: boolean, refused: boolean, installed: boolean, active: boolean, detail: string, file: string | null, checkout: string | null, every: string | null, next: string | null, logs: string | null }>}
+ * @returns {Promise<{ supported: boolean, refused: boolean, installed: boolean, active: boolean, detail: string, file: string | null, checkout: string | null, every: string | null, next: string | null, logs: string | null, dashboard: DashboardStatus | null }>}
  */
 export async function composeUpdateStatus(opts = {}) {
   const c = context(opts);
@@ -987,6 +1352,7 @@ export async function composeUpdateStatus(opts = {}) {
     every: /** @type {string | null} */ (null),
     next: /** @type {string | null} */ (null),
     logs: /** @type {string | null} */ (null),
+    dashboard: /** @type {DashboardStatus | null} */ (null),
   };
   if (c.inContainer) {
     return { ...empty, refused: true, detail: 'Refusing to look for a timer from inside the container. Run this on the host.' };
@@ -1007,25 +1373,37 @@ export async function composeUpdateStatus(opts = {}) {
       every: text ? everyFromPlist(text) : null,
       next: null,
       logs: composeUpdateLogPath(c.home),
+      dashboard: null,
     };
   }
-  const file = composeUpdateTimerPath(c.home, c.xdgConfig);
+  const timerFile = composeUpdateTimerPath(c.home, c.xdgConfig);
+  const pathFile = composeUpdatePathUnitPath(c.home, c.xdgConfig);
   const service = composeUpdateServicePath(c.home, c.xdgConfig);
-  const timerText = await readFile(file, 'utf8').catch(() => null);
+  const timerText = await readFile(timerFile, 'utf8').catch(() => null);
+  const pathText = await readFile(pathFile, 'utf8').catch(() => null);
   const serviceText = await readFile(service, 'utf8').catch(() => null);
-  const active = c.run('systemctl', ['--user', 'is-active', COMPOSE_UPDATE_TIMER]);
-  const next = c.run('systemctl', ['--user', 'show', COMPOSE_UPDATE_TIMER, '--property=NextElapseUSecRealtime', '--value']);
-  const state = active.stdout.trim();
+  const timerState = timerText == null ? '' : c.run('systemctl', ['--user', 'is-active', COMPOSE_UPDATE_TIMER]).stdout.trim();
+  const pathState = pathText == null ? '' : c.run('systemctl', ['--user', 'is-active', COMPOSE_UPDATE_PATH]).stdout.trim();
+  const next = timerText == null ? null : c.run('systemctl', ['--user', 'show', COMPOSE_UPDATE_TIMER, '--property=NextElapseUSecRealtime', '--value']);
+  const updater = markerFrom(pathText, 'updater') ?? markerFrom(serviceText, 'updater');
   return {
     supported: true,
     refused: false,
-    installed: timerText != null,
-    active: state === 'active',
-    detail: timerText == null ? 'not installed' : (state || 'unknown'),
-    file,
+    installed: timerText != null || pathText != null,
+    active: timerState === 'active' || pathState === 'active',
+    detail: timerText != null ? (timerState || 'unknown') : pathText != null ? (pathState || 'unknown') : 'not installed',
+    file: timerText == null && pathText != null ? pathFile : timerFile,
     checkout: serviceText ? checkoutFromService(serviceText) : null,
     every: timerText ? everyFromTimer(timerText) : null,
-    next: next.code === 0 ? parseNextElapse(next.stdout) : null,
+    next: next && next.code === 0 ? parseNextElapse(next.stdout) : null,
     logs: `journalctl --user --unit ${COMPOSE_UPDATE_SERVICE}`,
+    dashboard: {
+      installed: pathText != null,
+      active: pathState === 'active',
+      file: pathFile,
+      request: markerFrom(pathText, 'request'),
+      updater,
+      updaterPresent: updater != null && c.exists(updater),
+    },
   };
 }

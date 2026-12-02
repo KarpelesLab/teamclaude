@@ -1,17 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   calendarFor, checkoutFromPlist, checkoutFromService, composeUpdateAgentPath, composeUpdateLogPath,
-  composeUpdateServicePath, composeUpdateStatus, composeUpdateTimerPath, everyFromPlist, everyFromTimer,
+  composeUpdatePathUnitPath, composeUpdateServicePath, composeUpdateStatus, composeUpdateTimerPath, everyFromPlist, everyFromTimer,
   composeInterpolations, envAssignments, formatEvery, installComposeUpdate, parseEvery, parseNextElapse, randomizedDelay, renderComposeUpdate,
-  runningInContainer, systemdUnquote, uninstallComposeUpdate, updaterPath, COMPOSE_UPDATE_LABEL,
-  COMPOSE_UPDATE_SERVICE, COMPOSE_UPDATE_TIMER,
+  runningInContainer, systemdUnquote, uninstallComposeUpdate, updateLocation, updaterPath, COMPOSE_UPDATE_LABEL,
+  COMPOSE_UPDATE_PATH, COMPOSE_UPDATE_SERVICE, COMPOSE_UPDATE_TIMER,
 } from '../src/compose-update.js';
+import { updateFiles } from '../src/host-update.js';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const indexPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -99,21 +100,54 @@ test('parseNextElapse reads the timestamp systemctl show actually prints', () =>
 });
 
 /**
- * A throwaway checkout plus a home directory the units can be written into.
- * `run` records systemctl and launchctl and never calls the real ones.
+ * What `docker compose config --format json` prints for a service whose data
+ * directory is bind-mounted, which is how this project's own compose file is.
+ * @param {string} source  the host directory
+ * @param {Record<string, any>} [service]
+ */
+function composeJson(source, service = {}) {
+  return {
+    name: 'teamclaude',
+    services: {
+      teamclaude: {
+        image: 'teamclaude:local',
+        network_mode: 'host',
+        environment: { TEAMCLAUDE_HOST: '0.0.0.0' },
+        volumes: [{ type: 'bind', source, target: '/data', bind: { create_host_path: true } }],
+        ...service,
+      },
+    },
+  };
+}
+
+/**
+ * A throwaway checkout plus a home directory the units can be written into,
+ * and a data directory standing in for the one Compose bind-mounts at /data.
+ * `run` records systemctl and launchctl and never calls the real ones; it
+ * answers `docker compose config` with `t.docker`, which a test can change.
  */
 async function setup() {
   const home = await mkdtemp(join(tmpdir(), 'tc-compose-update-'));
   const checkout = join(home, 'checkout');
+  const data = join(home, 'data');
   await mkdir(join(checkout, 'scripts'), { recursive: true });
+  await mkdir(data);
   await writeFile(join(checkout, 'scripts', 'redeploy.sh'), '#!/usr/bin/env bash\nexit 0\n');
   await writeFile(join(checkout, 'docker-compose.yml'), 'name: teamclaude\n');
   await writeFile(join(checkout, '.git'), 'gitdir: /nowhere\n');
   const calls = [];
-  const run = (cmd, args) => {
+  /** What each `docker compose config` was run with. */
+  const composeRuns = [];
+  const docker = { code: 0, stdout: JSON.stringify(composeJson(data)), stderr: '' };
+  const run = (cmd, args, options) => {
     calls.push([cmd, ...args].join(' '));
+    if (args[0] === 'compose') {
+      composeRuns.push({ cmd, args, options });
+      return { ...docker };
+    }
     return { code: 0, stdout: '', stderr: '' };
   };
+  const logs = [];
   const base = {
     root: checkout,
     home,
@@ -125,16 +159,24 @@ async function setup() {
     env: /** @type {NodeJS.ProcessEnv} */ ({}),
     lookup: (/** @type {string} */ name) => (name === 'git' ? '/usr/bin/git' : name === 'docker' ? '/usr/local/bin/docker' : null),
     run,
-    log: () => {},
+    log: (/** @type {string} */ line) => { logs.push(line); },
+    now: () => new Date('2030-01-02T03:04:05.000Z'),
   };
   return {
     home,
     checkout,
+    data,
+    files: updateFiles(join(data, 'teamclaude.json')),
     calls,
+    composeRuns,
+    docker,
+    logs,
     base,
     cleanup: () => rm(home, { recursive: true, force: true }),
   };
 }
+
+const dockerCall = '/usr/local/bin/docker compose config --format json';
 
 test('install writes a timer that runs redeploy.sh and does not start the oneshot', async () => {
   const t = await setup();
@@ -159,8 +201,10 @@ test('install writes a timer that runs redeploy.sh and does not start the onesho
     assert.doesNotMatch(timer, /OnStartupSec=/);
     assert.equal(everyFromTimer(timer), '1d');
     assert.deepEqual(t.calls, [
+      dockerCall,
       'systemctl --user daemon-reload',
       `systemctl --user enable --now ${COMPOSE_UPDATE_TIMER}`,
+      `systemctl --user enable --now ${COMPOSE_UPDATE_PATH}`,
     ]);
   } finally {
     await t.cleanup();
@@ -328,7 +372,7 @@ test('a failed systemctl enable leaves the error and does not pretend the timer 
   }
 });
 
-test('status reads the installed timer and uninstall removes both units', async () => {
+test('status reads the installed timer and uninstall removes every unit', async () => {
   const t = await setup();
   try {
     assert.equal((await installComposeUpdate(t.base)).ok, true);
@@ -352,6 +396,7 @@ test('status reads the installed timer and uninstall removes both units', async 
     assert.equal(gone.ok, true);
     assert.deepEqual(t.calls, [
       `systemctl --user disable --now ${COMPOSE_UPDATE_TIMER}`,
+      `systemctl --user disable --now ${COMPOSE_UPDATE_PATH}`,
       `systemctl --user clean ${COMPOSE_UPDATE_TIMER} --what=state`,
       'systemctl --user daemon-reload',
     ]);
@@ -399,6 +444,7 @@ test('uninstall stops when systemctl cannot reach the user manager', async () =>
     assert.match(cleaned.error, /Failed to connect to bus/);
     assert.deepEqual(t.calls, [
       `systemctl --user disable --now ${COMPOSE_UPDATE_TIMER}`,
+      `systemctl --user disable --now ${COMPOSE_UPDATE_PATH}`,
       `systemctl --user clean ${COMPOSE_UPDATE_TIMER} --what=state`,
     ]);
     assert.match(await readFile(timer, 'utf8'), /OnCalendar=daily/);
@@ -718,6 +764,8 @@ test('an unknown compose subcommand prints usage and does not install anything',
   assert.equal(r.code, 1);
   assert.match(r.stderr, /Usage: teamclaude update compose/);
   assert.match(r.stderr, /git pull, docker compose build, docker compose up -d/);
+  assert.match(r.stderr, /--every 1d\|off/);
+  assert.match(r.stderr, /Update in the dashboard/);
 });
 
 test('update on this git checkout points at the compose timer and does not run npm', async () => {
@@ -744,4 +792,500 @@ test('update compose --env rejects a missing or bare value', async () => {
   const bare = await runCli(['update', 'compose', 'print', '--env', 'TAILSCALE_IP']);
   assert.equal(bare.code, 1);
   assert.match(bare.stderr, /not KEY=VALUE/);
+});
+
+// ── the dashboard's Update button ───────────────────────────────────────────
+
+/** @param {Record<string, any>[]} volumes @param {Record<string, any>} [more] */
+const withVolumes = (volumes, more = {}) => ({ services: { teamclaude: { volumes, ...more } } });
+
+test('updateLocation maps the config file onto the host through the bind mount that holds it', () => {
+  const found = updateLocation(composeJson('/srv/tc/data'), 'teamclaude');
+  assert.equal(found.ok, true);
+  if (!found.ok) return;
+  // The image's own default, /data/teamclaude.json, is what is mapped.
+  assert.equal(found.containerPath, '/data/teamclaude.json');
+  assert.equal(found.configPath, '/srv/tc/data/teamclaude.json');
+  assert.deepEqual(found.files, updateFiles('/srv/tc/data/teamclaude.json'));
+  assert.equal(found.files.request, '/srv/tc/data/teamclaude.update-request.json');
+  assert.equal(found.files.updater, '/srv/tc/data/teamclaude.updater.json');
+});
+
+test('updateLocation follows the config path the container is told, and the renamed variable wins', () => {
+  const volumes = [{ type: 'bind', source: '/srv/tc/data', target: '/data' }];
+  const nested = updateLocation(withVolumes(volumes, { environment: { TEAMCLAUDE_CONFIG: '/data/sub/tc.json' } }), 'teamclaude');
+  assert.equal(nested.ok && nested.configPath, '/srv/tc/data/sub/tc.json');
+  const both = updateLocation(withVolumes(volumes, { environment: { TEAMCLAUDE_CONFIG: '/data/old.json', TEAMROUTER_CONFIG: '/data/new.json' } }), 'teamclaude');
+  assert.equal(both.ok && both.configPath, '/srv/tc/data/new.json');
+  // Compose prints a map, and accepts a list in the file; both are read.
+  const list = updateLocation(withVolumes(volumes, { environment: ['TEAMCLAUDE_HOST=0.0.0.0', 'TEAMCLAUDE_CONFIG=/data/listed.json'] }), 'teamclaude');
+  assert.equal(list.ok && list.configPath, '/srv/tc/data/listed.json');
+  // Set but empty is "not given", as everywhere else the variable is read.
+  const empty = updateLocation(withVolumes(volumes, { environment: { TEAMROUTER_CONFIG: '' } }), 'teamclaude');
+  assert.equal(empty.ok && empty.configPath, '/srv/tc/data/teamclaude.json');
+});
+
+test('updateLocation accepts a mount of a parent directory, a trailing slash, and picks the most specific mount', () => {
+  const parent = updateLocation(withVolumes([{ type: 'bind', source: '/srv/tc', target: '/srv' }], { environment: { TEAMCLAUDE_CONFIG: '/srv/app/tc.json' } }), 'teamclaude');
+  assert.equal(parent.ok && parent.configPath, '/srv/tc/app/tc.json');
+  const slashes = updateLocation(withVolumes([{ type: 'bind', source: '/srv/tc/', target: '/data/' }]), 'teamclaude');
+  assert.equal(slashes.ok && slashes.configPath, '/srv/tc/teamclaude.json');
+  const specific = updateLocation(withVolumes([
+    { type: 'bind', source: '/srv/outer', target: '/data' },
+    { type: 'bind', source: '/srv/inner', target: '/data/sub' },
+  ], { environment: { TEAMCLAUDE_CONFIG: '/data/sub/tc.json' } }), 'teamclaude');
+  assert.equal(specific.ok && specific.configPath, '/srv/inner/tc.json');
+  // A mount that only shares a name prefix with the directory does not cover it.
+  const lookalike = updateLocation(withVolumes([{ type: 'bind', source: '/srv/x', target: '/dat' }]), 'teamclaude');
+  assert.equal(lookalike.ok, false);
+});
+
+test('updateLocation says why there is no host path to watch', () => {
+  /** @type {[unknown, string, RegExp][]} */
+  const cases = [
+    [composeJson('/x', { volumes: [{ type: 'volume', source: 'teamclaude-data', target: '/data' }] }), 'teamclaude', /\/data is a named volume \(teamclaude-data\).*bind-mount/],
+    [composeJson('/x', { volumes: [{ type: 'tmpfs', target: '/data' }] }), 'teamclaude', /tmpfs mount/],
+    [composeJson('/x', { volumes: [] }), 'teamclaude', /nothing is mounted at \/data/],
+    [composeJson('/x', { volumes: undefined }), 'teamclaude', /nothing is mounted at \/data/],
+    [composeJson('/x', { volumes: [{ type: 'bind', source: '/x', target: '/other' }] }), 'teamclaude', /nothing is mounted at \/data/],
+    [composeJson('/x', { volumes: [{ type: 'bind', source: '/x/tc.json', target: '/data/teamclaude.json' }] }), 'teamclaude', /single file/],
+    [composeJson('/x', { environment: { TEAMCLAUDE_CONFIG: 'tc.json' } }), 'teamclaude', /not absolute/],
+    [composeJson('/x'), 'preview', /no service named "preview"/],
+    [composeJson('relative/dir'), 'teamclaude', /no absolute host path/],
+    [composeJson('/x\ny'), 'teamclaude', /control character/],
+    [{}, 'teamclaude', /no service named/],
+    [null, 'teamclaude', /no service named/],
+    ['text', 'teamclaude', /no service named/],
+  ];
+  for (const [compose, service, pattern] of cases) {
+    const found = updateLocation(compose, service);
+    assert.equal(found.ok, false, JSON.stringify(compose));
+    if (found.ok) continue;
+    assert.match(found.reason, pattern);
+  }
+});
+
+test('install asks Compose with the environment the unit gets, from the checkout', async () => {
+  const t = await setup();
+  try {
+    await writeFile(join(t.checkout, 'docker-compose.yml'), 'ports:\n  - "${TAILSCALE_IP:?set it}:3466:3456"\n');
+    const res = await installComposeUpdate({
+      ...t.base,
+      env: { COMPOSE_FILE: 'docker-compose.yml', TAILSCALE_IP: '100.64.0.1', DOCKER_HOST: 'tcp://example:2375', AWS_SECRET_ACCESS_KEY: 'do-not-copy' },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(t.composeRuns.length, 1);
+    const [seen] = t.composeRuns;
+    assert.equal(seen.cmd, '/usr/local/bin/docker');
+    assert.deepEqual(seen.args, ['compose', 'config', '--format', 'json']);
+    assert.equal(seen.options.cwd, t.checkout);
+    assert.equal(seen.options.env.COMPOSE_FILE, 'docker-compose.yml');
+    assert.equal(seen.options.env.TAILSCALE_IP, '100.64.0.1');
+    assert.equal(seen.options.env.DOCKER_HOST, 'tcp://example:2375');
+    assert.equal(seen.options.env.PATH, '/usr/bin:/usr/local/bin:/bin');
+    assert.equal(seen.options.env.HOME, t.home);
+    assert.equal(seen.options.env.AWS_SECRET_ACCESS_KEY, undefined);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('install looks up the service the unit will update, not always teamclaude', async () => {
+  const t = await setup();
+  try {
+    const compose = { services: { preview: composeJson(t.data).services.teamclaude } };
+    t.docker.stdout = JSON.stringify(compose);
+    const named = await installComposeUpdate({ ...t.base, env: { TEAMCLAUDE_SERVICE: 'preview' } });
+    assert.equal(named.ok && named.dashboard !== null, true);
+    const unnamed = await installComposeUpdate(t.base);
+    assert.equal(unnamed.ok, true);
+    if (!unnamed.ok) return;
+    assert.equal(unnamed.dashboard, null);
+    assert.match(unnamed.dashboardNote || '', /no service named "teamclaude"/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('install sets up the button: a path unit, the reporting variables, and an updater file', async () => {
+  const t = await setup();
+  try {
+    const res = await installComposeUpdate({ ...t.base, every: '12h' });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.deepEqual(res.dashboard, { request: t.files.request, updater: t.files.updater });
+    assert.equal(res.dashboardNote, null);
+
+    const pathUnit = await readFile(composeUpdatePathUnitPath(t.home, t.base.xdgConfig), 'utf8');
+    assert.match(pathUnit, /^\[Path\]$/m);
+    assert.match(pathUnit, new RegExp(`^PathExists=${t.files.request.replaceAll('.', '\\.')}$`, 'm'));
+    assert.match(pathUnit, new RegExp(`^Unit=${COMPOSE_UPDATE_SERVICE.replaceAll('.', '\\.')}$`, 'm'));
+    assert.match(pathUnit, /^WantedBy=paths\.target$/m);
+
+    const service = await readFile(composeUpdateServicePath(t.home, t.base.xdgConfig), 'utf8');
+    assert.match(service, new RegExp(`^Environment="TEAMCLAUDE_UPDATE_REQUEST=${t.files.request.replaceAll('.', '\\.')}"$`, 'm'));
+    assert.match(service, new RegExp(`^Environment="TEAMCLAUDE_UPDATE_STATUS=${t.files.status.replaceAll('.', '\\.')}"$`, 'm'));
+    assert.match(service, new RegExp(`^Environment="TEAMCLAUDE_UPDATE_LOG=${t.files.log.replaceAll('.', '\\.')}"$`, 'm'));
+
+    // The file the proxy looks for, in the shape the proxy reads.
+    const updater = join(t.data, 'teamclaude.updater.json');
+    assert.deepEqual(JSON.parse(await readFile(updater, 'utf8')), { kind: 'systemd', every: '12h', installedAt: '2030-01-02T03:04:05.000Z' });
+    assert.equal((await stat(updater)).mode & 0o777, 0o600);
+    // Written by rename, so nothing half-written and nothing left behind.
+    assert.deepEqual((await readdir(t.data)).sort(), ['teamclaude.updater.json']);
+
+    assert.ok(t.logs.some((line) => /Dashboard Update button: on/.test(line)), t.logs.join('\n'));
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('print shows the path unit and the variables, and writes nothing', async () => {
+  const t = await setup();
+  try {
+    const res = renderComposeUpdate(t.base);
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.match(res.text, new RegExp(`# .*${COMPOSE_UPDATE_PATH.replaceAll('.', '\\.')}`));
+    assert.match(res.text, /^PathExists=/m);
+    assert.match(res.text, /TEAMCLAUDE_UPDATE_REQUEST=/);
+    assert.deepEqual(await readdir(t.data), []);
+    assert.ok(!t.calls.some((c) => c.startsWith('systemctl')), t.calls.join('\n'));
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('the rendered units pass systemd-analyze, the path unit included', async (tc) => {
+  if (spawnSync('systemd-analyze', ['--version'], { encoding: 'utf8' }).error) {
+    tc.skip('systemd-analyze is not installed');
+    return;
+  }
+  const t = await setup();
+  try {
+    // A data directory with a space and a percent sign in it: both have to be escaped.
+    const data = join(t.home, 'my data%1');
+    await mkdir(data);
+    await chmod(join(t.checkout, 'scripts', 'redeploy.sh'), 0o755);
+    t.docker.stdout = JSON.stringify(composeJson(data));
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    const dir = dirname(composeUpdateServicePath(t.home, t.base.xdgConfig));
+    const pathText = await readFile(composeUpdatePathUnitPath(t.home, t.base.xdgConfig), 'utf8');
+    assert.match(pathText, /^PathExists=.*\/my data%%1\/teamclaude\.update-request\.json$/m);
+    const verified = spawnSync('systemd-analyze', ['--user', 'verify',
+      join(dir, COMPOSE_UPDATE_SERVICE), join(dir, COMPOSE_UPDATE_TIMER), join(dir, COMPOSE_UPDATE_PATH)], { encoding: 'utf8' });
+    assert.equal(verified.status, 0, `${verified.stdout}\n${verified.stderr}`);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('--every off installs the path unit and no timer', async () => {
+  const t = await setup();
+  try {
+    const res = await installComposeUpdate({ ...t.base, every: 'off' });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.every, 'off');
+    assert.equal(res.file, composeUpdatePathUnitPath(t.home, t.base.xdgConfig));
+    assert.equal(await readFile(composeUpdateTimerPath(t.home, t.base.xdgConfig), 'utf8').catch((e) => e.code), 'ENOENT');
+    // A timer that was never there is not touched.
+    assert.deepEqual(t.calls, [dockerCall, 'systemctl --user daemon-reload', `systemctl --user enable --now ${COMPOSE_UPDATE_PATH}`]);
+    assert.equal(JSON.parse(await readFile(t.files.updater, 'utf8')).every, null);
+    assert.ok(t.logs.some((line) => /--every off/.test(line)), t.logs.join('\n'));
+    // The wording is not case-sensitive.
+    assert.equal((await installComposeUpdate({ ...t.base, every: ' OFF ' })).ok, true);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('--every off after a timed install disables the timer and removes its file', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    const timer = composeUpdateTimerPath(t.home, t.base.xdgConfig);
+    assert.match(await readFile(timer, 'utf8'), /OnCalendar=daily/);
+    t.calls.length = 0;
+    assert.equal((await installComposeUpdate({ ...t.base, every: 'off' })).ok, true);
+    assert.deepEqual(t.calls, [
+      dockerCall,
+      `systemctl --user disable --now ${COMPOSE_UPDATE_TIMER}`,
+      `systemctl --user clean ${COMPOSE_UPDATE_TIMER} --what=state`,
+      'systemctl --user daemon-reload',
+      `systemctl --user enable --now ${COMPOSE_UPDATE_PATH}`,
+    ]);
+    assert.equal(await readFile(timer, 'utf8').catch((e) => e.code), 'ENOENT');
+    const status = await composeUpdateStatus({ ...t.base, run: () => ({ code: 0, stdout: 'active\n', stderr: '' }) });
+    assert.equal(status.installed, true);
+    assert.equal(status.every, null);
+    assert.equal(status.file, composeUpdatePathUnitPath(t.home, t.base.xdgConfig));
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('--every off with a timer that cannot be disabled stops and leaves the timer in place', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    const res = await installComposeUpdate({
+      ...t.base,
+      every: 'off',
+      run: (cmd, args, options) => {
+        if (args.includes('disable')) return { code: 1, stdout: '', stderr: 'Failed to connect to bus' };
+        return t.base.run(cmd, args, options);
+      },
+    });
+    assert.equal(res.ok, false);
+    if (res.ok) return;
+    assert.match(res.error, /Failed to connect to bus/);
+    assert.match(await readFile(composeUpdateTimerPath(t.home, t.base.xdgConfig), 'utf8'), /OnCalendar=daily/);
+    // The proxy is not told to offer a button that nothing will answer.
+    assert.equal(await readFile(t.files.updater, 'utf8').catch((e) => e.code), 'ENOENT');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+/** What the location step can run into, and the words install gives for each. */
+const noLocation = /** @type {[string, (t: Awaited<ReturnType<typeof setup>>) => void, RegExp][]} */ ([
+  ['compose config fails', (t) => { t.docker.code = 1; t.docker.stdout = ''; t.docker.stderr = 'no configuration file provided: not found\nsecond line'; }, /docker compose config failed \(no configuration file provided: not found\)/],
+  ['compose config prints something else', (t) => { t.docker.stdout = 'name: teamclaude'; }, /did not print JSON/],
+  ['the data directory is a named volume', (t) => { t.docker.stdout = JSON.stringify(composeJson('', { volumes: [{ type: 'volume', source: 'tc-data', target: '/data' }] })); }, /named volume \(tc-data\)/],
+  ['nothing is mounted', (t) => { t.docker.stdout = JSON.stringify(composeJson('', { volumes: [] })); }, /nothing is mounted at \/data/],
+  ['the bind source does not exist yet', (t) => { t.docker.stdout = JSON.stringify(composeJson(join(t.home, 'not-created'))); }, /not-created does not exist yet/],
+]);
+
+for (const [name, arrange, reason] of noLocation) {
+  test(`when ${name}, the timer is installed and install says the button will not work`, async () => {
+    const t = await setup();
+    try {
+      arrange(t);
+      const res = await installComposeUpdate(t.base);
+      assert.equal(res.ok, true);
+      if (!res.ok) return;
+      assert.equal(res.dashboard, null);
+      assert.match(res.dashboardNote || '', reason);
+      assert.ok(t.logs.some((line) => /Update button will not work/.test(line) && reason.test(line)), t.logs.join('\n'));
+      // Exactly as before the button existed.
+      assert.deepEqual(t.calls, [dockerCall, 'systemctl --user daemon-reload', `systemctl --user enable --now ${COMPOSE_UPDATE_TIMER}`]);
+      const service = await readFile(composeUpdateServicePath(t.home, t.base.xdgConfig), 'utf8');
+      assert.doesNotMatch(service, /TEAMCLAUDE_UPDATE_|compose-updater/);
+      assert.equal(await readFile(composeUpdatePathUnitPath(t.home, t.base.xdgConfig), 'utf8').catch((e) => e.code), 'ENOENT');
+      assert.deepEqual(await readdir(t.data), []);
+      assert.match(await readFile(composeUpdateTimerPath(t.home, t.base.xdgConfig), 'utf8'), /OnCalendar=daily/);
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  test(`when ${name}, --every off is an error and nothing is written`, async () => {
+    const t = await setup();
+    try {
+      arrange(t);
+      const res = await installComposeUpdate({ ...t.base, every: 'off' });
+      assert.equal(res.ok, false);
+      if (res.ok) return;
+      assert.match(res.error, /--every off/);
+      assert.match(res.error, reason);
+      assert.deepEqual(t.calls, [dockerCall]);
+      assert.equal(await readFile(composeUpdateServicePath(t.home, t.base.xdgConfig), 'utf8').catch((e) => e.code), 'ENOENT');
+      assert.deepEqual(await readdir(t.data), []);
+    } finally {
+      await t.cleanup();
+    }
+  });
+}
+
+test('print says when the button will not work', async () => {
+  const t = await setup();
+  try {
+    t.docker.stdout = JSON.stringify(composeJson('', { volumes: [{ type: 'volume', source: 'tc-data', target: '/data' }] }));
+    const res = renderComposeUpdate(t.base);
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.match(res.text, /^# The dashboard's Update button will not work: .*named volume/m);
+    assert.doesNotMatch(res.text, /PathExists/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('an updater file that cannot be written means no button, and an error with --every off', async () => {
+  const t = await setup();
+  try {
+    // A directory where the file goes: the rename onto it fails.
+    await mkdir(join(t.data, 'teamclaude.updater.json'));
+    const timed = await installComposeUpdate(t.base);
+    assert.equal(timed.ok, true);
+    if (!timed.ok) return;
+    assert.equal(timed.dashboard, null);
+    assert.match(timed.dashboardNote || '', /could not write .*teamclaude\.updater\.json/);
+    assert.equal(await readFile(composeUpdatePathUnitPath(t.home, t.base.xdgConfig), 'utf8').catch((e) => e.code), 'ENOENT');
+    assert.doesNotMatch(await readFile(composeUpdateServicePath(t.home, t.base.xdgConfig), 'utf8'), /TEAMCLAUDE_UPDATE_/);
+    assert.ok(!t.calls.includes(`systemctl --user enable --now ${COMPOSE_UPDATE_PATH}`));
+    assert.deepEqual((await readdir(t.data)).sort(), ['teamclaude.updater.json']);
+
+    const off = await installComposeUpdate({ ...t.base, every: 'off' });
+    assert.equal(off.ok, false);
+    if (off.ok) return;
+    assert.match(off.error, /--every off/);
+    assert.match(off.error, /could not write/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('a path unit that cannot be enabled takes the updater file back, so the proxy offers no dead button', async () => {
+  const t = await setup();
+  try {
+    const res = await installComposeUpdate({
+      ...t.base,
+      run: (cmd, args, options) => {
+        if (args.includes('enable') && args.includes(COMPOSE_UPDATE_PATH)) return { code: 1, stdout: '', stderr: 'enable failed' };
+        return t.base.run(cmd, args, options);
+      },
+    });
+    assert.equal(res.ok, false);
+    if (res.ok) return;
+    assert.match(res.error, /enable failed/);
+    assert.equal(await readFile(t.files.updater, 'utf8').catch((e) => e.code), 'ENOENT');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('uninstall removes the path unit and the updater file as well', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    const dir = dirname(composeUpdateServicePath(t.home, t.base.xdgConfig));
+    assert.deepEqual((await readdir(dir)).sort(), [COMPOSE_UPDATE_PATH, COMPOSE_UPDATE_SERVICE, COMPOSE_UPDATE_TIMER]);
+    assert.equal(JSON.parse(await readFile(t.files.updater, 'utf8')).kind, 'systemd');
+    // Compose is not consulted again: the units remember where the file is.
+    t.docker.code = 1;
+    t.calls.length = 0;
+    const gone = await uninstallComposeUpdate(t.base);
+    assert.equal(gone.ok, true);
+    assert.deepEqual(await readdir(dir), []);
+    assert.equal(await readFile(t.files.updater, 'utf8').catch((e) => e.code), 'ENOENT');
+    assert.ok(!t.calls.includes(dockerCall));
+    assert.ok(t.calls.includes(`systemctl --user disable --now ${COMPOSE_UPDATE_PATH}`), t.calls.join('\n'));
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('uninstall of an off install, and of one made before the button existed, both work', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate({ ...t.base, every: 'off' })).ok, true);
+    assert.equal((await uninstallComposeUpdate(t.base)).ok, true);
+    assert.equal(await readFile(t.files.updater, 'utf8').catch((e) => e.code), 'ENOENT');
+
+    // An old install: a service and a timer with no markers, and some unrelated file in the data directory.
+    t.docker.code = 1;
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    await writeFile(join(t.data, 'teamclaude.json'), '{}');
+    const gone = await uninstallComposeUpdate(t.base);
+    assert.equal(gone.ok, true);
+    assert.deepEqual(await readdir(t.data), ['teamclaude.json']);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('uninstall says so when the updater file cannot be removed, since the button would stay', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    // Replace the file with a non-empty directory: rm without recursion refuses it.
+    await rm(t.files.updater);
+    await mkdir(join(t.files.updater, 'inside'), { recursive: true });
+    const gone = await uninstallComposeUpdate(t.base);
+    assert.equal(gone.ok, false);
+    if (gone.ok) return;
+    assert.match(gone.error, /teamclaude\.updater\.json is not/);
+    assert.match(gone.error, /Update button that does nothing/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('status reports the path unit and where the request file is', async () => {
+  const t = await setup();
+  try {
+    assert.equal((await installComposeUpdate(t.base)).ok, true);
+    const status = await composeUpdateStatus({
+      ...t.base,
+      run: (cmd, args) => {
+        if (args.includes('is-active')) return { code: 0, stdout: args.includes(COMPOSE_UPDATE_PATH) ? 'active\n' : 'inactive\n', stderr: '' };
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.deepEqual(status.dashboard, {
+      installed: true,
+      active: true,
+      file: composeUpdatePathUnitPath(t.home, t.base.xdgConfig),
+      request: t.files.request,
+      updater: t.files.updater,
+      updaterPresent: true,
+    });
+    // The timer is stopped but the button still works: the updater is active.
+    assert.equal(status.active, true);
+
+    await rm(t.files.updater);
+    const lost = await composeUpdateStatus(t.base);
+    assert.equal(lost.dashboard?.updaterPresent, false);
+    assert.equal(lost.dashboard?.request, t.files.request);
+
+    await uninstallComposeUpdate(t.base);
+    const bare = await composeUpdateStatus({ ...t.base, run: () => ({ code: 3, stdout: 'inactive\n', stderr: '' }) });
+    assert.equal(bare.installed, false);
+    assert.equal(bare.dashboard?.installed, false);
+    assert.equal(bare.dashboard?.request, null);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('on macOS the timer is installed as before and the button is said to need Linux', async () => {
+  const t = await setup();
+  try {
+    const res = await installComposeUpdate({ ...t.base, kind: 'launchd', platform: 'darwin' });
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.equal(res.dashboard, null);
+    assert.match(res.dashboardNote || '', /needs Linux/);
+    assert.ok(t.logs.some((line) => /Update button needs Linux for now/.test(line)), t.logs.join('\n'));
+    // Compose is not asked, nothing is written for the proxy, and no unit but the plist exists.
+    assert.ok(!t.calls.includes(dockerCall));
+    assert.deepEqual(await readdir(t.data), []);
+    assert.doesNotMatch(await readFile(composeUpdateAgentPath(t.home), 'utf8'), /TEAMCLAUDE_UPDATE_/);
+
+    const off = await installComposeUpdate({ ...t.base, kind: 'launchd', platform: 'darwin', every: 'off' });
+    assert.equal(off.ok, false);
+    if (off.ok) return;
+    assert.match(off.error, /needs Linux/);
+
+    const status = await composeUpdateStatus({ ...t.base, kind: 'launchd', platform: 'darwin', run: () => ({ code: 0, stdout: 'loaded', stderr: '' }) });
+    assert.equal(status.dashboard, null);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('TEAMCLAUDE_REDEPLOY_GRACE is copied into the unit when it is set', async () => {
+  const t = await setup();
+  try {
+    const set = renderComposeUpdate({ ...t.base, env: { TEAMCLAUDE_REDEPLOY_GRACE: '120' } });
+    assert.equal(set.ok, true);
+    if (!set.ok) return;
+    assert.match(set.text, /^Environment="TEAMCLAUDE_REDEPLOY_GRACE=120"$/m);
+    const unset = renderComposeUpdate(t.base);
+    assert.equal(unset.ok && /REDEPLOY_GRACE/.test(unset.text), false);
+  } finally {
+    await t.cleanup();
+  }
 });
