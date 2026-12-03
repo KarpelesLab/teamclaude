@@ -248,7 +248,7 @@ describe('aggregates', () => {
     const store = openStore({ at: T0 });
     seed(store, { count: 4000, from: T0 - 20 * DAY, to: T0 });
 
-    for (const window of ['7d', '30d']) {
+    for (const window of ['24h', '7d', '30d']) {
       const summary = usageSummary(store, window, T0);
       assert.equal(summary.source, 'hourly');
       const { bound } = windowBounds(window, T0);
