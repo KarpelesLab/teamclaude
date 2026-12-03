@@ -12,6 +12,11 @@
 // The dependencies are injected so that the account is written by the one
 // path every other sign-in uses (index.js passes its own upsert and reload),
 // and so that a test can hand in a sign-in whose token exchange is a stub.
+//
+// A sign-in may be started for one account already in the config, to renew
+// it. Its finish then saves only that account: the upsert refuses any other
+// identity (WrongAccountError), and the refusal starts the sign-in again under
+// the same id, so the person can sign in to the right account with a new link.
 
 import { randomBytes } from 'node:crypto';
 import { PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
@@ -26,8 +31,15 @@ import { safeLine } from './safe-text.js';
  */
 
 /**
+ * Thrown by the upsert when a sign-in started for one account turns out to be
+ * another account or organization. Nothing was saved.
+ */
+export class WrongAccountError extends Error {}
+
+/**
  * @typedef {object} PendingLogin
  * @property {string} id
+ * @property {string|null} account  the config name of the account this sign-in renews, or null for any
  * @property {AbortController} controller
  * @property {number} expiresAt
  * @property {DashboardLoginFlow|null} flow  null until the sign-in has started
@@ -38,6 +50,7 @@ import { safeLine } from './safe-text.js';
  * @typedef {{ ok: true, id: string, url: string, expiresAt: number }
  *   | { ok: false, code: 'replaced'|'failed', error: string }} LoginStartResult
  * @typedef {{ ok: true, account: string, action: 'added'|'updated' }
+ *   | { ok: false, code: 'wrong-account', error: string, url: string, expiresAt: number }
  *   | { ok: false, code: 'unknown'|'unusable'|'busy'|'failed', error: string }} LoginFinishResult
  */
 
@@ -46,8 +59,10 @@ const EXPIRED = 'that sign-in has expired or was replaced; start again';
 /**
  * @param {object} deps
  * @param {(opts: { loopback: false, signal: AbortSignal, timeoutMs: number }) => Promise<DashboardLoginFlow>} deps.startLogin
- * @param {(tokens: Record<string, any>) => Promise<{ action: 'added'|'updated', name: string }>} deps.upsert
- *   writes the account to the config; must throw, not exit, when it cannot
+ * @param {(tokens: Record<string, any>, opts: { account: string|null }) => Promise<{ action: 'added'|'updated', name: string }>} deps.upsert
+ *   writes the account to the config; must throw, not exit, when it cannot.
+ *   With an `account`, it saves onto that entry only, and throws
+ *   WrongAccountError for a sign-in that is another account or organization
  * @param {() => unknown} deps.reload  brings the saved account into the running fleet
  * @param {number} [deps.timeoutMs]  how long a started sign-in waits for its code
  * @param {() => number} [deps.now]
@@ -65,16 +80,50 @@ export function createDashboardLogin({ startLogin, upsert, reload, timeoutMs = P
   const messageOf = err => safeLine(err instanceof Error ? err.message : String(err), 300);
 
   /**
-   * Start a sign-in, ending the one before it.
+   * Start the wait for a code on `entry`, the first time or again after a
+   * refusal. The flow, or null when the start failed (with the reason in
+   * `error`) or a newer start replaced this one meanwhile (with no `error`).
+   * @param {PendingLogin} entry
+   * @returns {Promise<{ flow: DashboardLoginFlow|null, error: string }>}
+   */
+  async function begin(entry) {
+    /** @type {DashboardLoginFlow} */
+    let flow;
+    try {
+      flow = await startLogin({ loopback: false, signal: entry.controller.signal, timeoutMs });
+    } catch (err) {
+      forget(entry);
+      return { flow: null, error: messageOf(err) };
+    }
+    // However the wait ends (its timeout, a cancel, a newer start, a code),
+    // the entry goes with it, unless a finish holds it: that one forgets the
+    // entry itself once the exchange and the save are over. `settled` never
+    // rejects, and `tokens` is handled here, so a sign-in nobody finishes
+    // cannot end the process with an unhandled rejection. A flow a refusal
+    // has since replaced on this entry (refuse) no longer speaks for it.
+    flow.tokens.catch(() => {});
+    void flow.settled.then(() => { if (!entry.finishing && entry.flow === flow) forget(entry); });
+    if (pending !== entry) return { flow: null, error: '' };
+    entry.flow = flow;
+    entry.expiresAt = now() + timeoutMs;
+    return { flow, error: '' };
+  }
+
+  /**
+   * Start a sign-in, ending the one before it. With `account`, the sign-in
+   * renews that account and its finish refuses any other identity; the
+   * caller has checked that the config holds an account of that name.
+   * @param {{ account?: string|null }} [opts]
    * @returns {Promise<LoginStartResult>}
    */
-  async function start() {
+  async function start({ account = null } = {}) {
     // Aborting is what ends the earlier wait; its own settle handler below
     // would forget it too, but only on a later turn, and the slot is needed now.
     pending?.controller.abort();
     /** @type {PendingLogin} */
     const entry = {
       id: randomBytes(16).toString('base64url'),
+      account,
       controller: new AbortController(),
       expiresAt: now() + timeoutMs,
       flow: null,
@@ -83,24 +132,10 @@ export function createDashboardLogin({ startLogin, upsert, reload, timeoutMs = P
     // Taken before the await, so a second start arriving meanwhile finds this
     // one to abort instead of leaving two sign-ins waiting.
     pending = entry;
-    /** @type {DashboardLoginFlow} */
-    let flow;
-    try {
-      flow = await startLogin({ loopback: false, signal: entry.controller.signal, timeoutMs });
-    } catch (err) {
-      forget(entry);
-      return { ok: false, code: 'failed', error: `could not start the sign-in: ${messageOf(err)}` };
-    }
-    // However the wait ends (its timeout, a cancel, a newer start, a code),
-    // the entry goes with it, unless a finish holds it: that one forgets the
-    // entry itself once the exchange and the save are over. `settled` never
-    // rejects, and `tokens` is handled here, so a sign-in nobody finishes
-    // cannot end the process with an unhandled rejection.
-    flow.tokens.catch(() => {});
-    void flow.settled.then(() => { if (!entry.finishing) forget(entry); });
-    if (pending !== entry) return { ok: false, code: 'replaced', error: 'a newer sign-in replaced this one' };
-    entry.flow = flow;
-    return { ok: true, id: entry.id, url: flow.url, expiresAt: entry.expiresAt };
+    const begun = await begin(entry);
+    if (begun.flow) return { ok: true, id: entry.id, url: begun.flow.url, expiresAt: entry.expiresAt };
+    if (begun.error) return { ok: false, code: 'failed', error: `could not start the sign-in: ${begun.error}` };
+    return { ok: false, code: 'replaced', error: 'a newer sign-in replaced this one' };
   }
 
   /**
@@ -129,16 +164,40 @@ export function createDashboardLogin({ startLogin, upsert, reload, timeoutMs = P
       entry.finishing = false;
       return { ok: false, code: 'unusable', error: 'paste the code the page shows after you sign in' };
     }
-    // From here the code is spent, so any failure ends this sign-in.
+    // From here the code is spent, so any failure ends this sign-in, except
+    // a sign-in to the wrong account: that one starts again (refuse).
     try {
-      const outcome = await upsert(await entry.flow.tokens);
+      const outcome = await upsert(await entry.flow.tokens, { account: entry.account });
       await reload();
+      forget(entry);
       return { ok: true, account: outcome.name, action: outcome.action };
     } catch (err) {
-      return { ok: false, code: 'failed', error: messageOf(err) };
-    } finally {
+      if (err instanceof WrongAccountError && pending === entry) return refuse(entry, messageOf(err));
       forget(entry);
+      return { ok: false, code: 'failed', error: messageOf(err) };
     }
+  }
+
+  /**
+   * A sign-in started for one account came back as another. Nothing was
+   * saved, and its code is spent, so the wait starts again under the same id
+   * with a new link: like a paste that could not be used, the refusal leaves
+   * the sign-in waiting for another code.
+   * @param {PendingLogin} entry
+   * @param {string} why
+   * @returns {Promise<LoginFinishResult>}
+   */
+  async function refuse(entry, why) {
+    const begun = await begin(entry);
+    if (!begun.flow) {
+      if (!begun.error) return { ok: false, code: 'unknown', error: `${why}; ${EXPIRED}` };
+      return { ok: false, code: 'failed', error: `${why}; the sign-in could not be started again: ${begun.error}` };
+    }
+    entry.finishing = false;
+    return {
+      ok: false, code: 'wrong-account', url: begun.flow.url, expiresAt: entry.expiresAt,
+      error: `${why}. Open the new link and sign in to "${safeLine(entry.account ?? '', 64)}"`,
+    };
   }
 
   /**

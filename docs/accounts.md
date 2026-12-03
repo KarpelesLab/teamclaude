@@ -313,6 +313,10 @@ The sign-in runs in the server's process, so the key is not offered in `teamclau
 
 **Reorder accounts** sets the order the account list is drawn in — `↑`/`↓` pick an account, `←`/`→` move it up and down, each move saved as you make it. It writes a `displayOrder` on the entry and touches nothing else: an account keeps its place in the `accounts` array, so route pins, session pins and `TC_ACCT` all go on naming the same accounts, and rotation order stays `priority`'s business alone. An account with no `displayOrder` — every account, until the first time you arrange them, and every one added afterwards — lists after the ones that have one, which is where a newly added account appeared anyway. A [third-party backend](#third-party-backend-accounts) served by a local process is infrastructure rather than a seat to rotate between: the TUI keeps those at the end of the list, and the screen leaves them there.
 
+### Signing in again from the dashboard
+
+The browser dashboard's sign-in routes can renew one account in particular. `POST /teamclaude/login/start` with `{"account": "<name>"}`, the account's name in the config, starts a sign-in whose finish saves onto that account only. If the code's sign-in is a different account or organization (an account uuid or organization that differs from the one the entry holds, or an identity another entry already holds), `POST /teamclaude/login/finish` answers `409`, saves nothing, and leaves the sign-in waiting under the same id with a new link in the answer's `url`. An entry with no account uuid stored, or whose organization cannot be compared, takes the sign-in. Without `account` the finish saves whichever account signed in, as `teamclaude login` does. The routes are described under [Status dashboard (browser)](usage.md#status-dashboard-browser); the page's **Add account** button does not send `account`.
+
 ## Signing accounts in over SSH
 
 A login normally ends with the browser sent back to a listener on the machine that started it,

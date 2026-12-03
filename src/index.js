@@ -21,6 +21,7 @@ import {
   orgKey,
   matchAccounts,
   findUpsertTarget,
+  signInMatchesEntry,
   apiKeyNamed,
   codexLoginTarget,
   updateAccountEntry,
@@ -43,7 +44,7 @@ import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { redeemPolicyWarnings } from './codex-reset-policy.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { createResetActions } from './reset-actions.js';
-import { createDashboardLogin } from './dashboard-login.js';
+import { createDashboardLogin, WrongAccountError } from './dashboard-login.js';
 import { Warmer, warmApplicable } from './warmer.js';
 import { formatWarmupScheduleConfirmation, resolveWarmupConfig } from './warmup-schedule.js';
 import { TUI, ACCOUNT_SORTS } from './tui.js';
@@ -1077,7 +1078,7 @@ async function serverCommand() {
   // upsert, which throws instead of exiting and leaves the reload to us.
   hooks.dashboardLogin = createDashboardLogin({
     startLogin: startOAuthLogin,
-    upsert: (/** @type {Record<string, any>} */ tokens) => upsertOAuthAccount(undefined, tokens, 'login', null, false, { fatal: false, notify: false }),
+    upsert: (/** @type {Record<string, any>} */ tokens, /** @type {{ account?: string|null }} */ { account = null } = {}) => upsertOAuthAccount(undefined, tokens, 'login', null, false, { fatal: false, notify: false, renew: account }),
     reload: reloadAccounts,
   });
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, drain, usageStore });
@@ -3702,13 +3703,17 @@ function orgLabel(a) {
  * @param {boolean} [storeRouting] - false when `routing` was borrowed from the
  * existing entry rather than given with --routing: used, never written. True
  * with a null `routing` is `--routing none`: the entry's routing is cleared.
- * @param {{ fatal?: boolean, notify?: boolean }} [opts] The CLI exits on an
+ * @param {{ fatal?: boolean, notify?: boolean, renew?: string | null }} [opts] The CLI exits on an
  *   unidentifiable account and pokes a running server afterwards. The TUI's
  *   login runs INSIDE that server: it must survive a failed login (`fatal:
  *   false` throws instead) and reloads itself rather than over HTTP.
+ *   `renew` names the entry this sign-in is meant to renew (the dashboard's
+ *   `account`): the credentials are saved onto that entry, and a sign-in that
+ *   is another account or organization throws WrongAccountError with nothing
+ *   written (signInMatchesEntry).
  * @returns {Promise<{ action: 'updated' | 'added', name: string }>}
  */
-async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true } = {}) {
+async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true, renew = null } = {}) {
   // Fetch profile to auto-name and deduplicate by account+org identity. A
   // credentials file is routinely past its access token's hour while its
   // refresh token is still good, so a stale token is renewed first and the
@@ -3811,7 +3816,18 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
     // Deduplicate by account+org identity (same email in a different org is a
     // distinct account), then by name — but only where the name is not standing in
     // for a different account+org, which is exactly the multi-org case below.
-    const idx = findUpsertTarget(config.accounts, account);
+    let idx = findUpsertTarget(config.accounts, account);
+    if (renew != null) {
+      // Checked against this fresh read, so an entry renamed or removed since
+      // the sign-in started is not written to under its old name.
+      idx = config.accounts.findIndex((/** @type {Record<string, any>} */ a) => a?.name === renew);
+      if (idx < 0) throw new Error(`no account is named "${sanitizeText(renew)}" any more; nothing was saved`);
+      if (!signInMatchesEntry(config.accounts, idx, account)) {
+        const held = findUpsertTarget(config.accounts, account);
+        const who = [profile?.email, account.orgName].filter(Boolean).map(v => sanitizeText(String(v))).join(', ') || 'another account';
+        throw new WrongAccountError(`this sign-in is ${who}${held >= 0 ? `, which is the account "${sanitizeText(config.accounts[held].name)}"` : ''}, not the account "${sanitizeText(renew)}"; nothing was saved`);
+      }
+    }
 
     if (idx >= 0) {
       // Same account+org: refresh credentials and org info, but keep the existing
