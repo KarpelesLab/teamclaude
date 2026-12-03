@@ -239,6 +239,23 @@ test("a family window's room is also bounded by the shared weekly cap", () => {
   assert.ok(p != null && Math.abs(p - expected) <= expected * 1e-9, `${p} is not ${expected}`);
 });
 
+// docs/quota.md: "a capped account's pressure is the room left under its cap,
+// not under 100%".
+test("a family window's room is its own cap's alone when the shared weekly has none", () => {
+  const am = new AccountManager([oauth('capped', { maxUsage: { unified7dFable: 0.8 } })], 0.98,
+    { expiryRouting: { enabled: true } });
+  const capped = am.accounts[0];
+  const now = Date.now();
+  const reset = now + 24 * H;
+  Object.assign(capped.quota, {
+    unified7d: 0.3, unified7dReset: reset,
+    unified7dFable: 0.2, unified7dFableReset: reset,
+  });
+  const p = am._expiryPressure(capped, FABLE, now);
+  const expected = 0.6 / ((reset - now) / 1000);
+  assert.ok(p != null && Math.abs(p - expected) <= expected * 1e-9, `${p} is not ${expected}`);
+});
+
 // ── maxBurnBoost reaches the score ──────────────────────────
 
 test('the configured maxBurnBoost is the one the adaptive score uses', () => {
