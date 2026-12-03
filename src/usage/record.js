@@ -16,6 +16,16 @@ export function normalizeLabel(value) {
   return text || UNKNOWN_LABEL;
 }
 
+// The shape a session or request id must have to be stored: the charset the
+// listener accepts for a session id (SESSION_ID_SHAPE in server.js), which also
+// covers Anthropic's `req_…` request ids. Anything else is stored as NULL.
+export const ID_SHAPE = /^[A-Za-z0-9._-]{1,128}$/;
+
+/** @param {unknown} value */
+function idOrNull(value) {
+  return typeof value === 'string' && ID_SHAPE.test(value) ? value : null;
+}
+
 /** @param {unknown} value */
 function whole(value) {
   const n = Number(value);
@@ -62,6 +72,8 @@ export function dimId(store, kind, value) {
  * @property {number|null} [status]  absent or null is booked as 0: no answer was sent, which is not a success
  * @property {unknown} [costMicro]  what the reply cost against a weekly key limit, in millionths of a dollar
  * @property {boolean} [capped]  the request was refused for being over its key's weekly limit
+ * @property {unknown} [sessionId]  the client's session id; stored only when the store has `sessions` on
+ * @property {unknown} [requestId]  the upstream's `request-id` for the response relayed; stored only when the store has `sessions` on
  */
 
 /**
@@ -84,6 +96,8 @@ export function recordRequest(store, entry = {}) {
     const refusal = status === 429 ? 1 : 0;
     const costMicro = whole(entry.costMicro);
     const capped = entry.capped === true ? 1 : 0;
+    const sessionId = store.sessions ? idOrNull(entry.sessionId) : null;
+    const requestId = store.sessions ? idOrNull(entry.requestId) : null;
 
     const callerId = dimId(store, 'caller', entry.caller);
     const modelId = dimId(store, 'model', entry.model);
@@ -92,7 +106,7 @@ export function recordRequest(store, entry = {}) {
 
     store.db?.exec('BEGIN IMMEDIATE');
     try {
-      store.stmts.insertUsage.run(ts, callerId, modelId, accountId, tokens, input, cacheRead, cacheWrite, output, status, costMicro, capped);
+      store.stmts.insertUsage.run(ts, callerId, modelId, accountId, tokens, input, cacheRead, cacheWrite, output, status, costMicro, capped, sessionId, requestId);
       store.stmts.upsertHourly.run(callerId, modelId, accountId, hour, tokens, input, cacheRead, cacheWrite, output, refusal, capped);
       store.db?.exec('COMMIT');
     } catch (err) {

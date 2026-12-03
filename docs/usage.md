@@ -452,6 +452,23 @@ Each request forwarded to an account becomes one row: when, which consumer, mode
 
 The file sits beside the config, named after it: `config.usage.db` for `config.json`, and like the config it is readable by its owner only. Raw rows are kept 90 days and the hourly rollup 400 days, pruned once a day. History never fails or delays a request. A row that cannot be written, a locked file included, is logged and skipped. A file that cannot be opened at start turns history off, says so in the log, and the route then answers `available: false`; a file found corrupt at start is moved aside and a new one started instead. History needs `node:sqlite`: Node 22.13 or later, or 22.5 to 22.12 started with `--experimental-sqlite`. On an older Node the route answers `available: false` the same way.
 
+### Session and request ids
+
+Two sessions that share one client key look alike in the rows above: same consumer, often the same model and account. To tell them apart, history can also store two ids on each raw row. This is a second opt-in, off by default:
+
+```json
+{ "proxy": { "usageHistory": true, "usageHistorySessions": true } }
+```
+
+- `session_id` is the session the request belonged to: the `x-claude-code-session-id` header Claude Code sends (or the Codex CLI's `session-id`), when it is 1 to 128 letters, digits, `.`, `_` and `-`. Otherwise it is empty.
+- `request_id` is the upstream's `request-id` response header for the response the client received, when that response came from the upstream and carried one in the same shape. After a failover or a retry it is the last attempt's. A request the proxy answered itself, such as a pool-exhausted `429` or a weekly-limit `403`, has none.
+
+Together they let a local reader group a session's requests with the account that served each one, including after the session changed accounts, and match a row to the transcript entry with the same request id. With the setting off, or on a row written before it was turned on, both columns are empty (`NULL`). Only the raw rows carry them: the hourly rollup and `GET /teamclaude/usage` are unchanged, and the ids are kept as long as the raw rows, 90 days.
+
+The ids are not sent anywhere. They stay in the same local database file, which only its owner can read, and nothing serves them over HTTP; read them from the file directly, for example with `sqlite3 config.usage.db "SELECT ts, session_id, request_id FROM usage"`. Account names are in the `dim` table, joined on `account_id`.
+
+The first start of this version adds the two columns to an existing file, whether or not the setting is on. An older release then finds the file at a version it does not know and turns history off rather than write to it.
+
 ## Weekly spending limit per client key
 
 A `proxy.clientKeys` entry can carry `weeklyUsd`, a limit on what that key may spend in a week. It is meant for one of your own agents that runs unattended: a loop that goes wrong stops at the figure instead of using up the week of every account.

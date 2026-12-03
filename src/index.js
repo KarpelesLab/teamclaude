@@ -463,6 +463,9 @@ async function serverCommand() {
   const usageStore = config.proxy?.usageHistory === true
     ? openUsageStore({
       path: getUsageDbPath(),
+      // Opt-in on top of history: raw rows then carry the session and upstream
+      // request ids. Read at start, like usageHistory itself.
+      sessions: config.proxy?.usageHistorySessions === true,
       onError: (label, err) => console.error(`[TeamClaude] usage ${label}: ${err.message}`),
     })
     : NO_USAGE_STORE;
