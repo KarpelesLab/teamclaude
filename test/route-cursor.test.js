@@ -91,3 +91,25 @@ test('the first request on a route is not a rotation', () => {
   assert.equal(am.accounts[2].rampStartedAt, null, 'nothing failed over — no ramp');
   assert.deepEqual(lines.filter(l => /Switched to account/.test(l)), []);
 });
+
+test('a routes reload drops the cursors, so a diverted family is placed afresh', () => {
+  const H = 3600_000;
+  const FABLE = 'claude-fable-5';
+  const am = new AccountManager([oauth('a'), oauth('b'), oauth('c')], 0.98);
+  const now = Date.now();
+  for (const a of am.accounts) {
+    a.probing = false;
+    Object.assign(a.quota, { unified7d: 0.1, unified7dReset: now + 100 * H, unified7dFable: 0.1, unified7dFableReset: now + 100 * H });
+  }
+  assert.equal(am.getActiveAccount(null, 'claude-opus-5').name, 'a');
+  // a's Fable bucket is spent, so Fable is diverted to the soonest Fable reset.
+  am.accounts[0].quota.unified7dFable = 0.99;
+  am.accounts[1].quota.unified7dFableReset = now + 10 * H;
+  assert.equal(am.getActiveAccount(null, FABLE).name, 'b');
+  // c now resets sooner, but a diversion is sticky while its account can serve.
+  am.accounts[2].quota.unified7dFableReset = now + 5 * H;
+  assert.equal(am.getActiveAccount(null, FABLE).name, 'b');
+
+  am.setRoutes([]);
+  assert.equal(am.getActiveAccount(null, FABLE).name, 'c', 'the diversion outlived the routing table it was recorded under');
+});
