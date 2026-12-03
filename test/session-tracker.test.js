@@ -274,6 +274,32 @@ test('a finished request does not revive a pin it was not spending', () => {
   assert.equal(st.activeCountFor(1, clock.t), 0, 'the quiet Fable pin stays quiet');
 });
 
+// The refresh waits for the session's last outstanding request. One that ends
+// while another is still streaming refreshes no pin, so a pin whose own
+// request is long finished is not kept counted by a sibling that ended later.
+test('a request that ends while another is outstanding refreshes no pin', () => {
+  const { clock, now } = fixedClock();
+  const st = new SessionTracker({ now });
+  const start = clock.t;
+  st.beginRequest('s1', clock.t);
+  st.touch('s1', 0, SHARED, clock.t);              // an Opus stream on account 0
+  clock.t = start + 10_000;
+  st.beginRequest('s1', clock.t);
+  st.touch('s1', 1, FABLE, clock.t);               // a Fable request on account 1
+  clock.t = start + 40_000;
+  st.endRequest('s1', clock.t);                    // ends with the Opus stream outstanding
+  clock.t = start + 60_000;
+  st.beginRequest('s1', clock.t);
+  st.touch('s1', 0, SHARED, clock.t);              // another Opus request, now the newest pin
+  clock.t = start + 70_000;
+  st.endRequest('s1', clock.t);
+  st.endRequest('s1', clock.t);                    // the last one out refreshes the Opus pin
+  // Past the active window from the Fable request's routing, inside it from its end.
+  clock.t = start + 10_000 + SESSION_ACTIVE_TTL_MS + 20_000;
+  assert.equal(st.activeCountFor(0, clock.t), 1);
+  assert.equal(st.activeCountFor(1, clock.t), 0, 'the Fable pin was refreshed by an end that left a request outstanding');
+});
+
 // The in-flight arm of the freshness rule reads the session's counter, which
 // says a request is outstanding but not which pin it is spending. So a live
 // request holds up every pin the session owns, including a stale one on another

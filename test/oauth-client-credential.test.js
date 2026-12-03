@@ -305,6 +305,7 @@ for (const [path, onWire] of [
   ['/tc-acct/a/%61pi/oauth/profile', '/%61pi/oauth/profile'],
   ['/tc-acct/a/api/frame/deploy/direct', '/api/frame/deploy/direct'],
   ['/tc-acct/a/v1/mcp_servers?limit=1000', '/v1/mcp_servers?limit=1000'],
+  ['/tc-acct/a/v1/privacy-consents/checkup', '/v1/privacy-consents/checkup'],
   ['/tc-acct/a/api/eval/sdk-test', '/api/eval/sdk-test'],
   ['/tc-acct/a/api/eval-authed/sdk-test', '/api/eval-authed/sdk-test'],
   ['/tc-acct/a/api/claude_code/policy_limits', '/api/claude_code/policy_limits'],
