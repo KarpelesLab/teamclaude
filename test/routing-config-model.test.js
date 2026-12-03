@@ -217,7 +217,7 @@ function runSeed(t, row, seed, tally) {
       }
     } catch (e) {
       if (e instanceof Broken) assert.fail(explain(t, e, row, h, restarts));
-      throw e;
+      throw new Error(`seed ${seed}${restarts.length ? ` (restart after step ${restarts})` : ''} threw: ${e}`, { cause: e });
     }
   }
 }
@@ -741,7 +741,7 @@ function pathTally(t) {
       for (const h of transitionPaths(Date.UTC(2030, 2, 10, 12))) {
         try { run(t, row, h, [], { tally, taken: tally.taken }); } catch (e) {
           if (e instanceof Broken) assert.fail(`${explain(t, e, row, h, [])}\npath: ${h.name}`);
-          throw e;
+          throw new Error(`path ${h.name} threw under row ${row.name}: ${e}`, { cause: e });
         }
       }
     }

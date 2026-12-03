@@ -358,8 +358,10 @@ export function catalog() {
       // removal's renumbering, so this holds the cursor, every route and
       // provider cursor, a route pin and every conversation's pin to the
       // account each named, wherever that account now sits. A pin on the
-      // removed account goes with it (PIN-release), and a cursor on it moves to
-      // an account still in the fleet.
+      // removed account goes with it (PIN-release), and so does a route or
+      // provider cursor on it, so the route picks again rather than taking the
+      // account that slid into its slot. The current account's cursor on it
+      // moves to an account still in the fleet.
       id: 'R3', doc: 'docs/routing.md:19, inferred',
       quote: 'It stays on the current one and only rotates when that account nears `switchThreshold` (default `0.98`).',
       holds: () => true,
@@ -372,7 +374,10 @@ export function catalog() {
         if (ctx.left && (ctx.cursorAfter == null || ctx.cursorAfter === ctx.removed)) return `${gone} left the cursor on ${ctx.cursorAfter}`;
         for (const [what, before, after] of [['route', ctx.routeCursors, ctx.routeCursorsAfter], ['provider', ctx.providerCursors, ctx.providerCursorsAfter]]) {
           for (const [k, id] of before) {
-            if (id === ctx.removed) continue;
+            if (id === ctx.removed) {
+              if (after.has(k)) return `${gone} handed the ${k} ${what} cursor on it to ${after.get(k)}`;
+              continue;
+            }
             const now = after.get(k) ?? null;
             if (now !== id) return `${gone} moved the ${k} ${what} cursor from ${id} to ${now}`;
           }
