@@ -65,10 +65,12 @@ test('no status line is added over teamclaude\'s own or over the user\'s --setti
   assert.deepEqual(surfaceArgs([], project, env, 'linux'), ['--plugin-dir', PLUGIN_DIR]);
 }));
 
-// On Windows this goes through cmd.exe and a .cmd shim, the way npm installs claude.
-test('teamclaude run puts the plugin and the status line before claude\'s own arguments', () => withDirs(async ({ userDir, project }) => {
+// Runs `teamclaude run <runArgs>` against a fake claude and returns the argv it got. On
+// Windows this goes through cmd.exe and a .cmd shim, the way npm installs claude.
+/** @param {string} userDir @param {string} project @param {string[]} runArgs */
+async function runFakeClaude(userDir, project, runArgs) {
   const bin = join(userDir, 'bin');
-  await mkdir(bin);
+  await mkdir(bin, { recursive: true });
   const argvFile = join(userDir, 'argv.json');
   const record = `require('fs').writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));\n`;
   if (process.platform === 'win32') {
@@ -79,14 +81,18 @@ test('teamclaude run puts the plugin and the status line before claude\'s own ar
   }
   // A temp directory with a space, parentheses and `&` must reach claude as one argument.
   const temp = join(userDir, 'temp dir (x) & y');
-  await mkdir(temp);
+  await mkdir(temp, { recursive: true });
   const configPath = join(userDir, 'config.json');
   await writeFile(configPath, JSON.stringify({ proxy: { port: await closedPort(), apiKey: 'tc-test' }, upstreamProxy: false, accounts: [{ name: 'a', type: 'apikey', apiKey: 'k' }] }));
   const cli = fileURLToPath(new URL('../src/index.js', import.meta.url));
   const env = { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}`, TMPDIR: temp, TEMP: temp, TMP: temp, CLAUDE_CONFIG_DIR: userDir, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1' };
-  const result = spawnSync(process.execPath, [cli, 'run', '--auto-fallback', '--', '--resume', 'abc'], { cwd: project, env, encoding: 'utf8', timeout: 30_000 });
+  const result = spawnSync(process.execPath, [cli, 'run', ...runArgs], { cwd: project, env, encoding: 'utf8', timeout: 30_000 });
   assert.equal(result.status, 0, result.stderr);
-  const argv = JSON.parse(readFileSync(argvFile, 'utf8'));
+  return { argv: JSON.parse(readFileSync(argvFile, 'utf8')), env, temp };
+}
+
+test('teamclaude run puts the plugin and the status line before claude\'s own arguments', () => withDirs(async ({ userDir, project }) => {
+  const { argv, env, temp } = await runFakeClaude(userDir, project, ['--auto-fallback', '--', '--resume', 'abc']);
   assert.deepEqual(argv.slice(0, 3), ['--plugin-dir', PLUGIN_DIR, '--settings']);
   const settings = process.platform === 'win32' ? readFileSync(argv[3], 'utf8') : argv[3];
   if (process.platform === 'win32') assert.ok(argv[3].startsWith(temp), argv[3]);
@@ -97,6 +103,11 @@ test('teamclaude run puts the plugin and the status line before claude\'s own ar
   const line = spawnSync(command, { shell: true, cwd: project, env, input: '{}', encoding: 'utf8', timeout: 30_000 });
   assert.equal(line.status, 0, line.stderr);
   assert.match(line.stdout, /teamclaude/);
+}));
+
+test('teamclaude run --no-surfaces passes claude\'s own arguments alone', () => withDirs(async ({ userDir, project }) => {
+  assert.deepEqual((await runFakeClaude(userDir, project, ['--auto-fallback', '--no-surfaces', '--', '--resume', 'abc'])).argv, ['--resume', 'abc']);
+  assert.deepEqual((await runFakeClaude(userDir, project, ['--no-surfaces', '--auto-fallback', '--resume'])).argv, ['--resume']);
 }));
 
 test('teamclaude\'s own status line is recognised in its installed and clone forms', () => {

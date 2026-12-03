@@ -1815,9 +1815,10 @@ async function runCommand() {
     process.exit(1);
   }
   const autoFallback = tcFlags.includes('--auto-fallback');
+  const noSurfaces = tcFlags.includes('--no-surfaces');
   const claudeArgs = sep >= 0
     ? rest.slice(sep + 1)
-    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback');
+    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--no-surfaces');
 
   // Route through the proxy when it's up. When it's down we refuse by default —
   // silently launching claude directly hides that requests are bypassing the
@@ -1915,7 +1916,7 @@ async function runCommand() {
 
   // Use spawnSync so the Node process blocks entirely — behaves like execvp.
   const startedAt = Date.now();
-  const result = spawnSync('claude', [...surfaceArgs(claudeArgs, process.cwd()), ...claudeArgs], {
+  const result = spawnSync('claude', [...(noSurfaces ? [] : surfaceArgs(claudeArgs, process.cwd())), ...claudeArgs], {
     stdio: 'inherit',
     shell: process.platform === 'win32',
     env,
@@ -3537,7 +3538,7 @@ Commands:
                       config's defaultClientMode is "base-url"; a flag decides
                       per call. Handy for agent multiplexers that spawn claude
                       themselves instead of via 'teamclaude run'
-  run [--no-mitm] [--auto-fallback] [-- args...]
+  run [--no-mitm] [--auto-fallback] [--no-surfaces] [-- args...]
                       Run Claude Code through the proxy (errors if it's down,
                       unless --auto-fallback launches claude directly instead).
                       Routes via an HTTPS forward proxy + local CA by default, so
@@ -3638,6 +3639,8 @@ Options:
   --no-mitm           (run) skip the forward proxy; route via ANTHROPIC_BASE_URL only
   --auto-fallback     (run) if the proxy is down, launch claude directly instead
                       of erroring out (bypasses the proxy: no rotation)
+  --no-surfaces       (run) do not add teamclaude's plugin (/switch, Stop hook)
+                      or status line to the claude session
 
 Environment:
   TC_ACCT             Pin a session to ONE account, bypassing rotation. Works in

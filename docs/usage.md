@@ -133,7 +133,7 @@ The session id is stdin's `session_id`; when the proxy does not know it, `$CLAUD
 
 ### Install the Claude Code surfaces
 
-`teamclaude run` (and so the `claude` alias) wires all three up for the session it launches, with nothing written to Claude Code's settings files:
+`teamclaude run` (and so the `claude` alias) wires all three up for the session it launches, with nothing written to Claude Code's settings files. `teamclaude run --no-surfaces` launches `claude` without them:
 
 - `--plugin-dir <package>/claude-code` loads the plugin there: the skill, as `/teamclaude:switch`, and the Stop hook, which runs `src/index.js stop-hook` of the same install with `node`. Plugin hooks add to the user's own.
 - `--settings '{"statusLine": …}'` sets the status line for that session only. When the settings files already configure one, teamclaude's runs as `statusline --chain`: it runs that command with the same stdin and prints its output, then its own line. The other fields of that `statusLine` (`padding`, `refreshInterval`) are kept. Nothing is added when the configured status line is already teamclaude's, or when the arguments for `claude` include `--settings`.
