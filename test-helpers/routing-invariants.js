@@ -561,7 +561,7 @@ export function catalog() {
       },
     },
     {
-      id: 'O1', doc: 'docs/routing.md:455',
+      id: 'O1', doc: 'docs/routing.md:466',
       quote: 'A pin **stops being honoured** when the account cannot serve the request (every reason `teamclaude status` names on its **Blocked** line, from spent quota through a rate-limit hold to an upstream refusal), when a higher-priority account is available, or when that account was already tried and failed earlier in the same request.',
       holds: distOn,
       check: request((ctx, v) => {
@@ -578,7 +578,7 @@ export function catalog() {
       // finds the roll released and reads the origin whole". Served only under
       // a later stamp, "the roll stays held": the reading restored on the
       // return has rolled, and the pin is re-ranked as O29 judges a rolled pin.
-      id: 'O28', doc: 'docs/routing.md:457 and :463',
+      id: 'O28', doc: 'docs/routing.md:468 and :474',
       quote: ["The roll a preemption pushes traffic off is **held** until an attempt selecting under this move's stamp is **served** at the destination — upstream's response headers gave a status below 400 — and the reading is still the one that move left there: once it has moved away and come back its stamp is a later one, and the roll stays held.", 'Traffic that returns after a serve finds the roll released and reads the origin whole, keeping the week that account gained until the window rolls again.'],
       holds: row => distOn(row) && row.expiry?.enabled === true && row.expiry.preempt !== false,
       check: request((ctx, v) => {
@@ -597,7 +597,7 @@ export function catalog() {
       }),
     },
     {
-      id: 'O15', doc: 'docs/routing.md:455',
+      id: 'O15', doc: 'docs/routing.md:466',
       quote: "With `preempt` on, a **pinned conversation** (and the sticky current account) is re-routed when its account's governing weekly window **rolls over**",
       holds: row => distOn(row) && row.expiry?.enabled === true && row.expiry.preempt !== false,
       check: request((ctx, v) => {
@@ -610,7 +610,7 @@ export function catalog() {
     },
     {
       // O15 for the sticky current account, which the same sentence names.
-      id: 'O25', doc: 'docs/routing.md:455',
+      id: 'O25', doc: 'docs/routing.md:466',
       quote: "With `preempt` on, a **pinned conversation** (and the sticky current account) is re-routed when its account's governing weekly window **rolls over**",
       holds: row => row.dist === 'off' && row.expiry?.enabled === true && row.expiry.preempt !== false,
       check: request((ctx, v) => {
@@ -693,7 +693,7 @@ export function catalog() {
       }),
     },
     {
-      id: 'O3', doc: 'docs/routing.md:453',
+      id: 'O3', doc: 'docs/routing.md:464',
       quote: 'Selection then draws from the **top pressure band**: accounts within `tolerance` (a ratio, ≥ 1) of the best pressure in the top priority tier.',
       holds: row => row.expiry?.enabled === true,
       check: request((ctx, v) => {
@@ -730,7 +730,7 @@ export function catalog() {
       }),
     },
     {
-      id: 'O6', doc: 'docs/routing.md:429',
+      id: 'O6', doc: 'docs/routing.md:431',
       quote: 'The `load` mode places each **new** conversation on the eligible account that served the **fewest requests in the last ten minutes** (`LOAD_WINDOW_MS`), then falls through to the even keys (fewest active conversations, fewest in-flight, expiry pressure, soonest reset) as tie-breaks.',
       holds: row => row.dist === 'load',
       check: request((ctx, v) => {
@@ -748,7 +748,7 @@ export function catalog() {
       // adaptive modes base the move on a burndown score this model does not
       // compute, and a reclaim window can move the pin on its own terms, so
       // neither is judged here.
-      id: 'O29', doc: 'docs/routing.md:463',
+      id: 'O29', doc: 'docs/routing.md:474',
       quote: 'A rollover that moves nothing logs why: no eligible account could take the traffic, or the re-rank ran and the account it was on still ranked best.',
       holds: row => (row.dist === 'even' || row.dist === 'load') && row.expiry?.enabled === true && row.expiry.preempt !== false
         && !(row.expiry.reclaimHours > 0),
@@ -843,7 +843,7 @@ export function catalog() {
       }),
     },
     {
-      id: 'O8', doc: 'docs/routing.md:406',
+      id: 'O8', doc: 'docs/routing.md:408',
       quote: 'score = P ÷ (1 + load)',
       holds: pressureScoring,
       check: request((ctx, v) => {
@@ -870,8 +870,8 @@ export function catalog() {
       }),
     },
     {
-      id: 'O10', doc: 'docs/routing.md:421',
-      quote: 'With `"fiveHourSoftMargin": 0.15` in `adaptiveDistribution` (`0`, off, by default; read at startup, and only under `"scoring": "pressure"`), a new conversation stops going to an account once its live 5-hour use reaches its own 5-hour cap, or a full window with no cap, less the margin',
+      id: 'O10', doc: 'docs/routing.md:423',
+      quote: 'With `"fiveHourSoftMargin": 0.15` in `adaptiveDistribution` (`0`, off, by default; applied on reload, and only under `"scoring": "pressure"`), a new conversation stops going to an account once its live 5-hour use reaches its own 5-hour cap, or a full window with no cap, less the margin',
       holds: row => row.dist === 'adaptive-pressure-soft',
       check: request((ctx, v) => {
         const k = v.kind.kind;
@@ -881,7 +881,7 @@ export function catalog() {
       }),
     },
     {
-      id: 'O11', doc: 'docs/routing.md:473',
+      id: 'O11', doc: 'docs/routing.md:484',
       quote: 'With it on, a conversation pinned to an account P moves to an account A on its next request when all of these hold:',
       holds: row => row.expiry?.enabled === true && row.expiry.reclaimHours > 0,
       check: request((ctx, v) => {
@@ -963,7 +963,7 @@ export function catalog() {
       },
     },
     {
-      id: 'O18', doc: 'docs/routing.md:248 and :455, inferred',
+      id: 'O18', doc: 'docs/routing.md:248 and :466, inferred',
       // No docs line states this rule. It is inferred from the sentence where
       // a new conversation is pinned to the account it is routed to, and the
       // one where a pin stops being honored once its account has failed in
@@ -1003,7 +1003,7 @@ export function catalog() {
     {
       // "A roll is handed back once, so two is the most": no third move answers
       // the same roll.
-      id: 'O26', doc: 'docs/routing.md:455',
+      id: 'O26', doc: 'docs/routing.md:466',
       quote: 'A roll is handed back once, so two is the most.',
       holds: row => distOn(row) && row.expiry?.enabled === true && row.expiry.preempt !== false,
       check: request((ctx, v) => {
@@ -1021,7 +1021,7 @@ export function catalog() {
       }),
     },
     {
-      id: 'G6', doc: 'docs/routing.md:457',
+      id: 'G6', doc: 'docs/routing.md:468',
       quote: 'A reading restored from a hold is held again only for a window that has rolled since the hand-back, so two accounts that have each rolled cannot trade their rolls for ever.',
       gap: 'docs/routing.md#expiry-pressure-routing says a roll is handed back once, and a reading restored from a hold is held again only for a window that has rolled since; held again for another window, it hands this window\'s roll back a second time',
       holds: row => distOn(row) && row.expiry?.enabled === true && row.expiry.preempt !== false,
@@ -1036,7 +1036,7 @@ export function catalog() {
       }),
     },
     {
-      id: 'G7', doc: 'docs/routing.md:457',
+      id: 'G7', doc: 'docs/routing.md:468',
       quote: 'A roll is handed back once.',
       gap: 'docs/routing.md#expiry-pressure-routing says a roll is handed back once; with a reclaim window a pin moves a third time on one roll, by reclaim or by a hand-back, which no reading in the model separates',
       holds: row => distOn(row) && row.expiry?.enabled === true && row.expiry.preempt !== false && row.expiry.reclaimHours > 0,

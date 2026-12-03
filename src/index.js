@@ -7,7 +7,7 @@ import net from 'node:net';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
-import { AccountManager, distributionMode, accountRouting, isLongLived } from './account-manager.js';
+import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
 import { createProxyServer, NO_USAGE_STORE, reloadedHeaderFlags, resolveAccountPin, SESSION_ID_SHAPE } from './server.js';
 import { openUsageStore, startTicks, closeUsageStore } from './usage/db.js';
@@ -130,7 +130,9 @@ import {
   DISTRIBUTE_MODES,
   removeRoute,
   setBucketThresholds,
+  setAdaptiveScoring,
   setDistribution,
+  setExpiryRouting,
   setProbeSeconds,
   setThreshold,
   setWarmupSchedule,
@@ -172,7 +174,24 @@ const THRESHOLD_USAGE = [
   'server immediately.',
 ].join('\n');
 
-const DISTRIBUTE_USAGE = 'Usage: teamclaude distribute <on|off|adaptive|load>';
+const DISTRIBUTE_USAGE = [
+  'Usage: teamclaude distribute                    (show the current mode)',
+  '       teamclaude distribute <on|off|adaptive|load>',
+  '       teamclaude distribute adaptive --scoring <burndown|pressure>',
+].join('\n');
+
+const EXPIRY_USAGE = [
+  'Usage: teamclaude expiry                        (show the current setting)',
+  '       teamclaude expiry <on|off> [--tolerance <ratio>] [--reclaim-hours <hours>] [--preempt|--no-preempt]',
+  '',
+  'Expiry-pressure routing: prefer the accounts whose weekly quota is ample and',
+  'resets soonest. --tolerance is how far below the best pressure an account may',
+  'be and still take traffic (1 is strict highest-pressure-first, default 1.5).',
+  '--reclaim-hours lets the router move a pinned conversation to an account whose',
+  'quota expires within that many hours (0 for off, the default). --no-preempt',
+  'leaves a pinned conversation where it is when its account\'s weekly window',
+  'rolls over. Changes apply to a running server immediately.',
+].join('\n');
 
 const ROUTING_USAGE = [
   'Usage: teamclaude routing <account-name|email> [--check]      (show the account\'s routing; --check tests it)',
@@ -310,6 +329,10 @@ switch (command) {
     await distributeCommand();
     process.exit(0);
     break;
+  case 'expiry':
+    await expiryCommand();
+    process.exit(0);
+    break;
   case 'route':
   case 'routes':
     await routeCommand();
@@ -424,6 +447,8 @@ async function serverCommand() {
   // score NaN and silently fall through to even distribution, with nothing
   // pointing at the field that caused it. Checked whether or not the mode is
   // on, so `teamclaude distribute adaptive` later cannot activate a bad block.
+  // A reload checks it the same way, and keeps the settings in force rather
+  // than stopping a running server.
   let adaptive;
   try {
     adaptive = validateAdaptiveConfig(config.adaptiveDistribution);
@@ -688,6 +713,16 @@ async function serverCommand() {
     if (diskConfig.switchThreshold != null) {
       config.switchThreshold = diskConfig.switchThreshold;
       accountManager.switchThreshold = diskConfig.switchThreshold;
+    }
+    // The adaptive settings (`teamclaude distribute adaptive --scoring`, or a
+    // hand edit). Checked as at startup; a bad block is named and the settings
+    // in force stay, since applying it would turn every adaptive score to NaN.
+    try {
+      const nextAdaptive = validateAdaptiveConfig(diskConfig.adaptiveDistribution);
+      config.adaptiveDistribution = diskConfig.adaptiveDistribution;
+      accountManager.setAdaptive(nextAdaptive);
+    } catch (err) {
+      console.error(`[TeamClaude] Bad adaptiveDistribution setting in ${getConfigPath()}, keeping the current one: ${err instanceof Error ? err.message : String(err)}`);
     }
     // Pick up expiry-routing edits the same way, so the knob hot-applies.
     config.expiryRouting = diskConfig.expiryRouting;
@@ -2850,20 +2885,64 @@ async function thresholdCommand() {
 // ── distribute ──────────────────────────────────────────────
 
 
+/**
+ * Split a command's arguments into positionals and the flags it knows,
+ * accepting `--flag value` and `--flag=value`. A switch takes no value. Null
+ * when an argument is not one of them or a value is missing.
+ * @param {string[]} rest
+ * @param {string[]} valued
+ * @param {string[]} [switches]
+ * @returns {{ positional: string[], values: Record<string, string>, set: Set<string> }|null}
+ */
+function parseCommandFlags(rest, valued, switches = []) {
+  /** @type {string[]} */
+  const positional = [];
+  /** @type {Record<string, string>} */
+  const values = {};
+  const set = new Set();
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (!arg.startsWith('--')) { positional.push(arg); continue; }
+    const eq = arg.indexOf('=');
+    const name = eq >= 0 ? arg.slice(0, eq) : arg;
+    if (switches.includes(name) && eq < 0) { set.add(name); continue; }
+    if (!valued.includes(name)) return null;
+    const value = eq >= 0 ? arg.slice(eq + 1) : rest[++i];
+    if (value === undefined || value === '') return null;
+    values[name] = value;
+  }
+  return { positional, values, set };
+}
+
+/** The adaptive scoring a config resolves to: absent is burndown. */
+function adaptiveScoring(/** @type {any} */ config) {
+  const scoring = config.adaptiveDistribution?.scoring;
+  return typeof scoring === 'string' ? scoring : 'burndown';
+}
+
 async function distributeCommand() {
   const config = await loadOrCreateConfig();
-  const arg = args[1];
+  const parsed = parseCommandFlags(args.slice(1), ['--scoring']);
+  if (!parsed || parsed.positional.length > 1) {
+    console.error(DISTRIBUTE_USAGE);
+    process.exit(1);
+  }
+  const arg = parsed.positional[0];
+  const scoring = parsed.values['--scoring'];
   // The mode, not a boolean: `!!` would report "adaptive" as a plain "on" and,
   // worse, write `true` back over it on the next set.
   const current = distributionMode(config.distributeSessions);
 
-  if (arg === undefined) {
-    console.log(`Session distribution: ${current}`);
-    console.log('Set with: teamclaude distribute <on|off|adaptive>');
+  if (arg === undefined && scoring === undefined) {
+    console.log(`Session distribution: ${current}${current === 'adaptive' ? ` (scoring: ${adaptiveScoring(config)})` : ''}`);
+    console.log('Set with: teamclaude distribute <on|off|adaptive|load>');
     console.log('On: each session stays on its account for cache reuse, and new sessions spread');
     console.log('across equal-priority accounts by load. Off: quota-driven rotation only.');
-    console.log('Adaptive: spread by remaining weekly credit and load rather than evenly, so the');
-    console.log('most-spent account is finished off first without being run into its threshold.');
+    console.log('Adaptive: concentrate new sessions on the account with the least remaining');
+    console.log('weekly credit, tapering off near its threshold and backing off when it is busy.');
+    console.log('Its default scoring, burndown, does not look at when a window resets; set');
+    console.log('--scoring pressure to weigh remaining credit against the time to the weekly');
+    console.log('reset. For reset-aware routing in any mode, see teamclaude expiry.');
     return;
   }
 
@@ -2872,7 +2951,8 @@ async function distributeCommand() {
   else if (['off', 'false', 'no', '0'].includes(arg)) next = 'off';
   else if (arg === 'adaptive') next = 'adaptive';
   else if (arg === 'load') next = 'load';
-  if (!next) {
+  // The scoring belongs to adaptive mode, so it is set together with it.
+  if (!next || (scoring !== undefined && next !== 'adaptive')) {
     console.error(DISTRIBUTE_USAGE);
     process.exit(1);
   }
@@ -2888,12 +2968,85 @@ async function distributeCommand() {
   try {
     await atomicConfigUpdate((/** @type {any} */ disk) => {
       saved = disk;
-      if (!setDistribution(disk, next)) throw unchanged;
+      // The scoring is checked first: a refused one leaves the mode unwritten too.
+      const scoringChanged = scoring !== undefined && setAdaptiveScoring(disk, scoring);
+      const modeChanged = setDistribution(disk, next);
+      if (!scoringChanged && !modeChanged) throw unchanged;
     });
   } catch (err) {
+    if (err instanceof ConfigOpError) {
+      console.error(err.message);
+      process.exit(1);
+    }
     if (err !== unchanged) throw err;
   }
   console.log(DISTRIBUTE_MODES[next].said);
+  if (scoring !== undefined) console.log(`Adaptive scoring: ${adaptiveScoring(saved)}.`);
+  await notifyRunningServer(saved);
+}
+
+// ── expiry ──────────────────────────────────────────────────
+
+/** One line for the `expiryRouting` setting, as the router resolves it. */
+function describeExpiryRouting(/** @type {unknown} */ value) {
+  const r = resolveExpiryRouting(value);
+  const reclaim = r.reclaimHours > 0
+    ? `reclaim within ${r.reclaimHours}h${r.reclaimAcrossOrganizations ? ', across organizations' : ''}`
+    : 'reclaim off';
+  return `Expiry routing: ${r.enabled ? 'on' : 'off'} (tolerance ${r.tolerance}, preempt ${r.preempt ? 'on' : 'off'}, ${reclaim})`;
+}
+
+async function expiryCommand() {
+  const config = await loadOrCreateConfig();
+  const parsed = parseCommandFlags(args.slice(1), ['--tolerance', '--reclaim-hours'], ['--preempt', '--no-preempt']);
+  if (!parsed) {
+    console.error(EXPIRY_USAGE);
+    process.exit(1);
+  }
+  const { positional, values, set } = parsed;
+
+  if (!positional.length && !Object.keys(values).length && !set.size) {
+    console.log(describeExpiryRouting(config.expiryRouting));
+    console.log('Set with: teamclaude expiry <on|off> [--tolerance <ratio>] [--reclaim-hours <hours>] [--no-preempt]');
+    console.log('On: prefer the accounts whose weekly quota is ample and resets soonest, so it');
+    console.log('is spent before it expires. This is what makes placement reset-aware.');
+    return;
+  }
+
+  const onOff = positional[0];
+  const enabled = ['on', 'true', 'yes', '1'].includes(onOff) ? true
+    : ['off', 'false', 'no', '0'].includes(onOff) ? false
+      : null;
+  if (positional.length !== 1 || enabled === null || (set.has('--preempt') && set.has('--no-preempt'))) {
+    console.error(EXPIRY_USAGE);
+    process.exit(1);
+  }
+
+  /** @type {{ enabled: boolean, tolerance?: string, reclaimHours?: string, preempt?: boolean }} */
+  const change = { enabled };
+  if (values['--tolerance'] !== undefined) change.tolerance = values['--tolerance'];
+  if (values['--reclaim-hours'] !== undefined) change.reclaimHours = values['--reclaim-hours'];
+  if (set.has('--preempt')) change.preempt = true;
+  if (set.has('--no-preempt')) change.preempt = false;
+
+  // As for distribute: an unchanged setting is not rewritten, and the server is
+  // notified either way.
+  const unchanged = new Error('unchanged');
+  /** @type {any} */
+  let saved = config;
+  try {
+    await atomicConfigUpdate((/** @type {any} */ disk) => {
+      saved = disk;
+      if (!setExpiryRouting(disk, change)) throw unchanged;
+    });
+  } catch (err) {
+    if (err instanceof ConfigOpError) {
+      console.error(err.message);
+      process.exit(1);
+    }
+    if (err !== unchanged) throw err;
+  }
+  console.log(describeExpiryRouting(saved.expiryRouting));
   await notifyRunningServer(saved);
 }
 
@@ -3549,9 +3702,14 @@ Commands:
   distribute [on|off|adaptive|load]
                       Spread new sessions across equal-priority accounts, each
                       pinned to its own for cache reuse (off by default);
-                      'adaptive' spreads by remaining weekly credit and load;
-                      'load' places each new session on the account that served
-                      the fewest requests in the last ten minutes
+                      'adaptive' concentrates them by remaining weekly credit
+                      and load (--scoring burndown|pressure; burndown, the
+                      default, ignores reset times); 'load' places each new
+                      session on the account that served the fewest requests
+                      in the last ten minutes
+  expiry [on|off]     Expiry-pressure routing: prefer accounts whose weekly quota
+                      is ample and resets soonest (off by default; --tolerance
+                      <ratio>, --reclaim-hours <hours>, --no-preempt)
   probe [off|secs]    Opt-in background quota refresh for idle accounts
                       (off by default; reads usage endpoint, spends no quota)
   warmup [off|secs]   Opt-in: keep idle accounts' 5h timers running by sending
