@@ -25,7 +25,7 @@ import { isLongLived } from './long-lived.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
 import { isSelfProxy } from './upstream-proxy.js';
 import { envVar } from './brand.js';
-import { accountCredit, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
+import { accountCredit, cycleBounds, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
 /** @typedef {import('./session-advice.js').SessionAdviceConfig} SessionAdviceConfig */
 
@@ -93,7 +93,19 @@ const MAX_RECENT_MODELS = 8;
 // discovered without a restart. Indexed by how many denials came in a row, as
 // the 401 hold below is: an organization that keeps refusing is asked hourly.
 const ENTITLEMENT_DENIAL_COOLDOWNS_SECONDS = [5 * 60, 15 * 60, 60 * 60];
-const BILLING_REJECTION_COOLDOWN_MS = 5 * 60_000;
+// A billing refusal on a key with no `credit` setting says nothing about when
+// money returns: the operator may top up in a minute or never. Indexed by how
+// many refusals came in a row, so a key that briefly ran dry is asked again
+// soon and one that stays dry is asked a few times a day, not every 5 minutes.
+const BILLING_REJECTION_COOLDOWNS_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000, 3 * 60 * 60_000];
+// A key with a `credit` setting that billing refuses has spent the cycle's
+// credit, which comes back only when the cycle renews, so it is held to the
+// cycle's end. Not in the first two days of a cycle, though: the renewal day is
+// counted from 00:00 UTC, while Anthropic renews "shortly after your plan
+// payment is processed", so a refusal then may be a renewal that has not
+// landed yet, and holding for it would cost the whole new cycle. The back-off
+// above applies instead.
+const CREDIT_RENEWAL_GRACE_MS = 2 * 24 * 60 * 60_000;
 // An account whose OWN routing proxy cannot be reached is no use until the
 // proxy answers again, and asking costs up to the 30s connect budget per
 // request when the proxy is black-holed rather than refusing. Short, because
@@ -810,7 +822,14 @@ function makeAccount(acct, index, listener = null) {
     // that is not an error resets it.
     credentialRejectedUntil: /** @type {number|null} */ (null),
     credentialRejections: 0,
+    // Upstream billing refused this account (see markBillingRejected).
+    // Ephemeral like the holds above: a restart forgets it, and the next
+    // request asks upstream again. `billingHold` says which kind it is ('credit'
+    // until the credit cycle renews, 'cooldown' for the back-off), and the count
+    // is of consecutive refusals, reset by a served completion.
     billingRejectedUntil: /** @type {number|null} */ (null),
+    billingHold: /** @type {'credit'|'cooldown'|null} */ (null),
+    billingRejections: 0,
     // Storm control (see admit/release): in-flight upstream requests and the
     // time this account last became the current one (starts a ramp window).
     inFlight: 0,
@@ -2061,29 +2080,66 @@ export class AccountManager {
     account.credentialRejections = 0;
   }
 
-  /** Temporarily exclude an account whose upstream billing refused a request.
-   * @param {number} index */
-  markBillingRejected(index) {
+  /**
+   * Exclude an account whose upstream billing refused a request. A key with a
+   * `credit` setting is held until its credit cycle renews (outside the grace
+   * period at the cycle's start, see CREDIT_RENEWAL_GRACE_MS); any other
+   * account backs off along BILLING_REJECTION_COOLDOWNS_MS. A refusal while a
+   * hold is live was sent before it (or pinned past it), so it neither
+   * lengthens the back-off nor logs again. Returns the hold's end.
+   * @param {number} index
+   * @param {number} [now]
+   * @returns {number|null}
+   */
+  markBillingRejected(index, now = Date.now()) {
     const account = this.accounts[index];
-    if (!account) return;
-    account.billingRejectedUntil = Date.now() + BILLING_REJECTION_COOLDOWN_MS;
-    console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": upstream billing refused usage; check billing or purchase credits. Retrying after five minutes.`);
+    if (!account) return null;
+    const live = account.billingRejectedUntil != null && account.billingRejectedUntil > now;
+    const name = safeLine(account.name, 64);
+    const cfg = account.creditConfig;
+    const cycle = cfg ? cycleBounds(cfg.anchorDay, now) : null;
+    if (cycle && now - cycle.start >= CREDIT_RENEWAL_GRACE_MS) {
+      const was = account.billingHold;
+      account.billingRejectedUntil = cycle.end;
+      account.billingHold = 'credit';
+      if (!live || was !== 'credit') {
+        console.error(`[TeamClaude] Account "${name}": upstream billing refused usage; its credit is spent until the cycle renews. Held until ${new Date(cycle.end).toISOString()} (re-enable the account to retry sooner).`);
+      }
+      return cycle.end;
+    }
+    if (!live) account.billingRejections = (account.billingRejections || 0) + 1;
+    const steps = BILLING_REJECTION_COOLDOWNS_MS;
+    const ms = steps[Math.min(Math.max(account.billingRejections, 1), steps.length) - 1];
+    account.billingRejectedUntil = Math.max(live ? (account.billingRejectedUntil ?? 0) : 0, now + ms);
+    account.billingHold = 'cooldown';
+    if (!live) {
+      const after = ms < 60 * 60_000 ? `${Math.round(ms / 60_000)} minutes` : `${Math.round(ms / (60 * 60_000))} hour${ms === 60 * 60_000 ? '' : 's'}`;
+      console.error(`[TeamClaude] Account "${name}": upstream billing refused usage; check billing or purchase credits. Retrying after ${after}.`);
+    }
+    return account.billingRejectedUntil;
   }
 
-  /** Allow an account to retry after billing has been repaired.
+  /** Allow an account to retry after billing has been repaired, and start
+   * the back-off over from its shortest step.
    * @param {number} index */
   clearBillingRejected(index) {
     const account = this.accounts[index];
-    if (account) account.billingRejectedUntil = null;
+    if (!account) return;
+    account.billingRejectedUntil = null;
+    account.billingHold = null;
+    account.billingRejections = 0;
   }
 
-  /** @param {number} index
+  /** Expiry is consumed lazily. The refusal count is kept: the next refusal
+   * after a hold lapses is the next one in a row.
+   * @param {number} index
    * @param {number} [now] */
   isBillingRejected(index, now = Date.now()) {
     const account = this.accounts[index];
     if (!account?.billingRejectedUntil) return false;
     if (account.billingRejectedUntil > now) return true;
     account.billingRejectedUntil = null;
+    account.billingHold = null;
     return false;
   }
 
@@ -8336,6 +8392,7 @@ export class AccountManager {
         billingRejectedUntil: a.billingRejectedUntil && a.billingRejectedUntil > Date.now()
           ? new Date(a.billingRejectedUntil).toISOString()
           : null,
+        billingHold: a.billingRejectedUntil && a.billingRejectedUntil > Date.now() ? a.billingHold : null,
         credentialRejectedUntil: a.credentialRejectedUntil && a.credentialRejectedUntil > Date.now()
           ? new Date(a.credentialRejectedUntil).toISOString()
           : null,
@@ -8362,13 +8419,22 @@ export class AccountManager {
   /**
    * Apply a reloaded credit setting. A different admin key drops what the old
    * one read, its error and its backoff, so the new key is read at once and a
-   * reading from another organization is never shown under it.
+   * reading from another organization is never shown under it. A changed
+   * amount or renewal day, or a removed setting, lifts a hold to the cycle's
+   * end (markBillingRejected): it was worked out from the setting the operator
+   * has just corrected. Any other reload leaves it: a reload also follows
+   * edits that have nothing to do with this key, and the credit is still spent.
    * @param {number} accountIndex
    * @param {import('./api-credit.js').CreditConfig|null} credit
    */
   setCreditConfig(accountIndex, credit) {
     const account = this.accounts[accountIndex];
     if (!account) return;
+    const old = account.creditConfig;
+    if (account.billingHold === 'credit'
+        && (!credit || credit.anchorDay !== old?.anchorDay || credit.amountMinor !== old?.amountMinor)) {
+      this.clearBillingRejected(accountIndex);
+    }
     const before = account.creditConfig?.adminKey ?? null;
     account.creditConfig = credit;
     if (!account.creditState) account.creditState = emptyCreditState();
