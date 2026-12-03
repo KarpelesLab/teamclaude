@@ -21,7 +21,7 @@ test('the usage route serves each window and refuses an unknown one', async () =
   const proxy = createProxyServer(new AccountManager(ACCT, 0.98), CONFIG, {}, null, null, null, { usageStore });
   const port = await listen(proxy);
   try {
-    for (const w of ['5h', '7d', '30d']) {
+    for (const w of ['5h', '24h', '7d', '30d']) {
       const res = await fetch(`http://127.0.0.1:${port}/teamclaude/usage?window=${w}`, {
         headers: { 'x-api-key': 'tc-test' },
       });

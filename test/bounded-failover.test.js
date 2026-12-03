@@ -241,6 +241,40 @@ test('a quota-rejection 429 still rotates as before', async () => {
   });
 });
 
+// The one-hop budget covers rate limits only; a quota rejection still rotates
+// (docs/routing.md: "A **quota rejection** (a 429 carrying
+// `...unified-*-status: rejected`) is durable exhaustion and rotates").
+test('a hop\'s destination that answers a quota rejection rotates on', async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    const token = tokenOf(req);
+    seen.push(token);
+    if (token === 't-a' || token === 't-b') {
+      res.writeHead(429, {
+        'retry-after': '1',
+        ...(token === 't-b' ? { 'anthropic-ratelimit-unified-5h-status': 'rejected' } : {}),
+        'content-type': 'application/json',
+      });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([...accounts(),
+    { name: 'c', type: 'oauth', accessToken: 't-c', refreshToken: 'r', expiresAt: Date.now() + HOUR },
+  ], 0.98, { refreshFn: async () => { throw new Error('no refresh'); } });
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` });
+  const proxyPort = await listen(proxy);
+  try {
+    const { status } = await post(proxyPort);
+    assert.equal(status, 200);
+    assert.deepEqual(seen, ['t-a', 't-b', 't-c']);
+  } finally { proxy.close(); upstream.close(); }
+});
+
 test('isPaused reports the rate-limit pause selection does not model', () => {
   const am = new AccountManager(accounts(), 0.98);
   assert.equal(am.isPaused(0), false);
