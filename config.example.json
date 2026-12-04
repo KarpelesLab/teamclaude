@@ -25,6 +25,7 @@
   "stripOverageHeaders": false,
   "synthesizeQuotaHeaders": false,
   "poolQuotaHeaders": false,
+  "streamFailover": { "hops": 1, "retries": 0, "retryDelaySeconds": 5 },
   "distributeSessions": false,
   "compactBeforeSwitch": false,
   "persistSessionAffinity": false,

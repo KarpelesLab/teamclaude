@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer, peekStreamFailure, STREAM_FAILURE_CODES } from '../src/server.js';
+import { createProxyServer, peekStreamFailure, resolveStreamFailover, STREAM_FAILURE_CODES } from '../src/server.js';
 import { gate } from '../test-helpers/gate.js';
 
 // Every failover in forwardRequest keys on the upstream status, and the
@@ -94,8 +94,8 @@ const claudeAccount = (name, port) => ({
 // 24 and later the test fails on its timeout and the file runs on, and a
 // finally after `fn` would never run, so the servers would keep the file from
 // exiting; Node 20 and 22 apply the timeout to the whole file as well and kill
-// it there.
-async function withFleet(t, names, handler, fn, { provider = 'codex' } = {}) {
+// it there. `config` is merged into the proxy's config, for a test of a setting.
+async function withFleet(t, names, handler, fn, { provider = 'codex', config = {} } = {}) {
   /** @type {string[]} */
   const seen = [];
   const upstream = http.createServer(async (req, res) => {
@@ -122,7 +122,7 @@ async function withFleet(t, names, handler, fn, { provider = 'codex' } = {}) {
   const endSession = am.endSession.bind(am);
   am.endSession = (key, ok) => { try { return endSession(key, ok); } finally { onEnd(); } };
   const ended = () => new Promise(resolve => { onEnd = () => resolve(undefined); });
-  const proxy = createProxyServer(am, { proxy: {} }, { onRequestEnd: () => onEnd() });
+  const proxy = createProxyServer(am, { proxy: {}, ...config }, { onRequestEnd: () => onEnd() });
   const proxyPort = await listen(proxy);
   t.after(() => { proxy.closeAllConnections(); proxy.close(); });
   await fn({ am, proxyPort, seen, ended });
@@ -226,6 +226,168 @@ test('a refusal every account shares is relayed after exactly one hop', async (t
     assert.equal(seen.length, 2, 'two attempts, not one per account');
     assert.equal(body, sse(CREATED, OVERLOADED, FAILED), "the second refusal is relayed byte for byte, not hidden");
   });
+});
+
+// ------------------------------------------------- the streamFailover setting
+
+// One hop is the default because a second refusal is usually the provider
+// talking. A provider short of capacity refuses a share of every account's
+// requests instead, and the third account may well answer. `hops` lets the
+// pool say how many siblings a refusal may spend.
+test('streamFailover.hops lets a refusal walk past a second refusing account', async (t) => {
+  await withFleet(t, ['one', 'two', 'three'], (acct, res, seen) => {
+    sseHead(res);
+    if (seen.length < 3) return res.end(sse(CREATED, OVERLOADED, FAILED));
+    res.end(sse(CREATED, IN_PROGRESS, DELTA, COMPLETED));
+  }, async ({ proxyPort, seen, ended }) => {
+    const { status, body } = await codexPost(proxyPort, ended);
+    assert.equal(status, 200);
+    assert.equal(seen.length, 3, 'two hops: both refusing accounts, then the third');
+    assert.equal(new Set(seen).size, 3, 'no account was asked twice');
+    assert.equal(body, sse(CREATED, IN_PROGRESS, DELTA, COMPLETED), "the client reads exactly the third account's stream");
+  }, { config: { streamFailover: { hops: 2 } } });
+});
+
+// The accounts bound the walk, whatever the number says: each is asked once,
+// and the last refusal is what the client reads.
+test('streamFailover.hops above the fleet size asks each account once and relays the last refusal', async (t) => {
+  await withFleet(t, ['one', 'two', 'three'], (acct, res) => {
+    sseHead(res);
+    res.end(sse(CREATED, OVERLOADED, FAILED));
+  }, async ({ proxyPort, seen, ended }) => {
+    const { status, body } = await codexPost(proxyPort, ended);
+    assert.equal(status, 200);
+    assert.equal(seen.length, 3, 'one attempt per account');
+    assert.equal(new Set(seen).size, 3, 'no account was asked twice');
+    assert.equal(body, sse(CREATED, OVERLOADED, FAILED), 'the last refusal is relayed byte for byte, not hidden');
+  }, { config: { streamFailover: { hops: 10 } } });
+});
+
+test('streamFailover.hops 0 relays a refusal from the first account', async (t) => {
+  await withFleet(t, ['one', 'two'], (acct, res) => {
+    sseHead(res);
+    res.end(sse(CREATED, OVERLOADED, FAILED));
+  }, async ({ proxyPort, seen, ended }) => {
+    const { body } = await codexPost(proxyPort, ended);
+    assert.equal(seen.length, 1, 'no sibling was spent');
+    assert.equal(body, sse(CREATED, OVERLOADED, FAILED));
+  }, { config: { streamFailover: { hops: 0 } } });
+});
+
+// A shortage refuses every account for a few seconds and then lets the same
+// request through. With `retries`, a pass that every account refused is
+// followed by a pause and another pass, and the client sees only the answer.
+test('streamFailover.retries goes around again after every account refused', async (t) => {
+  await withFleet(t, ['one', 'two'], (acct, res, seen) => {
+    sseHead(res);
+    if (seen.length < 3) return res.end(sse(CREATED, OVERLOADED, FAILED));
+    res.end(sse(CREATED, IN_PROGRESS, DELTA, COMPLETED));
+  }, async ({ proxyPort, seen, ended }) => {
+    const { status, body } = await codexPost(proxyPort, ended);
+    assert.equal(status, 200);
+    assert.equal(seen.length, 3, 'a pass of two refusals, then the retry');
+    assert.notEqual(seen[0], seen[1], 'the first pass asked both accounts');
+    assert.equal(body, sse(CREATED, IN_PROGRESS, DELTA, COMPLETED), 'the client reads exactly the stream that answered');
+    assert.doesNotMatch(body, /server_is_overloaded"\}/, 'no refusal reached the client');
+  }, { config: { streamFailover: { hops: 1, retries: 1, retryDelaySeconds: 0.02 } } });
+});
+
+// The retry starts with its hop budget whole, and `retries` bounds the loop:
+// (1 + hops) attempts a pass, (1 + retries) passes, then the last refusal.
+test('streamFailover.retries is bounded, and the last refusal is relayed', async (t) => {
+  await withFleet(t, ['one', 'two', 'three'], (acct, res) => {
+    sseHead(res);
+    res.end(sse(CREATED, OVERLOADED, FAILED));
+  }, async ({ proxyPort, seen, ended }) => {
+    const { status, body } = await codexPost(proxyPort, ended);
+    assert.equal(status, 200);
+    assert.equal(seen.length, 6, 'two attempts a pass, three passes');
+    for (let i = 0; i < seen.length; i += 2) assert.notEqual(seen[i], seen[i + 1], 'a pass never asks one account twice');
+    assert.equal(body, sse(CREATED, OVERLOADED, FAILED), 'the last refusal is relayed byte for byte, not hidden');
+  }, { config: { streamFailover: { hops: 1, retries: 2, retryDelaySeconds: 0.02 } } });
+});
+
+// With one account there is nowhere to hop, and the retry is still worth its
+// pause: the account that refused is the one that answers a moment later.
+test('streamFailover.retries retries a fleet of one on the same account', async (t) => {
+  await withFleet(t, ['one'], (acct, res, seen) => {
+    sseHead(res);
+    if (seen.length < 2) return res.end(sse(CREATED, OVERLOADED, FAILED));
+    res.end(sse(CREATED, IN_PROGRESS, DELTA, COMPLETED));
+  }, async ({ proxyPort, seen, ended }) => {
+    const { body } = await codexPost(proxyPort, ended);
+    assert.deepEqual(seen, ['one', 'one']);
+    assert.equal(body, sse(CREATED, IN_PROGRESS, DELTA, COMPLETED));
+  }, { config: { streamFailover: { retries: 1, retryDelaySeconds: 0.02 } } });
+});
+
+// A request fault is refused identically on every pass, and committed output
+// has no retry behind it: neither spends a retry.
+test('streamFailover.retries is not spent on a request fault or on a committed stream', async (t) => {
+  for (const events of [[CREATED, INVALID], [CREATED, DELTA, FAILED]]) {
+    await withFleet(t, ['one', 'two'], (acct, res) => {
+      sseHead(res);
+      res.end(sse(...events));
+    }, async ({ proxyPort, seen, ended }) => {
+      const { body } = await codexPost(proxyPort, ended);
+      assert.equal(seen.length, 1);
+      assert.equal(body, sse(...events));
+    }, { config: { streamFailover: { hops: 3, retries: 2, retryDelaySeconds: 0.02 } } });
+  }
+});
+
+// A pinned request is never moved, and never held either: the refusal reaches
+// the client as the pinned account sent it, with the setting at its widest.
+test('streamFailover never retries a pinned request', async (t) => {
+  await withFleet(t, ['one', 'two'], (acct, res) => {
+    sseHead(res);
+    res.end(sse(CREATED, OVERLOADED, FAILED));
+  }, async ({ proxyPort, seen }) => {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/tc-acct/${encodeURIComponent('codex:one')}/backend-api/codex/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'session-id': SID },
+      body: JSON.stringify({ model: MODEL, input: [], stream: true }),
+    });
+    const body = await res.text();
+    assert.deepEqual(seen, ['one'], 'only the pinned account is spent, once');
+    assert.equal(body, sse(CREATED, OVERLOADED, FAILED));
+  }, { config: { streamFailover: { hops: 3, retries: 2, retryDelaySeconds: 0.02 } } });
+});
+
+// A client that leaves during the pause is not retried for: the wait ends with
+// its request, and no further account is spent.
+test('a client that leaves during the retry pause spends no further account', async (t) => {
+  const aborter = new AbortController();
+  await withFleet(t, ['one', 'two'], (acct, res, seen) => {
+    sseHead(res);
+    res.end(sse(CREATED, OVERLOADED, FAILED));
+    // The second refusal is what starts the pause.
+    if (seen.length === 2) setTimeout(() => aborter.abort(), 50);
+  }, async ({ proxyPort, seen, ended }) => {
+    const done = ended();
+    await assert.rejects(fetch(`http://127.0.0.1:${proxyPort}/backend-api/codex/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'session-id': SID },
+      body: JSON.stringify({ model: MODEL, input: [], stream: true }),
+      signal: aborter.signal,
+    }), { name: 'AbortError' });
+    await done;
+    assert.equal(seen.length, 2, 'the pass that was refused, and nothing after the client left');
+  }, { config: { streamFailover: { hops: 1, retries: 3, retryDelaySeconds: 30 } } });
+});
+
+test('resolveStreamFailover keeps the default for anything it cannot read', () => {
+  const DEFAULT = { hops: 1, retries: 0, retryDelayMs: 5000 };
+  assert.deepEqual(resolveStreamFailover({}), DEFAULT);
+  assert.deepEqual(resolveStreamFailover({ streamFailover: true }), DEFAULT);
+  assert.deepEqual(resolveStreamFailover({ streamFailover: { hops: 3, retries: 2, retryDelaySeconds: 8 } }), { hops: 3, retries: 2, retryDelayMs: 8000 });
+  assert.deepEqual(resolveStreamFailover({ streamFailover: { hops: 0, retryDelaySeconds: 0 } }), { hops: 0, retries: 0, retryDelayMs: 0 });
+  // One field's slip leaves the others as written.
+  assert.deepEqual(resolveStreamFailover({ streamFailover: { hops: '3', retries: 1 } }), { hops: 1, retries: 1, retryDelayMs: 5000 });
+  assert.deepEqual(resolveStreamFailover({ streamFailover: { hops: 1.5, retries: -1, retryDelaySeconds: Infinity } }), DEFAULT);
+  // The loop and the pause are both capped.
+  assert.deepEqual(resolveStreamFailover({ streamFailover: { retries: 6, retryDelaySeconds: 61 } }), DEFAULT);
+  assert.deepEqual(resolveStreamFailover({ streamFailover: { retries: 5, retryDelaySeconds: 60 } }), { hops: 1, retries: 5, retryDelayMs: 60000 });
 });
 
 // (c) Order decides, not presence. A failure that follows a delta is a stream
