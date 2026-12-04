@@ -34,6 +34,33 @@ import { accountCredit, emptyCreditState, recordCreditUsage, rollCreditCycle, cr
 export { isFableModel, parseRequestModel, parseAdvisorModel } from './model.js';
 
 /**
+ * The `expiryRouting` config block as the router applies it. Enabling changes
+ * which accounts selection considers, so only a literal `true` turns it on and
+ * a hand-edited `"false"` reads as off. `tolerance` is not coerced, because an
+ * explicit 0 is a meaningful setting that clamps to 1, the strictest band.
+ * @param {unknown} cfg
+ * @returns {{ enabled: boolean, tolerance: number, preempt: boolean, reclaimHours: number, reclaimAcrossOrganizations: boolean }}
+ */
+export function resolveExpiryRouting(cfg) {
+  /** @type {Record<string, any>} */
+  const c = cfg && typeof cfg === 'object' ? cfg : {};
+  return {
+    enabled: c.enabled === true,
+    tolerance: typeof c.tolerance === 'number' && Number.isFinite(c.tolerance)
+      ? Math.max(1, c.tolerance)
+      : 1.5,
+    preempt: typeof c.preempt === 'boolean' ? c.preempt : true,
+    // The reclaim window (see _reclaimDestination). Read on every selection,
+    // so storing it is the whole of applying it. Anything but a positive
+    // finite number of hours is off.
+    reclaimHours: typeof c.reclaimHours === 'number' && Number.isFinite(c.reclaimHours) && c.reclaimHours > 0
+      ? c.reclaimHours
+      : 0,
+    reclaimAcrossOrganizations: c.reclaimAcrossOrganizations === true,
+  };
+}
+
+/**
  * Normalize the `distributeSessions` setting to a mode.
  *
  * The setting began as a boolean and stays one for the two behaviours it
@@ -995,13 +1022,15 @@ export class AccountManager {
     // Hands out stamps no other reading can equal (see _activityStamp).
     this._busyStamp = 0;
     this.concurrencyLearner = new ConcurrencyLearner(adaptive);
-    // adaptiveDistribution.scoring, fixed at construction like the rest of the
-    // block: 'pressure' scores a placement by expiry pressure (_placementPressure).
-    this.scoring = this.burnRateLearner.opts.scoring === 'pressure' ? 'pressure' : 'burndown';
-    // Read only under "pressure" (see _fiveHourFactor).
-    this.pressureFiveHour = this.burnRateLearner.opts.pressureFiveHour === true;
-    // Likewise (see _withoutFiveHourSoft).
-    this.fiveHourSoftMargin = this.burnRateLearner.opts.fiveHourSoftMargin;
+    // Read off the adaptive settings by _applyAdaptiveSettings, here and on
+    // every reload (setAdaptive); declared here for their types.
+    /** @type {'burndown'|'pressure'} */
+    this.scoring = 'burndown';
+    /** @type {boolean} */
+    this.pressureFiveHour = false;
+    /** @type {number} */
+    this.fiveHourSoftMargin = 0;
+    this._applyAdaptiveSettings();
     // The stored quota series behind the fleet forecast (#550). Empty until the
     // server loads its file (index.js) or samples accumulate; the manager only
     // samples into it and reads it, the file I/O lives with the caller.
@@ -4973,30 +5002,38 @@ export class AccountManager {
   }
 
   /**
-   * The config key is provisional: #176 proposes a `routingStrategy` enum for
-   * the adjacent drain-concentration problem, and a value such as `"expiry"` is
-   * a plausible home for this behaviour. Enabling changes which accounts
-   * selection considers, so only a literal `true` turns it on and a hand-edited
-   * `"false"` reads as off. `tolerance` is not coerced, because an explicit 0 is
-   * a meaningful setting that clamps to 1, the strictest band.
+   * The `adaptiveDistribution` block, already validated (validateAdaptiveConfig).
+   * Applied on every config reload: both learners take the new settings and
+   * keep what they have learned, so a change of `scoring` or of a learner
+   * setting does not start the fleet's estimates over.
+   * @param {object} [adaptive]
+   */
+  setAdaptive(adaptive) {
+    this.burnRateLearner.configure(adaptive);
+    this.concurrencyLearner.configure(adaptive);
+    this._applyAdaptiveSettings();
+    // The status readout's rows were scored with the old settings.
+    this._adaptiveStatsCache = null;
+  }
+
+  /** The fields the manager reads off the adaptive settings directly. */
+  _applyAdaptiveSettings() {
+    // adaptiveDistribution.scoring: 'pressure' scores a placement by expiry
+    // pressure (_placementPressure).
+    this.scoring = this.burnRateLearner.opts.scoring === 'pressure' ? 'pressure' : 'burndown';
+    // Read only under "pressure" (see _fiveHourFactor).
+    this.pressureFiveHour = this.burnRateLearner.opts.pressureFiveHour === true;
+    // Likewise (see _withoutFiveHourSoft).
+    this.fiveHourSoftMargin = this.burnRateLearner.opts.fiveHourSoftMargin;
+  }
+
+  /**
+   * Apply the `expiryRouting` block (see resolveExpiryRouting), at
+   * construction and on every config reload.
    */
   setExpiryRouting(cfg) {
-    const c = cfg || {};
     const wasWatching = !!(this.expiryRouting?.enabled && this.expiryRouting?.preempt);
-    this.expiryRouting = {
-      enabled: c.enabled === true,
-      tolerance: typeof c.tolerance === 'number' && Number.isFinite(c.tolerance)
-        ? Math.max(1, c.tolerance)
-        : 1.5,
-      preempt: typeof c.preempt === 'boolean' ? c.preempt : true,
-      // The reclaim window (see _reclaimDestination). Read on every selection,
-      // so storing it is the whole of applying it. Anything but a positive
-      // finite number of hours is off.
-      reclaimHours: typeof c.reclaimHours === 'number' && Number.isFinite(c.reclaimHours) && c.reclaimHours > 0
-        ? c.reclaimHours
-        : 0,
-      reclaimAcrossOrganizations: c.reclaimAcrossOrganizations === true,
-    };
+    this.expiryRouting = resolveExpiryRouting(cfg);
     // Nothing survives the knob being off: every observation is dropped when
     // preemption stops and none is written while it is off, so no mechanism
     // state outlives a disabled interval. Turning it back on takes a first
@@ -8261,7 +8298,9 @@ export class AccountManager {
       advisorEligibility: this.advisorEligibility,
       advisorNarrowing: this._advisorNarrowing ? { ...this._advisorNarrowing } : null,
       routes: this.getRoutes(),
-      sessions: { ...sessions, distribute: this.distributeSessions, mode: this.distributionMode, draining: this.drainingCount() },
+      // `scoring` is adaptiveDistribution.scoring as the router holds it, in
+      // every mode, so a reload's effect on it can be read here.
+      sessions: { ...sessions, distribute: this.distributeSessions, mode: this.distributionMode, scoring: this.scoring, draining: this.drainingCount() },
       // Operator session pins, so a session held on one account is never a
       // mystery. Session ids are shortened unless sessionDetail is on, as the
       // rest of the session readout withholds them.
