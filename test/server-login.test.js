@@ -25,17 +25,19 @@ const ROUTES = ['/teamclaude/login/start', '/teamclaude/login/finish', '/teamcla
 const LINK = 'https://claude.ai/oauth/authorize?state=s1';
 
 function stubLogin({ start, finish } = {}) {
-  const calls = { start: 0, finish: [], cancel: [] };
+  const calls = { start: 0, startOpts: [], finish: [], cancel: [] };
   const login = {
-    start: async () => { calls.start++; return start ? start() : { ok: true, id: 'id-1', url: LINK, expiresAt: 42 }; },
+    start: async (opts) => { calls.start++; calls.startOpts.push(opts); return start ? start() : { ok: true, id: 'id-1', url: LINK, expiresAt: 42 }; },
     finish: async (id, code) => { calls.finish.push([id, code]); return finish ? finish(id, code) : { ok: true, account: 'alice@example.com', action: 'added' }; },
     cancel: (id) => { calls.cancel.push(id); return { ok: true, cancelled: id === 'id-1' }; },
   };
   return { login, calls };
 }
 
-async function withServer(hooks, fn, config = CONFIG) {
-  const am = new AccountManager([{ name: 'bob@example.com', type: 'apikey', apiKey: 'k' }], 0.98);
+const BOB = { name: 'bob@example.com', type: 'apikey', apiKey: 'k' };
+
+async function withServer(hooks, fn, config = CONFIG, accounts = [BOB]) {
+  const am = new AccountManager(accounts, 0.98);
   const proxy = createProxyServer(am, config, hooks);
   const port = await listen(proxy);
   const logs = [];
@@ -74,6 +76,52 @@ test('start answers the link, the id and when the sign-in stops waiting', async 
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { ok: true, id: 'id-1', url: LINK, expiresAt: 42 });
     assert.equal(calls.start, 1);
+  });
+});
+
+// #797: start may name the account the sign-in is to renew.
+const WORK = { name: 'work', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3_600_000 };
+const CODEX = { name: 'cx', type: 'oauth', provider: 'codex', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3_600_000 };
+
+test('start without an account names none, and with a Claude account names it', async () => {
+  const { login, calls } = stubLogin();
+  await withServer({ dashboardLogin: login }, async (port) => {
+    assert.equal((await post(port, '/teamclaude/login/start')).status, 200);
+    const res = await post(port, '/teamclaude/login/start', { account: 'work' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, id: 'id-1', url: LINK, expiresAt: 42 });
+    assert.deepEqual(calls.startOpts, [{ account: null }, { account: 'work' }]);
+  }, CONFIG, [BOB, WORK, CODEX]);
+});
+
+test('start refuses an account it cannot renew before the hook', async () => {
+  const { login, calls } = stubLogin();
+  await withServer({ dashboardLogin: login }, async (port) => {
+    const expectError = async (body, status, error) => {
+      const res = await post(port, '/teamclaude/login/start', body);
+      assert.equal(res.status, status, JSON.stringify(body));
+      assert.deepEqual(await res.json(), { ok: false, error });
+    };
+    await expectError({ account: 'nobody' }, 404, 'no such account "nobody"');
+    // The name only: an email or a uuid that would pick an account elsewhere
+    // does not pick one here.
+    await expectError({ account: 'WORK' }, 404, 'no such account "WORK"');
+    await expectError({ account: 'bob@example.com' }, 400, '"bob@example.com" is not a Claude subscription account');
+    await expectError({ account: 'cx' }, 400, '"cx" is not a Claude subscription account');
+    await expectError({ account: '' }, 400, '"account" must be an account name');
+    await expectError({ account: 7 }, 400, '"account" must be an account name');
+    assert.equal(calls.start, 0);
+  }, CONFIG, [BOB, WORK, CODEX]);
+});
+
+test('a finish refused as another account answers 409 with the new link, and logs it', async () => {
+  const error = 'this sign-in is eve@example.com, not the account "work"; nothing was saved. Open the new link and sign in to "work"';
+  const { login } = stubLogin({ finish: async () => ({ ok: false, code: 'wrong-account', error, url: LINK, expiresAt: 43 }) });
+  await withServer({ dashboardLogin: login }, async (port, logs) => {
+    const res = await post(port, '/teamclaude/login/finish', { id: 'id-1', code: 'pasted-code' });
+    assert.equal(res.status, 409);
+    assert.deepEqual(await res.json(), { ok: false, error, url: LINK, expiresAt: 43 });
+    assert.deepEqual(logs, [`[TeamClaude] Dashboard sign-in refused: ${error}`]);
   });
 });
 
@@ -151,7 +199,7 @@ test('finish and cancel need an id, finish needs a code, and a bad body is refus
     await expectError('/teamclaude/login/finish', '{not json', 400, 'invalid request body');
     await expectError('/teamclaude/login/start', '{not json', 400, 'invalid request body');
     await expectError('/teamclaude/login/finish', JSON.stringify({ id: 'id-1', code: 'x'.repeat(70 * 1024) }), 413, 'request body too large');
-    assert.deepEqual(calls, { start: 0, finish: [], cancel: [] });
+    assert.deepEqual(calls, { start: 0, startOpts: [], finish: [], cancel: [] });
   });
 });
 
@@ -178,7 +226,7 @@ test('a client key is refused every login route, and status lists them as refuse
       assert.equal(res.status, 403, path);
       assert.deepEqual(await res.json(), { ok: false, error: 'a client key cannot add accounts' });
     }
-    assert.deepEqual(calls, { start: 0, finish: [], cancel: [] });
+    assert.deepEqual(calls, { start: 0, startOpts: [], finish: [], cancel: [] });
   });
   for (const path of ROUTES) assert.ok(callerView('ci').refused.includes(path), path);
   assert.deepEqual(callerView(null).refused, []);
@@ -192,7 +240,7 @@ test('a POST from a page on another origin is refused before the hook', async ()
       assert.equal(res.status, 403, path);
       assert.match((await res.json()).error, /cross-origin request refused/);
     }
-    assert.deepEqual(calls, { start: 0, finish: [], cancel: [] });
+    assert.deepEqual(calls, { start: 0, startOpts: [], finish: [], cancel: [] });
   });
 });
 
@@ -220,7 +268,7 @@ test('a key-less proxy serves the login routes to this machine only', async () =
       assert.equal(forwarded.status, 403, path);
       assert.match(forwarded.body.error, /the dashboard sign-in serves only this machine/);
     }
-    assert.deepEqual(calls, { start: 0, finish: [], cancel: [] });
+    assert.deepEqual(calls, { start: 0, startOpts: [], finish: [], cancel: [] });
     assert.equal((await send(port, '/teamclaude/login/start', local)).status, 200);
     assert.equal(calls.start, 1);
   }, keyless);
@@ -232,7 +280,7 @@ test('the routes answer under /teamrouter/ too', async () => {
     assert.equal((await post(port, '/teamrouter/login/start')).status, 200);
     assert.equal((await post(port, '/teamrouter/login/finish', { id: 'id-1', code: 'c' })).status, 200);
     assert.equal((await post(port, '/teamrouter/login/cancel', { id: 'id-1' })).status, 200);
-    assert.deepEqual(calls, { start: 1, finish: [['id-1', 'c']], cancel: ['id-1'] });
+    assert.deepEqual(calls, { start: 1, startOpts: [{ account: null }], finish: [['id-1', 'c']], cancel: ['id-1'] });
     const client = await post(port, '/teamrouter/login/start', {}, { 'x-api-key': CLIENT_KEY });
     assert.equal(client.status, 403);
   });

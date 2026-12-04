@@ -1,4 +1,5 @@
 import { performance } from 'node:perf_hooks';
+import { createHash } from 'node:crypto';
 import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
 import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
@@ -31,6 +32,33 @@ import { accountCredit, emptyCreditState, recordCreditUsage, rollCreditCycle, cr
 
 // Re-exported for callers that import these model helpers from here.
 export { isFableModel, parseRequestModel, parseAdvisorModel } from './model.js';
+
+/**
+ * The `expiryRouting` config block as the router applies it. Enabling changes
+ * which accounts selection considers, so only a literal `true` turns it on and
+ * a hand-edited `"false"` reads as off. `tolerance` is not coerced, because an
+ * explicit 0 is a meaningful setting that clamps to 1, the strictest band.
+ * @param {unknown} cfg
+ * @returns {{ enabled: boolean, tolerance: number, preempt: boolean, reclaimHours: number, reclaimAcrossOrganizations: boolean }}
+ */
+export function resolveExpiryRouting(cfg) {
+  /** @type {Record<string, any>} */
+  const c = cfg && typeof cfg === 'object' ? cfg : {};
+  return {
+    enabled: c.enabled === true,
+    tolerance: typeof c.tolerance === 'number' && Number.isFinite(c.tolerance)
+      ? Math.max(1, c.tolerance)
+      : 1.5,
+    preempt: typeof c.preempt === 'boolean' ? c.preempt : true,
+    // The reclaim window (see _reclaimDestination). Read on every selection,
+    // so storing it is the whole of applying it. Anything but a positive
+    // finite number of hours is off.
+    reclaimHours: typeof c.reclaimHours === 'number' && Number.isFinite(c.reclaimHours) && c.reclaimHours > 0
+      ? c.reclaimHours
+      : 0,
+    reclaimAcrossOrganizations: c.reclaimAcrossOrganizations === true,
+  };
+}
 
 /**
  * Normalize the `distributeSessions` setting to a mode.
@@ -174,6 +202,18 @@ export const DEFAULT_SWITCH_THRESHOLD = 0.98;
 // Quota fields that survive a restart: utilization levels and their reset
 // windows, learned passively from upstream responses. Transient/derived state
 // (probing, requalify, rateLimitedUntil) is intentionally excluded.
+// The 'error' codes that are about the token, not the account: a token upstream
+// rejected never works again, so the rejection outlives a restart for as long
+// as the account still holds that token. A refusal about the account itself
+// (account-refusal.js) is not kept: upstream can lift it, and a restart asks again.
+const PERSISTED_ERROR_CODES = new Set(['credential_rejected', 'refresh_rejected']);
+
+// Which tokens an account holds, as a digest: the state file names the
+// rejected token without holding it.
+function tokenFingerprint(/** @type {Record<string, any>} */ account) {
+  return createHash('sha256').update(`${account.credential ?? ''}\0${account.refreshToken ?? ''}`).digest('hex').slice(0, 32);
+}
+
 const PERSISTED_QUOTA_FIELDS = [
   'unified5h', 'unified7d', 'unified7dSonnet', 'unified7dFable',
   'unified5hReset', 'unified7dReset', 'unified7dSonnetReset', 'unified7dFableReset',
@@ -982,13 +1022,15 @@ export class AccountManager {
     // Hands out stamps no other reading can equal (see _activityStamp).
     this._busyStamp = 0;
     this.concurrencyLearner = new ConcurrencyLearner(adaptive);
-    // adaptiveDistribution.scoring, fixed at construction like the rest of the
-    // block: 'pressure' scores a placement by expiry pressure (_placementPressure).
-    this.scoring = this.burnRateLearner.opts.scoring === 'pressure' ? 'pressure' : 'burndown';
-    // Read only under "pressure" (see _fiveHourFactor).
-    this.pressureFiveHour = this.burnRateLearner.opts.pressureFiveHour === true;
-    // Likewise (see _withoutFiveHourSoft).
-    this.fiveHourSoftMargin = this.burnRateLearner.opts.fiveHourSoftMargin;
+    // Read off the adaptive settings by _applyAdaptiveSettings, here and on
+    // every reload (setAdaptive); declared here for their types.
+    /** @type {'burndown'|'pressure'} */
+    this.scoring = 'burndown';
+    /** @type {boolean} */
+    this.pressureFiveHour = false;
+    /** @type {number} */
+    this.fiveHourSoftMargin = 0;
+    this._applyAdaptiveSettings();
     // The stored quota series behind the fleet forecast (#550). Empty until the
     // server loads its file (index.js) or samples accumulate; the manager only
     // samples into it and reads it, the file I/O lives with the caller.
@@ -4960,30 +5002,38 @@ export class AccountManager {
   }
 
   /**
-   * The config key is provisional: #176 proposes a `routingStrategy` enum for
-   * the adjacent drain-concentration problem, and a value such as `"expiry"` is
-   * a plausible home for this behaviour. Enabling changes which accounts
-   * selection considers, so only a literal `true` turns it on and a hand-edited
-   * `"false"` reads as off. `tolerance` is not coerced, because an explicit 0 is
-   * a meaningful setting that clamps to 1, the strictest band.
+   * The `adaptiveDistribution` block, already validated (validateAdaptiveConfig).
+   * Applied on every config reload: both learners take the new settings and
+   * keep what they have learned, so a change of `scoring` or of a learner
+   * setting does not start the fleet's estimates over.
+   * @param {object} [adaptive]
+   */
+  setAdaptive(adaptive) {
+    this.burnRateLearner.configure(adaptive);
+    this.concurrencyLearner.configure(adaptive);
+    this._applyAdaptiveSettings();
+    // The status readout's rows were scored with the old settings.
+    this._adaptiveStatsCache = null;
+  }
+
+  /** The fields the manager reads off the adaptive settings directly. */
+  _applyAdaptiveSettings() {
+    // adaptiveDistribution.scoring: 'pressure' scores a placement by expiry
+    // pressure (_placementPressure).
+    this.scoring = this.burnRateLearner.opts.scoring === 'pressure' ? 'pressure' : 'burndown';
+    // Read only under "pressure" (see _fiveHourFactor).
+    this.pressureFiveHour = this.burnRateLearner.opts.pressureFiveHour === true;
+    // Likewise (see _withoutFiveHourSoft).
+    this.fiveHourSoftMargin = this.burnRateLearner.opts.fiveHourSoftMargin;
+  }
+
+  /**
+   * Apply the `expiryRouting` block (see resolveExpiryRouting), at
+   * construction and on every config reload.
    */
   setExpiryRouting(cfg) {
-    const c = cfg || {};
     const wasWatching = !!(this.expiryRouting?.enabled && this.expiryRouting?.preempt);
-    this.expiryRouting = {
-      enabled: c.enabled === true,
-      tolerance: typeof c.tolerance === 'number' && Number.isFinite(c.tolerance)
-        ? Math.max(1, c.tolerance)
-        : 1.5,
-      preempt: typeof c.preempt === 'boolean' ? c.preempt : true,
-      // The reclaim window (see _reclaimDestination). Read on every selection,
-      // so storing it is the whole of applying it. Anything but a positive
-      // finite number of hours is off.
-      reclaimHours: typeof c.reclaimHours === 'number' && Number.isFinite(c.reclaimHours) && c.reclaimHours > 0
-        ? c.reclaimHours
-        : 0,
-      reclaimAcrossOrganizations: c.reclaimAcrossOrganizations === true,
-    };
+    this.expiryRouting = resolveExpiryRouting(cfg);
     // Nothing survives the knob being off: every observation is dropped when
     // preemption stops and none is written while it is off, so no mechanism
     // state outlives a disabled interval. Turning it back on takes a first
@@ -8117,7 +8167,9 @@ export class AccountManager {
       // The local credit ledger (api-credit.js), only on an account with a
       // credit setting: a fleet without one writes the file it always wrote.
       const credit = exportCreditState(a);
-      return { id: a.id, accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(credit ? { credit } : {}) };
+      const rejected = a.status === 'error' && a.errorReason && PERSISTED_ERROR_CODES.has(a.errorReason.code)
+        ? { ...a.errorReason, token: tokenFingerprint(a) } : null;
+      return { id: a.id, accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(credit ? { credit } : {}), ...(rejected ? { rejected } : {}) };
     });
   }
 
@@ -8163,9 +8215,31 @@ export class AccountManager {
       this.outsideSpend.restore(account.index, match.outsideSpend);
       this.concurrencyLearner.restore(account.index, match.adaptive?.concCap);
       restoreCreditState(account, match.credit);
+      this._restoreRejection(account, match.rejected);
       // We already know this account's weekly window, so it isn't "probing".
       if (account.quota.unified7dReset != null) account.probing = false;
     }
+  }
+
+  /**
+   * Put an account back in 'error' over a token rejected in a previous run,
+   * if it still holds that token; a new login since then clears it.
+   * @param {Record<string, any>} account
+   * @param {unknown} saved
+   */
+  _restoreRejection(account, saved) {
+    const r = /** @type {Record<string, any>|null} */ (saved && typeof saved === 'object' ? saved : null);
+    if (!r || !PERSISTED_ERROR_CODES.has(r.code) || r.token !== tokenFingerprint(account)) return;
+    account.status = 'error';
+    account.errorReason = {
+      code: r.code,
+      detail: typeof r.detail === 'string' ? safeLine(r.detail, 300) : '',
+      since: Number.isFinite(r.since) ? r.since : Date.now(),
+      remedy: loginCommandFor(account),
+      link: null,
+    };
+    // As after the rejection itself: the dead refresh token is not sent again.
+    if (r.code === 'refresh_rejected' && account.refreshToken) account._deadRefreshToken = account.refreshToken;
   }
 
   /**
@@ -8224,7 +8298,9 @@ export class AccountManager {
       advisorEligibility: this.advisorEligibility,
       advisorNarrowing: this._advisorNarrowing ? { ...this._advisorNarrowing } : null,
       routes: this.getRoutes(),
-      sessions: { ...sessions, distribute: this.distributeSessions, mode: this.distributionMode, draining: this.drainingCount() },
+      // `scoring` is adaptiveDistribution.scoring as the router holds it, in
+      // every mode, so a reload's effect on it can be read here.
+      sessions: { ...sessions, distribute: this.distributeSessions, mode: this.distributionMode, scoring: this.scoring, draining: this.drainingCount() },
       // Operator session pins, so a session held on one account is never a
       // mystery. Session ids are shortened unless sessionDetail is on, as the
       // rest of the session readout withholds them.
