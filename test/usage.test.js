@@ -236,8 +236,8 @@ describe('recording', () => {
     assert.equal(store.errors.get('record'), 1);
     // the transaction was rolled back, so the connection is still usable
     store.stmts.insertUsage = store.db.prepare(`INSERT INTO usage
-      (ts, caller_id, model_id, account_id, tokens, input, cache_read, cache_write, output, status, cost_micro, capped)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      (ts, caller_id, model_id, account_id, tokens, input, cache_read, cache_write, output, status, cost_micro, capped, session_id, request_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     assert.equal(recordRequest(store, { ts: T0, caller: 'build-box', model: 'opus', account: 'acct-a', input: 1 }), true);
     assert.equal(raw(store, 'SELECT count(*) AS n FROM usage')[0].n, 1);
   });
