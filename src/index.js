@@ -146,6 +146,7 @@ import {
   setAccountEndsAt,
   setAccountPriority,
   renameAccount,
+  removeAccount,
 } from './config-ops.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -1018,6 +1019,14 @@ async function serverCommand() {
     /** @type {{ name: string, cordoned: boolean }|undefined} */
     let result;
     await atomicConfigUpdate((/** @type {any} */ diskConfig) => { result = setAccountCordoned(diskConfig, account, cordoned, spec); });
+    return result;
+  };
+  // POST /teamclaude/account-remove: drops the row from disk under the lock so
+  // the reload that follows removes it from the running fleet without a restart.
+  hooks.removeAccount = async (/** @type {string} */ account, /** @type {any} */ spec) => {
+    /** @type {{ name: string, removed: true }|undefined} */
+    let result;
+    await atomicConfigUpdate((/** @type {any} */ diskConfig) => { result = removeAccount(diskConfig, account, spec); });
     return result;
   };
 
