@@ -297,7 +297,7 @@ export function checkpoint(store) {
 
 /**
  * Drop rows past retention. Raw rows go at 90 days and rollup rows at 400, so
- * the rollup — the thing actually served for 7d and 30d — can be rebuilt from
+ * the rollup — the thing actually served for 24h, 7d and 30d — can be rebuilt from
  * nothing but itself after a bug in the aggregation.
  * @param {Store} store
  * @param {number} [at]
