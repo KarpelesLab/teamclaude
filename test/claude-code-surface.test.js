@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile, mkdir, chmod } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, symlink, writeFile, mkdir, chmod, utimes } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -183,6 +183,43 @@ test('the state file lives in a 0700 directory, one file per session, written be
     assert.equal(await readFile(join(root, 'victim'), 'utf8'), 'keep');
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('two hooks running the same turn at once announce it once', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-surface-lock-'));
+  try {
+    const id = '3f2a1b9c-0000-4000-8000-000000000002';
+    for (const reason of ['out-of-band', 'pinned-unavailable']) {
+      const advice = reason === 'out-of-band' ? adv(reason, { to: 'B' }) : adv(reason, { via: 'manual', account: 'P', to: 'B' });
+      const sid = `${id}-${reason}`;
+      const outputs = await Promise.all([stopHookTurn(dir, sid, advice), stopHookTurn(dir, sid, advice), stopHookTurn(dir, sid, advice)]);
+      assert.equal(outputs.filter(Boolean).length, 1, reason);
+      assert.equal(await stopHookTurn(dir, sid, advice), null, 'and not again on the next turn');
+    }
+    assert.deepEqual((await readdir(dir)).filter(f => f.endsWith('.lock')), [], 'no lock is left behind');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a held lock silences the turn, and a stale one is cleared', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-surface-lock-'));
+  await chmod(dir, 0o700);
+  try {
+    const id = '3f2a1b9c-0000-4000-8000-000000000003';
+    const lock = join(dir, `${id}.lock`);
+    await writeFile(lock, '');
+    assert.equal(await stopHookTurn(dir, id, adv('out-of-band', { to: 'B' })), null, 'another hook is answering this turn');
+    await stat(lock);
+    await assert.rejects(stat(join(dir, `${id}.json`)), { code: 'ENOENT' }, 'and its state is left to that hook');
+
+    const old = new Date(Date.now() - 60_000);
+    await utimes(lock, old, old);
+    assert.ok(await stopHookTurn(dir, id, adv('out-of-band', { to: 'B' })), 'a lock left by a hook that died does not silence it for good');
+    await assert.rejects(stat(lock), { code: 'ENOENT' });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

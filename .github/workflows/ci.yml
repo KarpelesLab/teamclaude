@@ -65,6 +65,23 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE"
           npm run typecheck:strict -- --base "$BASE"
 
+  # `teamclaude run` starts claude through cmd.exe on Windows; this runs the
+  # launch tests there, against a .cmd shim like the one npm installs.
+  windows:
+    name: windows launch
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Run launch tests
+        run: node --test --import ./test-helpers/isolate-env.js --test-timeout=120000 test/claude-code-launch.test.js
+
   nix:
     name: nix package
     runs-on: ubuntu-latest

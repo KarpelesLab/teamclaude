@@ -129,14 +129,22 @@ Two commands read the JSON Claude Code passes on stdin and answer from the runni
 - `teamclaude statusline`, for `statusLine`, prints one line: the session's account (`(pinned)` for a manual pin), each account's weekly usage, and the move the server advises, if any — `on a | a 90% · b 25% | move to b`, or `pinned account unavailable, move to b` when the session's requests are not forwarded to its pinned account ([`pinned-unavailable`](routing.md#session-move-advice)). Account names are printed on one line, control characters removed. Without the session's account it prints `session unknown | fleet 40% | a 90% · b 25%`; with no server, `teamclaude offline`. With `sessionAdvice` off it still shows the account and usage.
 - `teamclaude stop-hook`, for the `Stop` hook, prints a hook answer when the advice newly applies, and nothing otherwise or while `sessionAdvice` is off. An `out-of-band` move is announced once until the advice goes away; a change of destination alone is not announced again. A `pinned-unavailable` pin is announced once per pinned account, and again only after the pin has moved to another account that serves. Nothing is announced for `router-moves`, where the router moves the session itself. Suggested moves use the `teamclaude switch --session --to <account>` form, with the account as one shell word, single-quoted unless it is plain. The word is the name with control characters removed and runs of whitespace collapsed, so for a name that has either the printed command names the cleaned name, which matches no account unless one is called exactly that, and fails. The answer is `{"systemMessage": "…"}`; with `sessionAdvice.ask` on, an `out-of-band` move is `{"decision": "block", "reason": "…"}` instead, asking Claude to offer the user the move or `--stay`. A dead pin is never a `block`, since the turn Claude would continue goes to the same account.
 
-The session id is stdin's `session_id`; when the proxy does not know it, `$CLAUDE_CODE_SESSION_ID` is tried. Whether either equals the `x-claude-code-session-id` header the proxy keys sessions by is not established. Once it has something to remember for a session, the Stop hook keeps a file for it, `<session_id>.json` holding `{"outOfBand", "pinnedAnnounced"}`, in `teamclaude-advice/` under the OS temp directory, created mode `0700`; on POSIX systems a directory with other permissions or another owner is not used. Files are left for the OS's temp cleanup. Both commands read with the proxy key, so they need the shared `proxy.apiKey` or a key-exempt loopback caller, not a client key.
+The session id is stdin's `session_id`; when the proxy does not know it, `$CLAUDE_CODE_SESSION_ID` is tried. Whether either equals the `x-claude-code-session-id` header the proxy keys sessions by is not established. Once it has something to remember for a session, the Stop hook keeps a file for it, `<session_id>.json` holding `{"outOfBand", "pinnedAnnounced"}`, in `teamclaude-advice/` under the OS temp directory, created mode `0700`; on POSIX systems a directory with other permissions or another owner is not used. Files are left for the OS's temp cleanup. A turn is answered under `<session_id>.lock`, created exclusively in the same directory: a second Stop hook running the same turn finds it held and prints nothing, and a lock older than 10 seconds is taken as left by a hook that died and is cleared. Both commands read with the proxy key, so they need the shared `proxy.apiKey` or a key-exempt loopback caller, not a client key.
 
 ### Install the Claude Code surfaces
 
-The status line, the Stop hook and the `/switch` skill are assets of this repository and are not wired up by installing the package. They read the session advice, so the server must have `sessionAdvice` on.
+`teamclaude run` (and so the `claude` alias) wires all three up for the session it launches, with nothing written to Claude Code's settings files. `teamclaude run --no-surfaces` launches `claude` without them:
+
+- `--plugin-dir <package>/claude-code` loads the plugin there: the skill, as `/teamclaude:switch`, and the Stop hook, which runs `src/index.js stop-hook` of the same install with `node`. Plugin hooks add to the user's own.
+- `--settings '{"statusLine": …}'` sets the status line for that session only. When the settings files already configure one, teamclaude's runs as `statusline --chain`: it runs that command with the same stdin and prints its output, then its own line. The other fields of that `statusLine` (`padding`, `refreshInterval`) are kept. Nothing is added when the configured status line is already teamclaude's, or when the arguments for `claude` include `--settings`.
+- On Windows, where `run` starts `claude` through `cmd.exe`, the plugin path is passed in double quotes, and the settings go in a file, `teamclaude-run/settings-<hash>.json` under the temp directory, named by its content so concurrent runs share it. The status line command names `node` and `src/index.js` with `/` separators. Nothing is added for a path that holds `%`, which `cmd.exe` would expand.
+
+The settings files read are `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`), then `.claude/settings.json` and `.claude/settings.local.json` in the project directory, the last that sets `statusLine` winning. Managed settings outrank `--settings`, so a managed `statusLine` stays.
+
+The advice they show needs `sessionAdvice` on in the server (step 4 below). To wire them up for a `claude` launched without `teamclaude run`:
 
 1. Make `teamclaude` run this code: `npm link` in the clone, or `node <clone>/src/index.js` wherever the examples below say `teamclaude`.
-2. Link the skill. `claude-code/` is not in the npm package (`package.json` `files` lists only `src/`), so link it from a clone:
+2. Link the skill from the package or a clone:
 
    ```bash
    mkdir -p ~/.claude/skills
@@ -144,7 +152,7 @@ The status line, the Stop hook and the `/switch` skill are assets of this reposi
    ```
 
    The skill is `/switch`, or `/switch <account>` to move the session without being asked.
-3. Add the status line and the Stop hook to `~/.claude/settings.json`, merging with what is already there:
+3. Add the status line and the Stop hook to `~/.claude/settings.json`, merging with what is already there. A session started with `teamclaude run` then runs the Stop hook twice, once from here and once from the plugin; the per-session lock below lets only one of them answer a turn:
 
    ```json
    {
