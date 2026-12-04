@@ -23,11 +23,11 @@
 /** The docs sentences the rows cite: the line each starts on, and the
  * sentence whole. */
 const SENTENCES = /** @type {Record<string, [string, string]>} */ ({
-  billing: ['docs/routing.md:68', "An HTTP `400` with Anthropic's `invalid_request_error` message beginning `Your credit balance is too low to access the Anthropic API.`, or an HTTP `400` or `402` with a structured `billing_error`, excludes that account from automatic rotation for five minutes."],
-  retry: ['docs/routing.md:80', 'The next request after the cooldown retries the account.'],
-  denied: ['docs/routing.md:88', 'TeamClaude fails the current request over to another account and keeps the denied account out of automatic rotation for a cooldown shared by later requests.'],
-  expires: ['docs/routing.md:88', 'The cooldown expires on its own, so an organization policy change can recover without restarting the proxy, and it lengthens while the denials keep coming with no served request in between: 5 min, 15 min, then 1 h for every one after that.'],
-  flight: ['docs/routing.md:88', 'A `403` to a request sent before the last denial was recorded was already in flight then and does not count as another.'],
+  billing: ['docs/routing.md:68', "An HTTP `400` with Anthropic's `invalid_request_error` message beginning `Your credit balance is too low to access the Anthropic API.`, or an HTTP `400` or `402` with a structured `billing_error`, excludes that account from automatic rotation for a while."],
+  retry: ['docs/routing.md:88', '**Without one**, the hold lengthens while refusals keep coming with no completion served in between: 5 min, 15 min, 1 h, then 3 h for every one after that.'],
+  denied: ['docs/routing.md:116', 'TeamClaude fails the current request over to another account and keeps the denied account out of automatic rotation for a cooldown shared by later requests.'],
+  expires: ['docs/routing.md:116', 'The cooldown expires on its own, so an organization policy change can recover without restarting the proxy, and it lengthens while the denials keep coming with no served request in between: 5 min, 15 min, then 1 h for every one after that.'],
+  flight: ['docs/routing.md:116', 'A `403` to a request sent before the last denial was recorded was already in flight then and does not count as another.'],
   clears: ['docs/routing.md:90', 'The denial stays on the account past its cooldown, until it delivers a whole completion (`/v1/messages`) for a request sent after the last denial.'],
   refused: ['docs/routing.md:116', "On an OAuth account, any of these in a JSON `400` or a `403` puts the account in `error` with upstream's message (see [Why an account is in `error`](accounts.md#why-an-account-is-in-error)), and the request fails over."],
   error: ['docs/accounts.md:277', 'It also leaves rotation when upstream refuses the account itself ([account refusals](routing.md#account-refusals)).'],
@@ -35,9 +35,9 @@ const SENTENCES = /** @type {Record<string, [string, string]>} */ ({
   advisorCap: ['docs/routing.md:203', "An account's [`maxUsage`](quota.md#per-account-usage-caps) cap on the advisor's family is read in both modes: while another account can serve the request, selection and a failover hop stay off an account whose cap bars that family, since the advisor call would cross it."],
   stays: ['docs/routing.md:19', 'It stays on the current one and only rotates when that account nears `switchThreshold` (default `0.98`).'],
   dropped: ['docs/accounts.md:158', 'Account **removals** made on disk (`teamclaude remove` from another shell, or a hand edit) are applied by the same reload: a running account whose entry is gone from the file is dropped from the fleet, and the reload reports how many it added and how many it removed.'],
-  pinsDeleted: ['docs/routing.md:455', 'And a pin can simply **cease to exist**: removing an account deletes the pins that named it, [`teamclaude release`](usage.md#releasing-the-conversations-on-an-account) deletes the pins on one account on your say-so, and a conversation idle past the known window is forgotten along with all of them.'],
-  returns: ['docs/routing.md:463', 'Traffic that returns before the destination has served anything is preempted off the rolled account again as soon as anywhere better is available, because the stay was never confirmed.'],
-  roll: ['docs/routing.md:455', "With `preempt` on, a **pinned conversation** (and the sticky current account) is re-routed when its account's governing weekly window **rolls over** — the account just became both the freshest and the furthest-dated choice, so staying would burn the window that gained a full week while sooner-expiring quota goes unspent."],
+  pinsDeleted: ['docs/routing.md:466', 'And a pin can simply **cease to exist**: removing an account deletes the pins that named it, [`teamclaude release`](usage.md#releasing-the-conversations-on-an-account) deletes the pins on one account on your say-so, and a conversation idle past the known window is forgotten along with all of them.'],
+  returns: ['docs/routing.md:474', 'Traffic that returns before the destination has served anything is preempted off the rolled account again as soon as anywhere better is available, because the stay was never confirmed.'],
+  roll: ['docs/routing.md:466', "With `preempt` on, a **pinned conversation** (and the sticky current account) is re-routed when its account's governing weekly window **rolls over** — the account just became both the freshest and the furthest-dated choice, so staying would burn the window that gained a full week while sooner-expiring quota goes unspent."],
 });
 
 import { FABLE, H, MIN, OPUS } from './routing-model.js';
