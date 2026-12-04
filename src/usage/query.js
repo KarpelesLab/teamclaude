@@ -13,6 +13,7 @@ const HOUR_MS = 3_600_000;
 /** @type {Record<string, { hours: number, source: 'raw'|'hourly' }>} */
 export const WINDOWS = {
   '5h': { hours: 5, source: 'raw' },
+  '24h': { hours: 24, source: 'hourly' },
   '7d': { hours: 168, source: 'hourly' },
   '30d': { hours: 720, source: 'hourly' },
 };
