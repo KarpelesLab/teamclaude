@@ -3,8 +3,8 @@
 // removal renumbers. Every expected outcome comes from the docs sentence a row
 // cites, quoted whole in SENTENCES, or is marked inferred with the reason.
 // No test reads `expect`: the invariants judge most outcomes, and the test
-// checks that a path takes every row. No invariant judges quota-below,
-// quota-above, rcur-at or pcur-at.
+// checks that a path takes every row. No invariant judges quota-below or
+// quota-above.
 //
 // A row is `{ id, machine, state, event, shape, expect, docs, reachable }`.
 // `shape` holds the request fields the row depends on, or null. `docs` is the
@@ -16,8 +16,9 @@
 // the n-th denial in a row; `released<n>`, that cooldown over with the n
 // denials still counted; `error`, refused by upstream. A timed state's
 // deadline is probed by a request 1 ms before its end, at it and 1 ms after.
-// Removal states name a pointer, and its events say where the removed account
-// sits: at a lower index than the account the pointer names, at it, or higher.
+// Removal states name a pointer, or a request in flight, and its events say
+// where the removed account sits: at a lower index than the account the
+// pointer names or the request is on, at it, or higher.
 
 /** The docs sentences the rows cite: the line each starts on, and the
  * sentence whole. */
@@ -30,6 +31,7 @@ const SENTENCES = /** @type {Record<string, [string, string]>} */ ({
   clears: ['docs/routing.md:90', 'The denial stays on the account past its cooldown, until it delivers a whole completion (`/v1/messages`) for a request sent after the last denial.'],
   refused: ['docs/routing.md:116', "On an OAuth account, any of these in a JSON `400` or a `403` puts the account in `error` with upstream's message (see [Why an account is in `error`](accounts.md#why-an-account-is-in-error)), and the request fails over."],
   error: ['docs/accounts.md:277', 'It also leaves rotation when upstream refuses the account itself ([account refusals](routing.md#account-refusals)).'],
+  signIn: ['docs/accounts.md:277', 'Status reads `refused by upstream: <message> — once resolved, run: teamclaude login`: resolve it at the link, then sign in again to bring the account back.'],
   advisorCap: ['docs/routing.md:203', "An account's [`maxUsage`](quota.md#per-account-usage-caps) cap on the advisor's family is read in both modes: while another account can serve the request, selection and a failover hop stay off an account whose cap bars that family, since the advisor call would cross it."],
   stays: ['docs/routing.md:19', 'It stays on the current one and only rotates when that account nears `switchThreshold` (default `0.98`).'],
   dropped: ['docs/accounts.md:158', 'Account **removals** made on disk (`teamclaude remove` from another shell, or a hand edit) are applied by the same reload: a running account whose entry is gone from the file is dropped from the fleet, and the reload reports how many it added and how many it removed.'],
@@ -86,6 +88,7 @@ function holdRows() {
     out.push(row(`rel${n}-ok`, 'hold', `released${n}`, 'success', null, 'free: the next denial holds 5 min', SENTENCES.clears));
   }
   out.push(row('err-req', 'hold', 'error', 'request', null, 'kept out of rotation', SENTENCES.error));
+  out.push(row('err-login', 'hold', 'error', 'sign-in', null, 'free: back in rotation', SENTENCES.signIn));
   for (const [state, tag, stays] of /** @type {const} */ ([['free', 'free', 'stays free'], ['billed', 'bill', 'held to the same end'],
     ['denied1', 'den1', 'held to the same end'], ['released1', 'rel1', 'in rotation, its denials still counted'],
     ['released2', 'rel2', 'in rotation, its denials still counted'], ['released3', 'rel3', 'in rotation, its denials still counted'],
@@ -100,11 +103,12 @@ function holdRows() {
 function removalRows() {
   const out = [];
   const stays = (/** @type {string} */ what) => ({ inferred: `no docs line covers renumbering; the ${what} names the same account (U2)` });
+  const repicks = { inferred: 'no docs line covers renumbering; the route stays on its account (docs/routing.md#choosing-an-account), and as a pin on a removed account is dropped (PIN-release) so is the cursor, rather than handed to the account in its slot' };
   /** @type {Array<[string, string, string, Cite, Cite]>} */
   const pointers = [
     ['cursor', 'cursor', 'moves to an account still in the fleet', stays('cursor'), SENTENCES.dropped],
-    ['route-cursor', 'rcur', 'names no removed account', stays('route cursor'), SENTENCES.dropped],
-    ['provider-cursor', 'pcur', 'names no removed account', stays('provider cursor'), SENTENCES.dropped],
+    ['route-cursor', 'rcur', 'dropped, so the route picks again', stays('route cursor'), repicks],
+    ['provider-cursor', 'pcur', 'dropped, so the provider picks again', stays('provider cursor'), repicks],
     ['route-pin', 'rpin', 'cleared, not handed to the account in its slot',
       { inferred: 'no docs line covers renumbering; a TUI route pin (docs/routing.md#model-routes) stays on the account picked' },
       { inferred: 'a pin on an account dropped from the fleet (R1) pins nothing' }],
@@ -127,6 +131,8 @@ function removalRows() {
   const back = 'traffic that returns to the rolled account is moved off it again';
   out.push(row('held-at', 'removal', 'held-roll', 'remove-at', null, back, SENTENCES.returns));
   out.push(row('pheld-at', 'removal', 'pin-held-roll', 'remove-at', null, back, SENTENCES.returns));
+  out.push(row('flight-at', 'removal', 'in-flight', 'remove-at', null, 'the request ends, and its response settles no roll held on the account that takes its slot',
+    { inferred: 'no docs line covers a request in flight on a removed account; the account is dropped from the fleet (R1), and only what a destination serves confirms a stay there (docs/routing.md#expiry-pressure-routing), so the removed account\'s response confirms none on the account in its slot' }));
   return out;
 }
 
@@ -191,6 +197,8 @@ export function transitionPaths(start) {
   out.push(path('entitlement-end2', [acct('a', 50 * H)], [[MIN, ...ent], [e1, ...ent], [e1 + d2, 'request']]));
   out.push(path('entitlement-end3', [acct('a', 50 * H)], [[MIN, ...ent], [e1, ...ent], [e2, ...ent], [e2 + d3, 'request']]));
   out.push(path('error', [acct('a', 50 * H)], [[MIN, ...refuse('refused')], [2 * MIN, 'request'], [8 * MIN, 'request']]));
+  // A refused account is signed in again, and the next request can go to it.
+  out.push(path('error-sign-in', [acct('a', 50 * H)], [[MIN, ...refuse('refused')], [2 * MIN, 'request'], [3 * MIN, 'sign-in', { who: 'error' }], [4 * MIN, 'request']]));
   // `x` resets soonest and takes the advised request; `c`, next, is at its
   // Fable cap, so the failover goes to `e`. With `x` billed, `e`'s denial
   // fails over to `c`, the only account left.
@@ -233,6 +241,32 @@ export function transitionPaths(start) {
     [1000, 'fault', { kind: 'disable', id: 'a' }], [MIN, 'request', c0], [2 * MIN, 'request', c0], [3 * MIN, 'roll', { id: 'b' }],
     [4 * MIN, 'request', c0], [5 * MIN, 'request', c0], [6 * MIN, 'remove', { id: 'c' }], [7 * MIN, 'request', c0],
     [8 * MIN, 'fault', { kind: 'disable', id: 'a' }], [9 * MIN, 'request', c0],
+  ]));
+  // With `c` at its 5h cap and `b` disabled, c0 is placed on `a`; `a` takes
+  // no Fable, so c0's Fable request then goes to `c`. c0's next request is
+  // held on `a` until `a` is removed, and its end ages c0's pin on `c`, so c0
+  // still counts as load on `c` when c1 is placed. c2 and c3 come after c0's
+  // last request has left the active window.
+  out.push(path('removal-in-flight', [acct('a', 50 * H, { maxUsage: { unified7dFable: 0 } }), acct('b', 60 * H), acct('c', 70 * H, { maxUsage: { unified5h: 0.5 } })], [
+    [500, 'five', { id: 'c', u5h: 0.9 }], [1000, 'fault', { kind: 'disable', id: 'b' }], [MIN, 'request', c0],
+    [MIN + 1000, 'five', { id: 'c', u5h: 0.1 }], [2 * MIN, 'request', { ...c0, model: FABLE }], [2 * MIN + 30000, 'request', { ...c0, hold: true }],
+    [3 * MIN, 'remove', { id: 'a' }], [3 * MIN + 1000, 'fault', { kind: 'disable', id: 'b' }], [4 * MIN + 30000, 'request', { c: 'c1' }],
+    [5 * MIN, 'request', c0], [8 * MIN, 'request', { c: 'c2' }], [9 * MIN, 'request', { c: 'c3' }],
+  ]));
+  // c0 is placed on `a` while `c` is at its 5h cap and `b` disabled, and `a`
+  // is then cordoned. `b` rolls and the current account is preempted to `c`.
+  // c1's request, held on `c`, is the first selection to rest there, so c0's
+  // request, held on `a`, carries the stamp of that move, under which nothing
+  // has been served on `c`. Removing `a` answers c0's request and moves `c`
+  // into `a`'s slot. That answer is no serve by `c`, so traffic that returns
+  // to `b` while `c` is disabled is moved off it again once `c` is back
+  // (docs/routing.md#expiry-pressure-routing).
+  out.push(path('removal-in-flight-held', [acct('a', 40 * H), acct('c', 25 * H, { maxUsage: { unified5h: 0.5 } }), acct('b', 5 * H)], [
+    [500, 'five', { id: 'c', u5h: 0.9 }], [1000, 'fault', { kind: 'disable', id: 'b' }], [MIN, 'request', c0],
+    [MIN + 1000, 'fault', { kind: 'disable', id: 'b' }], [MIN + 2000, 'fault', { kind: 'cordon', id: 'a' }], [MIN + 3000, 'five', { id: 'c', u5h: 0.1 }],
+    [2 * MIN, 'untagged'], [3 * MIN, 'roll', { id: 'b' }], [4 * MIN, 'untagged'], [4 * MIN + 30000, 'request', { c: 'c1', hold: true }],
+    [5 * MIN, 'request', { ...c0, hold: true }], [6 * MIN, 'remove', { id: 'a' }], [7 * MIN, 'fault', { kind: 'disable', id: 'c' }],
+    [8 * MIN, 'untagged'], [9 * MIN, 'fault', { kind: 'disable', id: 'c' }], [10 * MIN, 'untagged'],
   ]));
   // `b` resets soonest and takes the traffic, so every pointer names it
   // before one account is removed below it, at it or above it. Its window

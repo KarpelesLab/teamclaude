@@ -164,6 +164,32 @@ export function validateAdaptiveConfig(raw) {
 }
 
 /**
+ * How far below the level already seen a reading may sit and still be the
+ * same level. One window has two sources: the utilization headers on every
+ * response and the usage probe, each a whole percent, and they round apart,
+ * so while both arrive the level reads 0.95, 0.96, 0.95, 0.96 for as long as
+ * the true value sits between the two. Read literally, each step down is a
+ * reset and each step up is a percent spent: an account that moved four
+ * percent in an hour is priced at ten. One percent is the whole disagreement;
+ * the half on top is for the float it arrives as. A real reset smaller than
+ * this is not seen until the window passes the old level again, which costs
+ * at most this much of one window.
+ */
+export const READING_JITTER = 0.015;
+
+/**
+ * The level a reading stands for, given the level last held: the reading
+ * itself, except a dip within READING_JITTER, which is the other source
+ * rounding the same level down and holds the level where it was.
+ * @param {number} held
+ * @param {number} reading
+ * @returns {number}
+ */
+export function settleReading(held, reading) {
+  return reading < held && held - reading <= READING_JITTER ? held : reading;
+}
+
+/**
  * Learns how quickly each account is consuming each weekly window. Plan size
  * is deliberately not inferred here: AccountManager reads the subscription
  * tier supplied by the OAuth profile and uses quota headers only for current
@@ -221,6 +247,9 @@ export class BurnRateLearner {
     };
     if (lastU == null || lastAt == null) return rebaseline(true);
 
+    // The other source rounding the same level down is not a reset (see
+    // READING_JITTER): the level holds, and the reading counts as a flat one.
+    utilization = settleReading(lastU, utilization);
     const deltaU = utilization - lastU;
     const elapsed = now - lastAt;
     // A DROP is a window reset; a long gap means the tokens and the move are

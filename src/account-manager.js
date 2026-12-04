@@ -216,9 +216,10 @@ const PERSISTED_QUOTA_FIELDS = [
   // until something next reads the usage endpoint — and the row that says so is the
   // only place an operator sees one at all.
   'resetCredits',
-  // Until when a Claude reset attempt on this account holds the whole Claude
-  // pool (claude-resets.js): a bare timestamp, so a restart minutes after a
-  // claim that may have landed does not spend a sibling's on top of it.
+  // Until when a Claude reset attempt holds the whole Claude pool
+  // (claude-resets.js): a bare timestamp, saved on every Claude account so a
+  // restart minutes after a claim that may have landed does not spend a
+  // sibling's on top of it, even when the claimed account was removed.
   'claudeResetHoldUntil',
   // Whether the last reading stated a 5-hour window at all (see
   // noteSessionWindow), on a Codex or a Claude subscription. A fact about the
@@ -4488,11 +4489,25 @@ export class AccountManager {
    * its cap. Null when every one is barred by something harder (a cap, a
    * rate-limit hold, a spent window, upstream's rejection, an error). The placement rules that
    * a pin does not ask (disabled, cordoned, routes) are not asked here either.
+   * Under `advisorEligibility: "prefer"` the advisor is a preference: when it
+   * bars every listed account, the list is read again by the main model alone.
    * @param {Record<string, any>[]} accounts
    * @param {string|null} [model]
    * @param {string|null} [advisorModel]
    */
   pinListChoice(accounts, model = null, advisorModel = null) {
+    const choice = this._pinListPass(accounts, model, advisorModel);
+    if (choice || !advisorModel || this.advisorEligibility !== 'prefer') return choice;
+    return this._pinListPass(accounts, model, null);
+  }
+
+  /**
+   * One reading of a pin's list for pinListChoice.
+   * @param {Record<string, any>[]} accounts
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   */
+  _pinListPass(accounts, model, advisorModel) {
     let past = null;
     for (const account of accounts) {
       const reason = this.unavailableReason(account, model, advisorModel, { named: true });

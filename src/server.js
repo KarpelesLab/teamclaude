@@ -49,6 +49,16 @@ export const HOP_BY_HOP_HEADERS = new Set([
   'host', 'connection', 'keep-alive', 'transfer-encoding',
   'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate',
 ]);
+
+// Headers added by a reverse proxy in front of teamclaude (Caddy, nginx,
+// Envoy, Tailscale Serve). They describe the inbound hop to this proxy and are
+// consumed here (e.g. isForwardedRequest); forwarding them upstream leaks the
+// operator's internal hostname and client/LAN IP to external providers and
+// undercuts per-account egress routing.
+/** @param {string} name */
+export function isProxyForwardedHeader(name) {
+  return name.startsWith('x-forwarded-') || name === 'x-real-ip' || name === 'forwarded' || name === 'via';
+}
 // Path prefix for the deprecated URL-based account pin (superseded by TC_ACCT).
 const PIN_PREFIX = '/tc-acct/';
 // Stand-in for a request built with no usage store (most tests, and any
@@ -1323,6 +1333,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // and an id, finish takes the code for that id, exchanges it and saves
       // the account, cancel ends the wait. The code, the tokens and the PKCE
       // verifier are never logged, and the verifier never leaves the process.
+      // start may name an `account`, by its name in the config, to sign that
+      // account in again: finish then saves onto it only, and answers 409
+      // with a new link for a sign-in that is another account or organization.
       if (req.method === 'POST' && (req.url === '/teamclaude/login/start'
         || req.url === '/teamclaude/login/finish' || req.url === '/teamclaude/login/cancel')) {
         /** @param {number} code @param {Record<string, any>} body */
@@ -1345,7 +1358,14 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           return;
         }
         if (req.url === '/teamclaude/login/start') {
-          const started = await login.start();
+          const name = body?.account;
+          if (name != null) {
+            if (typeof name !== 'string' || !name) { reply(400, { ok: false, error: '"account" must be an account name' }); return; }
+            const named = (accountManager.accounts || []).find((/** @type {Record<string, any>} */ a) => a.name === name);
+            if (!named) { reply(404, { ok: false, error: `no such account "${safeLine(name, 64)}"` }); return; }
+            if (named.type !== 'oauth' || providerOf(named) !== DEFAULT_PROVIDER) { reply(400, { ok: false, error: `"${safeLine(name, 64)}" is not a Claude subscription account` }); return; }
+          }
+          const started = await login.start({ account: name ?? null });
           // 409 for a start that a newer start overtook; anything else is the
           // sign-in failing to start at all.
           if (started.ok === false) { reply(started.code === 'replaced' ? 409 : 500, { ok: false, error: started.error }); return; }
@@ -1360,6 +1380,13 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           // 400 and 409 leave the sign-in waiting, so the caller may send
           // another paste. 404 and 502 mean it is over: there was none under
           // that id, or its code was spent on an exchange or a save that failed.
+          // A sign-in to the wrong account is a 409 that carries the new link
+          // its wait started again with.
+          if (done.code === 'wrong-account') {
+            console.log(`[TeamClaude] Dashboard sign-in refused: ${safeLine(done.error, 300)}`);
+            reply(409, { ok: false, error: done.error, url: done.url, expiresAt: done.expiresAt });
+            return;
+          }
           const status = { unknown: 404, unusable: 400, busy: 409, failed: 502 }[done.code];
           if (done.code === 'failed') console.error(`[TeamClaude] Dashboard sign-in failed: ${safeLine(done.error, 300)}`);
           reply(status, { ok: false, error: done.error });
@@ -2091,7 +2118,7 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
   for (const [key, value] of Object.entries(req.headers)) {
     const lk = key.toLowerCase();
     // Drop hop-by-hop + proxy-control headers; `host` is reset from the target.
-    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || lk === 'proxy-connection') continue;
+    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || isProxyForwardedHeader(lk) || lk === 'proxy-connection') continue;
     // x-api-key may authenticate to this proxy or to the destination API.
     // Consume our own keys, preserving unrelated application credentials. With
     // no usable key configured every value "resolves", so that case keeps it.
@@ -2171,8 +2198,22 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 // Trusted-device enrollment must use the same login as Remote Control. A
 // pooled token enrolls the device under a different account, so the bridge
 // rejects it even after the client signs in again (observed with CC 2.1.322).
+//
+// The privacy consents are the client login's as well. Claude Code asks on its
+// own, in the background, whether a checkup is due
+// (GET /v1/privacy-consents/checkup), and the 2.1.332 bundle also builds
+// POST /v1/privacy-consents/check and PUT /v1/privacy-consents: all of it is
+// about the person signed in to that client, not about whichever account
+// rotation picked. An inference-only token cannot ask either: a long-lived
+// one, asked directly, draws 401 `oauth_scope_insufficient` there. Through the
+// proxy that 401 took the account out of rotation as rejected, and the
+// failover did the same to the next one: one idle session emptied a pool of
+// three long-lived logins every six hours (#795). The scope-denial retry does
+// not see this refusal: it reads a 403 with `error.details.error_code`, and
+// this one is a 401 with `error.reason`.
 const CLIENT_CREDENTIAL_PATHS = [
   '/api/auth/trusted_devices/',
+  '/v1/privacy-consents/',
   '/v1/code/', '/api/oauth/', '/api/frame/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
 ];
 
@@ -3172,7 +3213,7 @@ function clientCredentialHeaders(reqHeaders, strip = null) {
   const headers = {};
   for (const [key, value] of Object.entries(reqHeaders)) {
     const lk = key.toLowerCase();
-    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || lk === 'accept-encoding') continue;
+    if (lk.startsWith(':') || HOP_BY_HOP_HEADERS.has(lk) || isProxyForwardedHeader(lk) || lk === 'accept-encoding') continue;
     // The client's identity on this path is its bearer; x-api-key is how it
     // authenticated to THIS proxy, so relaying it would hand the operator's
     // proxy key to upstream.
@@ -3351,7 +3392,7 @@ export function relayUpgrade(req, socket, head, upstream, sx, { client = null, c
     // `target`), h2 pseudo-headers, the proxy's own x-api-key (the client's
     // credential to us, not to upstream) and the usage-dimension headers in
     // `strip` (the operator's labels, as on the request paths) are dropped.
-    if (lk.startsWith(':') || lk === 'host' || lk === 'x-api-key') continue;
+    if (lk.startsWith(':') || lk === 'host' || lk === 'x-api-key' || isProxyForwardedHeader(lk)) continue;
     // The handshake's own names are exempt even when configured as a
     // dimension, so the handshake reaches upstream as the client sent it:
     // without connection or upgrade a Node upstream sees a plain request, not
@@ -4949,7 +4990,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // HTTP/2 pseudo-headers (:method, :path, :authority, :scheme) live in
     // req.headers on the h2 server path; fetch rejects `:`-prefixed names.
     if (lk.startsWith(':')) continue;
-    if (HOP_BY_HOP_HEADERS.has(lk)) continue;
+    if (HOP_BY_HOP_HEADERS.has(lk) || isProxyForwardedHeader(lk)) continue;
     // Both credential headers are dropped, not just the one the account will
     // set: applyAuthHeaders overwrites `authorization` only for bearer-token
     // accounts, so on an API-key account the CLIENT's own

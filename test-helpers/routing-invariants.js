@@ -358,8 +358,10 @@ export function catalog() {
       // removal's renumbering, so this holds the cursor, every route and
       // provider cursor, a route pin and every conversation's pin to the
       // account each named, wherever that account now sits. A pin on the
-      // removed account goes with it (PIN-release), and a cursor on it moves to
-      // an account still in the fleet.
+      // removed account goes with it (PIN-release), and so does a route or
+      // provider cursor on it, so the route picks again rather than taking the
+      // account that slid into its slot. The current account's cursor on it
+      // moves to an account still in the fleet.
       id: 'R3', doc: 'docs/routing.md:19, inferred',
       quote: 'It stays on the current one and only rotates when that account nears `switchThreshold` (default `0.98`).',
       holds: () => true,
@@ -372,7 +374,10 @@ export function catalog() {
         if (ctx.left && (ctx.cursorAfter == null || ctx.cursorAfter === ctx.removed)) return `${gone} left the cursor on ${ctx.cursorAfter}`;
         for (const [what, before, after] of [['route', ctx.routeCursors, ctx.routeCursorsAfter], ['provider', ctx.providerCursors, ctx.providerCursorsAfter]]) {
           for (const [k, id] of before) {
-            if (id === ctx.removed) continue;
+            if (id === ctx.removed) {
+              if (after.has(k)) return `${gone} handed the ${k} ${what} cursor on it to ${after.get(k)}`;
+              continue;
+            }
             const now = after.get(k) ?? null;
             if (now !== id) return `${gone} moved the ${k} ${what} cursor from ${id} to ${now}`;
           }
@@ -1066,13 +1071,24 @@ export function catalog() {
 }
 
 /** The accounts a hop could go to: neither the 429's nor rolled off, and
- * available for the request's model. @param {any} ctx */
+ * available for the request's model. An account whose cap bars the advisor's
+ * family is kept off while another of these serves the request, and always
+ * under "strict", where these must also serve the advisor if any account can
+ * (docs/routing.md#model-aware-routing). "prefer" goes by the request's model,
+ * as these all serve the advisor or the hop sets it aside. @param {any} ctx */
 function hopCandidates(ctx) {
-  const { fed, model, now } = ctx;
+  const { fed, model, now, adv, row } = ctx;
   const paused = (/** @type {string} */ id) => (ctx.pausedUntil.get(id) ?? -Infinity) > now;
-  const idle = [...fed.values()].filter((/** @type {any} */ a) => a.id !== ctx.from && !ctx.rolledOff.includes(a.id)
-    && unavailable(a, model, ctx.row.threshold) == null);
-  return { idle: /** @type {any[]} */ (idle), paused };
+  /** @type {any[]} */
+  let idle = [...fed.values()].filter((/** @type {any} */ a) => a.id !== ctx.from && !ctx.rolledOff.includes(a.id)
+    && unavailable(a, model, row.threshold) == null);
+  if (adv) {
+    const strict = advisorMode(row) === 'strict';
+    const capped = idle.filter(a => familyCapped(a, adv.advisor));
+    if (strict || capped.length < idle.length) idle = idle.filter(a => !capped.includes(a));
+    if (strict && adv.both.length) idle = idle.filter(a => servesAdvisor(a, adv.advisor, row.threshold));
+  }
+  return { idle, paused };
 }
 
 /** Whether a rolled pin's re-rank is the placement pick, which O29 and O28
