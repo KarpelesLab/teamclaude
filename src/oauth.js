@@ -478,14 +478,21 @@ export function normalizeProfile(data) {
  * or { error: 'reason' } on failure.
  * @param {string} accessToken
  * @param {import('./account-routing.js').RoutingProxy|null} [routing] - the account's own egress proxy
+ * @param {{ signal?: AbortSignal }} [opts]
+ * @returns {Promise<Record<string, any>>}
  */
-export async function fetchProfile(accessToken, routing = null) {
+export async function fetchProfile(accessToken, routing = null, { signal = undefined } = {}) {
   try {
     const res = await proxyFetch(PROFILE_URL, {
       headers: { 'Authorization': `Bearer ${accessToken}` },
       routing,
+      ...(signal ? { signal } : {}),
     });
     if (!res.ok) {
+      // Read Retry-After from headers before touching the body so an aborted
+      // stalled body still preserves upstream's backoff deadline.
+      const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'));
+      const retryAt = retryAfterMs !== undefined ? Date.now() + retryAfterMs : null;
       let detail = '';
       try {
         const body = await res.json();
@@ -498,7 +505,11 @@ export async function fetchProfile(accessToken, routing = null) {
       // reach the endpoint" (5xx, network), and parsing that back out of the
       // string would be fragile. What the status means is decided by the
       // caller (identity.js isTokenRejection); this only reports it.
-      return { error: `HTTP ${res.status}${detail ? ': ' + detail : ''}`, status: res.status };
+      return {
+        error: `HTTP ${res.status}${detail ? ': ' + detail : ''}`,
+        status: res.status,
+        retryAt,
+      };
     }
     const data = await res.json();
     return normalizeProfile(data);
