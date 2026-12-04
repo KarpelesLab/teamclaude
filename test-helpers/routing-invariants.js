@@ -393,11 +393,11 @@ export function catalog() {
         return true;
       },
     },
-    { id: 'H1', doc: 'docs/routing.md:68', quote: "An HTTP `400` with Anthropic's `invalid_request_error` message beginning `Your credit balance is too low to access the Anthropic API.`, or an HTTP `400` or `402` with a structured `billing_error`, excludes that account from automatic rotation for five minutes.", holds: () => true, check: keepsOff('billing') },
-    { id: 'H2', doc: 'docs/routing.md:88', quote: 'TeamClaude fails the current request over to another account and keeps the denied account out of automatic rotation for a cooldown shared by later requests.', holds: () => true, check: keepsOff('entitlement') },
+    { id: 'H1', doc: 'docs/routing.md:68', quote: "An HTTP `400` with Anthropic's `invalid_request_error` message beginning `Your credit balance is too low to access the Anthropic API.`, or an HTTP `400` or `402` with a structured `billing_error`, excludes that account from automatic rotation for a while.", holds: () => true, check: keepsOff('billing') },
+    { id: 'H2', doc: 'docs/routing.md:116', quote: 'TeamClaude fails the current request over to another account and keeps the denied account out of automatic rotation for a cooldown shared by later requests.', holds: () => true, check: keepsOff('entitlement') },
     { id: 'H3', doc: 'docs/routing.md:116', quote: "On an OAuth account, any of these in a JSON `400` or a `403` puts the account in `error` with upstream's message (see [Why an account is in `error`](accounts.md#why-an-account-is-in-error)), and the request fails over.", holds: () => true, check: keepsOff('error') },
-    { id: 'H4', doc: 'docs/routing.md:80', quote: 'The next request after the cooldown retries the account.', holds: () => true, check: returns('billing') },
-    { id: 'H5', doc: 'docs/routing.md:88', quote: 'The cooldown expires on its own, so an organization policy change can recover without restarting the proxy, and it lengthens while the denials keep coming with no served request in between: 5 min, 15 min, then 1 h for every one after that.', holds: () => true, check: returns('entitlement') },
+    { id: 'H4', doc: 'docs/routing.md:88', quote: '**Without one**, the hold lengthens while refusals keep coming with no completion served in between: 5 min, 15 min, 1 h, then 3 h for every one after that.', holds: () => true, check: returns('billing') },
+    { id: 'H5', doc: 'docs/routing.md:116', quote: 'The cooldown expires on its own, so an organization policy change can recover without restarting the proxy, and it lengthens while the denials keep coming with no served request in between: 5 min, 15 min, then 1 h for every one after that.', holds: () => true, check: returns('entitlement') },
     {
       id: 'U1', doc: 'docs/routing.md:21',
       quote: 'An account you have [cordoned](usage.md#cordoning-one-account) is never picked for new work, whatever its priority; a conversation already on it stays there.',

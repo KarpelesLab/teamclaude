@@ -2740,7 +2740,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         openEntry = null;   // this path owns the close below; the outer catch must not repeat it
         if (!hideActivity) {
           const proxyConfig = /** @type {any} */ (config).proxy;
-          recordRequest(usageStore, { caller: usageCallerLabel(limitClient, loopbackExempt(req.headers, req.socket?.remoteAddress, proxyConfig), proxyConfig), model, account: null, status: 403, capped: true });
+          recordRequest(usageStore, { caller: usageCallerLabel(limitClient, loopbackExempt(req.headers, req.socket?.remoteAddress, proxyConfig), proxyConfig), model, account: null, status: 403, capped: true, sessionId });
           hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: '(over weekly limit)', status: 403, model, effort, sessionId, client: limitClient });
         }
         return;
@@ -2813,7 +2813,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
-      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), usage };
+      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -2900,6 +2900,10 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
           // only a named key's spend is read back at start, so only it is stored:
           // a key may be named "(shared)" like the rows of unnamed traffic.
           costMicro: client ? costMicro : 0,
+          // Stored only with proxy.usageHistorySessions on (see recordRequest).
+          // No request id when the proxy answered the request itself.
+          sessionId,
+          requestId: settled.upstreamRequestId,
           ...ctx.usage,
         });
         if (!hideActivity) hooks.onRequestEnd?.(reqId, { callerRequestId: callerId, method: req.method, path: req.url, account: ctx.account, status: ctx.status, model: ctx.model, effort, sessionId, pinned: ctx.pinnedIndex != null, client, attempts: ctx.attempt || 0, cacheUsage: ctx.cacheUsage, errorType: ctx.errorType });
@@ -4546,6 +4550,7 @@ async function relayOnClientCredential(req, res, upstream, sx, route, ctx) {
       return;
     }
     ctx.status = upstreamRes.status;
+    ctx.upstreamRequestId = upstreamRes.headers.get('request-id');
     res.writeHead(upstreamRes.status, responseHeaders);
     res.end(held.buf);
   } catch (err) {
@@ -5169,7 +5174,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // The cache figures the activity line shows belong to the attempt that
     // answered, so an earlier attempt's (a stream that died after
     // message_start, then a hop) do not stand in for a later one's (#642).
+    // The upstream request id likewise.
     ctx.cacheUsage = null;
+    ctx.upstreamRequestId = null;
     // The same for the error type: the line names the answer it ends with.
     ctx.errorType = null;
     let upstreamRes;
@@ -5873,6 +5880,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     getLog()?.write(`\n\n=== RESPONSE ${upstreamRes.status} ===\n${formatHeaders(upstreamRes.headers)}`);
 
     ctx.status = upstreamRes.status;
+    // The upstream's id for the response the client is about to receive, for
+    // the usage row (proxy.usageHistorySessions). Set where the response is
+    // relayed and cleared at each attempt, so an attempt that was retried or
+    // hopped past does not leave its id behind.
+    ctx.upstreamRequestId = upstreamRes.headers.get('request-id');
     // A request-specific refusal is an answer, not a starving session.
     const deliveredStatus = nonRetryable429 || answeredStatus(upstreamRes.status);
 

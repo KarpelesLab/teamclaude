@@ -68,18 +68,46 @@ Rotating on a rate-limit 429 would just move the burst to the next account and t
 An HTTP `400` with Anthropic's `invalid_request_error` message beginning
 `Your credit balance is too low to access the Anthropic API.`, or an HTTP
 `400` or `402` with a structured `billing_error`, excludes that account from
-automatic rotation for five minutes. The request fails over immediately,
+automatic rotation for a while. The request fails over immediately,
 including to [subscription usage credits] when the existing fallback policy
 allows them. Other validation errors pass through unchanged. A request
 pinned to one account is not moved; one pinned to a
 [list of API-key accounts](#a-list-of-api-key-accounts) moves to the next one
 listed.
 
-Status reports the billing refusal separately from quota exhaustion and
-recommends checking billing or purchasing credits. If every eligible account
-is in this cooldown, the proxy returns `402 billing_error`. The next request
-after the cooldown retries the account. Re-enabling the account or replacing
-its API key also clears the cooldown.
+How long the account is held depends on whether it has a
+[`credit` setting](quota.md#prepaid-api-credit):
+
+- **With one**, the credit is spent and comes back only when the cycle
+  renews, so the account is held until the cycle's end (00:00 UTC on the
+  renewal day). A dry pool then reaches the redeemer or the `429` straight
+  away, instead of asking every spent key again every few minutes. In the
+  first two days of a cycle the hold is the back-off below instead, because
+  Anthropic renews the credit "shortly after your plan payment is processed",
+  not at midnight, and a refusal then may be a renewal that has not landed yet.
+- **Without one**, the hold lengthens while refusals keep coming with no
+  completion served in between: 5 min, 15 min, 1 h, then 3 h for every one
+  after that. A refusal that arrives while the account is already held (a
+  request sent before the hold, or a pinned one) does not lengthen it.
+
+A completion served by the account ends the hold and starts the back-off over.
+So does re-enabling it (the TUI toggle, the MCP `set_account_enabled` tool, or
+`teamclaude disable` then `teamclaude enable`, since `enable` on an account that
+is already enabled changes nothing), replacing its API key, or reloading a
+config whose `credit` amount or renewal day changed or that no longer has the
+setting. A reload that changes nothing else keeps it. Holds are not persisted:
+after a restart the next request asks upstream again, and a refusal sets the
+hold again.
+
+Nothing probes an API-key account with a message, so no probe can lift a hold
+early; the [credit report](quota.md#with-an-admin-api-key-the-organizations-cost-report-authoritative)
+keeps being read while it lasts. Status reports the billing refusal separately from quota exhaustion and
+says until when the account is held: `teamclaude status` prints `billing refused,
+retry in 15m` or `credit spent, held until 2026-12-02 00:00 UTC (in 20d4h)` on the
+account's status line, the TUI status column reads `bill 15m` or `bill 20d`, the
+dashboard card gives the date, and the status payload carries
+`billingRejectedUntil` (ISO 8601) and `billingHold` (`credit` or `cooldown`). If
+every eligible account is held, the proxy returns `402 billing_error`.
 
 [subscription usage credits]: quota.md#extra-usage-fallback
 
@@ -592,7 +620,7 @@ The rotation index is **not** accepted — it is array position, so deleting an 
 TC_ACCT=credit-one,credit-two,credit-three teamclaude run
 ```
 
-The session is pinned to the first. When upstream billing refuses the account a request is on (no API credit left, see [Billing refusals](#billing-refusals)), that request goes to the next account in the list, and later requests pass over a listed account for as long as its billing cooldown lasts. The refusal arrives before the model runs and before anything reaches the client, so the request runs once, on the account that takes it. A listed account serves while it is disabled, as a pinned one does, so accounts kept out of rotation can be spent this way and no other.
+The session is pinned to the first. When upstream billing refuses the account a request is on (no API credit left, see [Billing refusals](#billing-refusals)), that request goes to the next account in the list, and later requests pass over a listed account for as long as its billing hold lasts. The refusal arrives before the model runs and before anything reaches the client, so the request runs once, on the account that takes it. A listed account serves while it is disabled, as a pinned one does, so accounts kept out of rotation can be spent this way and no other.
 
 That is the only move. A rate limit, a `5xx`, a credential refusal or any other answer is handled as for a pin to one account; a response that has started reaching the client is never moved; and the list never moves a request to or from a subscription, whatever it names (a list headed by a subscription is [a list of subscriptions](#a-list-of-subscriptions)). A listed account at its usage cap, or of another provider, is passed over. When no listed account is left, the request ends as a pin to the last one tried does.
 
