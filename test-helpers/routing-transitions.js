@@ -23,11 +23,11 @@
 /** The docs sentences the rows cite: the line each starts on, and the
  * sentence whole. */
 const SENTENCES = /** @type {Record<string, [string, string]>} */ ({
-  billing: ['docs/routing.md:68', "An HTTP `400` with Anthropic's `invalid_request_error` message beginning `Your credit balance is too low to access the Anthropic API.`, or an HTTP `400` or `402` with a structured `billing_error`, excludes that account from automatic rotation for five minutes."],
-  retry: ['docs/routing.md:80', 'The next request after the cooldown retries the account.'],
-  denied: ['docs/routing.md:88', 'TeamClaude fails the current request over to another account and keeps the denied account out of automatic rotation for a cooldown shared by later requests.'],
-  expires: ['docs/routing.md:88', 'The cooldown expires on its own, so an organization policy change can recover without restarting the proxy, and it lengthens while the denials keep coming with no served request in between: 5 min, 15 min, then 1 h for every one after that.'],
-  flight: ['docs/routing.md:88', 'A `403` to a request sent before the last denial was recorded was already in flight then and does not count as another.'],
+  billing: ['docs/routing.md:68', "An HTTP `400` with Anthropic's `invalid_request_error` message beginning `Your credit balance is too low to access the Anthropic API.`, or an HTTP `400` or `402` with a structured `billing_error`, excludes that account from automatic rotation for a while."],
+  retry: ['docs/routing.md:88', '**Without one**, the hold lengthens while refusals keep coming with no completion served in between: 5 min, 15 min, 1 h, then 3 h for every one after that.'],
+  denied: ['docs/routing.md:116', 'TeamClaude fails the current request over to another account and keeps the denied account out of automatic rotation for a cooldown shared by later requests.'],
+  expires: ['docs/routing.md:116', 'The cooldown expires on its own, so an organization policy change can recover without restarting the proxy, and it lengthens while the denials keep coming with no served request in between: 5 min, 15 min, then 1 h for every one after that.'],
+  flight: ['docs/routing.md:116', 'A `403` to a request sent before the last denial was recorded was already in flight then and does not count as another.'],
   clears: ['docs/routing.md:90', 'The denial stays on the account past its cooldown, until it delivers a whole completion (`/v1/messages`) for a request sent after the last denial.'],
   refused: ['docs/routing.md:116', "On an OAuth account, any of these in a JSON `400` or a `403` puts the account in `error` with upstream's message (see [Why an account is in `error`](accounts.md#why-an-account-is-in-error)), and the request fails over."],
   error: ['docs/accounts.md:277', 'It also leaves rotation when upstream refuses the account itself ([account refusals](routing.md#account-refusals)).'],

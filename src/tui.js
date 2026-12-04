@@ -591,6 +591,21 @@ function formatReset(resetTs, now = Date.now()) {
   return rh > 0 ? `${days}d${rh}h` : `${days}d`;
 }
 
+/**
+ * Time until `untilTs` rounded up to one unit (`59m`, `23h`, `31d`), or '' once
+ * it has passed: short enough for a status column.
+ * @param {number|null|undefined} untilTs
+ * @param {number} [now]
+ */
+function coarseWait(untilTs, now = Date.now()) {
+  if (!untilTs || !Number.isFinite(untilTs)) return '';
+  const ms = untilTs - now;
+  if (ms <= 0) return '';
+  if (ms <= 60 * 60_000) return `${Math.ceil(ms / 60_000)}m`;
+  if (ms <= 24 * 60 * 60_000) return `${Math.ceil(ms / (60 * 60_000))}h`;
+  return `${Math.ceil(ms / (24 * 60 * 60_000))}d`;
+}
+
 // Rolling-window lengths for the Claude Max buckets, used to color a bar by
 // burn rate rather than raw fill (see barColor). The five-hour session bucket
 // and the seven-day weekly buckets (unified, Sonnet, Fable) reset on these.
@@ -3582,6 +3597,12 @@ export class TUI {
       const until = typeof a.entitlementDeniedUntil === 'string' ? Date.parse(a.entitlementDeniedUntil) : a.entitlementDeniedUntil;
       const left = formatReset(until);
       status = yellow(left ? `denied ${left}` : 'denied');
+    } else if (barred === 'billing') {
+      // `bill` and the wait in one unit, to fit the ten-wide column: a credit
+      // hold runs to the cycle's renewal, weeks out (markBillingRejected).
+      const until = typeof a.billingRejectedUntil === 'string' ? Date.parse(a.billingRejectedUntil) : a.billingRejectedUntil;
+      const left = coarseWait(until);
+      status = yellow(left ? `bill ${left}` : 'billing');
     } else if (typeof barred === 'string' && /capped$/.test(barred)) {
       status = yellow('capped');
     } else if (barred === 'cordoned') {
