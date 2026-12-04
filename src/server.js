@@ -197,6 +197,20 @@ export function isOAuthScopeInsufficient(body) {
   return upstreamErrorCode(body) === OAUTH_SCOPE_ERROR_CODE;
 }
 
+/** A 401 about the token's scopes, not the credential: "OAuth token lacks a
+ * scope this endpoint accepts". Upstream gives that one as `error.reason`,
+ * not in `error.details` (#795); the 403's `error.details.error_code` is
+ * accepted too, so either shape is read the same.
+ * @param {Uint8Array} body */
+export function isOAuthScope401(body) {
+  try {
+    const error = JSON.parse(Buffer.from(body).toString('utf8'))?.error;
+    return error?.reason === OAUTH_SCOPE_ERROR_CODE || error?.details?.error_code === OAUTH_SCOPE_ERROR_CODE;
+  } catch {
+    return false;
+  }
+}
+
 /** The account-level identity-verification hold: a 403 whose token is valid and
  * which names the portal the operator must visit. `null` for any other 403, so
  * the generic credential-refusal path keeps its wording.
@@ -5768,18 +5782,51 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // news — the forced refresh is suppressed for a short floor after a
     // successful one (the refresh-storm guard), so the retry may have gone out
     // on the same token — and a later request gets to try the refresh again.
+    //
+    // Except a scope 401 ("OAuth token lacks a scope this endpoint accepts",
+    // `error.reason: oauth_scope_insufficient`). It says the token cannot reach
+    // this endpoint, not that the token is dead: an inference-only long-lived
+    // token draws one on a client call such as /v1/privacy-consents/checkup,
+    // and the same call on every other such account draws the same answer.
+    // Taking each account out of rotation for it emptied the whole pool on one
+    // background request, every six hours (#795). So the account stays in
+    // rotation and the request does not walk the fleet. An unpinned GET goes
+    // out once more on the client's own credential, as a scope 403 does (see
+    // the 403 branch above); anything else gets the 401 as upstream sent it,
+    // since no other account would answer it differently.
+    //
+    // The body is read, bounded, for that check and so the log can say why
+    // upstream refused: without it a token benched here leaves nothing to tell
+    // a dead token from a refusal about something else.
     if (upstreamRes.status === 401 && !res.headersSent) {
-      await upstreamBody?.cancel();
-      if (account.type !== 'oauth' || !account.refreshToken) {
-        accountManager.markCredentialRejected(account.index, account.type !== 'oauth'
-          ? 'upstream rejected its API key (401)'
-          : 'upstream rejected its token (401) and it has no refresh token');
+      const responseBody = await readErrorBody(upstreamBody);
+      upstreamBody = null;
+      const upstreamMessage = responseBody != null ? upstreamErrorMessage(responseBody) : null;
+      const said = upstreamMessage ? ` (upstream: ${upstreamMessage})` : '';
+      if (account.type === 'oauth' && responseBody != null && isOAuthScope401(responseBody)) {
+        console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}" for ${safeLine(String(req.url || '').split('?')[0], 120)}: its token lacks a scope this endpoint accepts; the account stays in rotation${said}`);
+        if (!creditsRecheck && req.method === 'GET' && ctx.pinnedIndex == null
+            && providerOf(account) === DEFAULT_PROVIDER
+            && /^Bearer \S/i.test(String(req.headers.authorization || ''))) {
+          ctx.account = '(client credential)';
+          await relayOnClientCredential(req, res, upstream, sx, route, ctx);
+          return;
+        }
+        // Relayed below like any other answer, from the bytes already read.
+        const bytes = responseBody;
+        upstreamBody = new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } });
+      } else {
+        if (account.type !== 'oauth' || !account.refreshToken) {
+          accountManager.markCredentialRejected(account.index, account.type !== 'oauth'
+            ? 'upstream rejected its API key (401)'
+            : 'upstream rejected its token (401) and it has no refresh token');
+        }
+        recordRefusal(ctx, account, 401);
+        ctx.tried.add(account);
+        console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; ${creditsRecheck ? 'returning the pool retry-after' : 'failing over to another account'}${said}`);
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
-      recordRefusal(ctx, account, 401);
-      ctx.tried.add(account);
-      console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; ${creditsRecheck ? 'returning the pool retry-after' : 'failing over to another account'}`);
-      if (clientGone(res)) { ctx.abandoned = true; return; }
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
 
     // The ChatGPT backend answers a Codex Responses stream with no Content-Type
