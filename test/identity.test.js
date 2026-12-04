@@ -7,6 +7,7 @@ import {
   emailOf,
   matchAccounts,
   findUpsertTarget,
+  signInMatchesEntry,
   updateAccountEntry,
   distinctAccounts,
   canUpsertOAuthAccount,
@@ -355,4 +356,49 @@ test('a token write resolves the right row for one person in two orgs', async ()
   // The row the write should land on is the one whose id matches, not the first
   // identity match (which would be the personal row).
   assert.equal(rows.findIndex(r => r.id === acme.id), 1);
+});
+
+// #797: the dashboard's sign-in for a named account saves onto that entry only.
+test('signInMatchesEntry: the same account and org may renew the entry', () => {
+  const accounts = [
+    { name: 'home', type: 'oauth', accountUuid: 'p1', orgUuid: 'o1' },
+    { name: 'work', type: 'oauth', accountUuid: 'p1', orgUuid: 'o2' },
+  ];
+  assert.equal(signInMatchesEntry(accounts, 1, { name: 'a@x.com', type: 'oauth', accountUuid: 'p1', orgUuid: 'o2' }), true);
+  assert.equal(signInMatchesEntry(accounts, 0, { name: 'a@x.com', type: 'oauth', accountUuid: 'p1', orgUuid: 'o1' }), true);
+});
+
+test('signInMatchesEntry: another account, or the same person in another org, may not', () => {
+  const accounts = [{ name: 'work', type: 'oauth', accountUuid: 'p1', orgUuid: 'o1' }];
+  assert.equal(signInMatchesEntry(accounts, 0, { name: 'e@x.com', type: 'oauth', accountUuid: 'p2', orgUuid: 'o1' }), false);
+  assert.equal(signInMatchesEntry(accounts, 0, { name: 'a@x.com', type: 'oauth', accountUuid: 'p1', orgUuid: 'o9' }), false);
+});
+
+test('signInMatchesEntry: an identity another entry holds may not renew this one', () => {
+  const accounts = [
+    { name: 'legacy', type: 'oauth' },
+    { name: 'other', type: 'oauth', accountUuid: 'p2', orgUuid: 'o2' },
+  ];
+  assert.equal(signInMatchesEntry(accounts, 0, { name: 'e@x.com', type: 'oauth', accountUuid: 'p2', orgUuid: 'o2' }), false);
+});
+
+test('signInMatchesEntry: an entry that cannot be told apart takes the sign-in', () => {
+  // No uuid stored, and an org that cannot be compared (uuid against name).
+  const accounts = [
+    { name: 'legacy', type: 'oauth' },
+    { name: 'old-org', type: 'oauth', accountUuid: 'p3', orgName: 'Acme' },
+  ];
+  assert.equal(signInMatchesEntry(accounts, 0, { name: 'n@x.com', type: 'oauth', accountUuid: 'p9', orgUuid: 'o9' }), true);
+  assert.equal(signInMatchesEntry(accounts, 1, { name: 'm@x.com', type: 'oauth', accountUuid: 'p3', orgUuid: 'o3' }), true);
+});
+
+test('signInMatchesEntry: an API-key or Codex entry, or no entry, may not', () => {
+  const accounts = [
+    { name: 'key', type: 'apikey', apiKey: 'k' },
+    { name: 'cx', type: 'oauth', provider: 'codex', accountId: 'c1' },
+  ];
+  const incoming = { name: 'key', type: 'oauth', accountUuid: 'p1', orgUuid: 'o1' };
+  assert.equal(signInMatchesEntry(accounts, 0, incoming), false);
+  assert.equal(signInMatchesEntry(accounts, 1, incoming), false);
+  assert.equal(signInMatchesEntry(accounts, 2, incoming), false);
 });

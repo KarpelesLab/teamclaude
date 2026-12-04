@@ -1333,6 +1333,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // and an id, finish takes the code for that id, exchanges it and saves
       // the account, cancel ends the wait. The code, the tokens and the PKCE
       // verifier are never logged, and the verifier never leaves the process.
+      // start may name an `account`, by its name in the config, to sign that
+      // account in again: finish then saves onto it only, and answers 409
+      // with a new link for a sign-in that is another account or organization.
       if (req.method === 'POST' && (req.url === '/teamclaude/login/start'
         || req.url === '/teamclaude/login/finish' || req.url === '/teamclaude/login/cancel')) {
         /** @param {number} code @param {Record<string, any>} body */
@@ -1355,7 +1358,14 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           return;
         }
         if (req.url === '/teamclaude/login/start') {
-          const started = await login.start();
+          const name = body?.account;
+          if (name != null) {
+            if (typeof name !== 'string' || !name) { reply(400, { ok: false, error: '"account" must be an account name' }); return; }
+            const named = (accountManager.accounts || []).find((/** @type {Record<string, any>} */ a) => a.name === name);
+            if (!named) { reply(404, { ok: false, error: `no such account "${safeLine(name, 64)}"` }); return; }
+            if (named.type !== 'oauth' || providerOf(named) !== DEFAULT_PROVIDER) { reply(400, { ok: false, error: `"${safeLine(name, 64)}" is not a Claude subscription account` }); return; }
+          }
+          const started = await login.start({ account: name ?? null });
           // 409 for a start that a newer start overtook; anything else is the
           // sign-in failing to start at all.
           if (started.ok === false) { reply(started.code === 'replaced' ? 409 : 500, { ok: false, error: started.error }); return; }
@@ -1370,6 +1380,13 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           // 400 and 409 leave the sign-in waiting, so the caller may send
           // another paste. 404 and 502 mean it is over: there was none under
           // that id, or its code was spent on an exchange or a save that failed.
+          // A sign-in to the wrong account is a 409 that carries the new link
+          // its wait started again with.
+          if (done.code === 'wrong-account') {
+            console.log(`[TeamClaude] Dashboard sign-in refused: ${safeLine(done.error, 300)}`);
+            reply(409, { ok: false, error: done.error, url: done.url, expiresAt: done.expiresAt });
+            return;
+          }
           const status = { unknown: 404, unusable: 400, busy: 409, failed: 502 }[done.code];
           if (done.code === 'failed') console.error(`[TeamClaude] Dashboard sign-in failed: ${safeLine(done.error, 300)}`);
           reply(status, { ok: false, error: done.error });

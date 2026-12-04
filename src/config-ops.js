@@ -3,6 +3,7 @@ import { matchAccounts } from './identity.js';
 import { THRESHOLD_BUCKET_KEYS, WEEKLY_BUCKET_KEYS } from './model.js';
 import { createRollingWarmupSchedule, resolveWarmupSchedule } from './warmup-schedule.js';
 import { parseEndsAt } from './ends-at.js';
+import { SCORING_MODES, validateAdaptiveConfig } from './adaptive-distribution.js';
 
 /**
  * The rules behind the runtime-tunable settings, as changes to a config object.
@@ -214,6 +215,70 @@ export function setDistribution(config, mode) {
   // even, and rewriting it would be a read-modify-write for nothing.
   const changed = distributionMode(config.distributeSessions) !== mode;
   if (changed) config.distributeSessions = DISTRIBUTE_MODES[mode].value;
+  return changed;
+}
+
+/**
+ * How adaptive distribution scores a new conversation
+ * (`adaptiveDistribution.scoring`). The rest of the block is kept. The block
+ * already in the config is checked as the server checks it first, so a change
+ * here cannot leave one the server would refuse.
+ * @param {Config} config
+ * @param {unknown} scoring 'burndown' or 'pressure'
+ * @returns {boolean} whether the stored value changed
+ */
+export function setAdaptiveScoring(config, scoring) {
+  if (typeof scoring !== 'string' || !SCORING_MODES.includes(scoring)) {
+    throw new ConfigOpError(`Adaptive scoring is ${SCORING_MODES.join(' or ')}.`);
+  }
+  const current = config.adaptiveDistribution ?? {};
+  try {
+    validateAdaptiveConfig(current);
+  } catch (err) {
+    throw new ConfigOpError(`The adaptiveDistribution block in the config is not valid; fix it first: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // Compared as resolved modes: an absent key already means burndown.
+  if ((current.scoring ?? 'burndown') === scoring) return false;
+  config.adaptiveDistribution = { ...current, scoring };
+  return true;
+}
+
+/**
+ * Expiry-pressure routing (`expiryRouting`). Only the fields given are
+ * written; the others, `reclaimAcrossOrganizations` among them, are kept.
+ * @param {Config} config
+ * @param {{ enabled?: unknown, tolerance?: unknown, reclaimHours?: unknown, preempt?: unknown }} change
+ * @returns {boolean} whether the stored value changed
+ */
+export function setExpiryRouting(config, change) {
+  const current = config.expiryRouting;
+  const block = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+  /** @type {Record<string, unknown>} */
+  const next = { ...block };
+  if (change.enabled !== undefined) {
+    if (typeof change.enabled !== 'boolean') throw new ConfigOpError('Expiry routing is on or off.');
+    next.enabled = change.enabled;
+  }
+  if (change.tolerance !== undefined) {
+    const value = typeof change.tolerance === 'string' && change.tolerance.trim() !== '' ? Number(change.tolerance) : change.tolerance;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
+      throw new ConfigOpError('The expiry tolerance is a ratio of at least 1 (1 is strict highest-pressure-first).');
+    }
+    next.tolerance = value;
+  }
+  if (change.reclaimHours !== undefined) {
+    const value = typeof change.reclaimHours === 'string' && change.reclaimHours.trim() !== '' ? Number(change.reclaimHours) : change.reclaimHours;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      throw new ConfigOpError('The reclaim window is a number of hours, or 0 for off.');
+    }
+    next.reclaimHours = value;
+  }
+  if (change.preempt !== undefined) {
+    if (typeof change.preempt !== 'boolean') throw new ConfigOpError('Preemption is on or off.');
+    next.preempt = change.preempt;
+  }
+  const changed = JSON.stringify(next) !== JSON.stringify(current ?? {});
+  if (changed) config.expiryRouting = next;
   return changed;
 }
 

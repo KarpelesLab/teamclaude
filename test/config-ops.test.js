@@ -12,7 +12,9 @@ import {
   setBlockedModels,
   setBucketThresholds,
   setDefaultClientMode,
+  setAdaptiveScoring,
   setDistribution,
+  setExpiryRouting,
   setProbeSeconds,
   setThreshold,
   setWarmupSchedule,
@@ -310,5 +312,67 @@ test('renameAccount refuses a name that would reach another account, and changes
   refused(() => renameAccount(config, 'solo@x.com', '   '), /new account name/);
   refused(() => renameAccount(config, 'solo@x.com', 'S\n1'), /control characters/);
   refused(() => renameAccount(config, 'nobody@x.com', 'S1'), /no account matches/);
+  assert.deepEqual(config, before);
+});
+
+test('setAdaptiveScoring writes the scoring and keeps the rest of the block', () => {
+  const config = { adaptiveDistribution: { maxBurnBoost: 2 } };
+  assert.equal(setAdaptiveScoring(config, 'pressure'), true);
+  assert.deepEqual(config.adaptiveDistribution, { maxBurnBoost: 2, scoring: 'pressure' });
+  assert.equal(setAdaptiveScoring(config, 'pressure'), false, 'the same scoring again is no change');
+  assert.equal(setAdaptiveScoring(config, 'burndown'), true);
+  assert.deepEqual(config.adaptiveDistribution, { maxBurnBoost: 2, scoring: 'burndown' });
+});
+
+test('setAdaptiveScoring reads an absent scoring as burndown', () => {
+  /** @type {Record<string, any>} */
+  const config = {};
+  assert.equal(setAdaptiveScoring(config, 'burndown'), false);
+  assert.equal('adaptiveDistribution' in config, false, 'nothing is written for the default');
+  assert.equal(setAdaptiveScoring(config, 'pressure'), true);
+  assert.deepEqual(config.adaptiveDistribution, { scoring: 'pressure' });
+});
+
+test('setAdaptiveScoring refuses an unknown scoring, and a block the server would refuse', () => {
+  const config = { adaptiveDistribution: { maxBurnBoost: 2 } };
+  const before = JSON.parse(JSON.stringify(config));
+  refused(() => setAdaptiveScoring(config, 'soonest'), /burndown or pressure/);
+  refused(() => setAdaptiveScoring(config, undefined), /burndown or pressure/);
+  assert.deepEqual(config, before);
+  // The block already on disk is checked too, so the command cannot leave one
+  // the server will not start with.
+  const bad = { adaptiveDistribution: { maxBurnBoost: 0.5 } };
+  refused(() => setAdaptiveScoring(bad, 'pressure'), /maxBurnBoost/);
+  assert.deepEqual(bad.adaptiveDistribution, { maxBurnBoost: 0.5 });
+  const notObject = { adaptiveDistribution: 'pressure' };
+  refused(() => setAdaptiveScoring(notObject, 'pressure'), /must be an object/);
+  assert.equal(notObject.adaptiveDistribution, 'pressure');
+});
+
+test('setExpiryRouting writes the fields given and keeps the others', () => {
+  /** @type {Record<string, any>} */
+  const config = { expiryRouting: { enabled: false, reclaimAcrossOrganizations: true } };
+  assert.equal(setExpiryRouting(config, { enabled: true, tolerance: '3', reclaimHours: '24', preempt: false }), true);
+  assert.deepEqual(config.expiryRouting, {
+    enabled: true, reclaimAcrossOrganizations: true, tolerance: 3, reclaimHours: 24, preempt: false,
+  });
+  assert.equal(setExpiryRouting(config, { enabled: true }), false, 'the same setting again is no change');
+  assert.equal(setExpiryRouting(config, { enabled: false }), true);
+  assert.equal(config.expiryRouting.enabled, false);
+  assert.equal(config.expiryRouting.tolerance, 3, 'turning it off keeps the tuning');
+  assert.equal(setExpiryRouting(config, { reclaimHours: 0 }), true);
+  assert.equal(config.expiryRouting.reclaimHours, 0);
+});
+
+test('setExpiryRouting refuses values the router would not apply as given', () => {
+  const config = { expiryRouting: { enabled: true, tolerance: 2 } };
+  const before = JSON.parse(JSON.stringify(config));
+  refused(() => setExpiryRouting(config, { tolerance: '0.5' }), /at least 1/);
+  refused(() => setExpiryRouting(config, { tolerance: 'wide' }), /at least 1/);
+  refused(() => setExpiryRouting(config, { tolerance: '' }), /at least 1/);
+  refused(() => setExpiryRouting(config, { reclaimHours: '-1' }), /number of hours/);
+  refused(() => setExpiryRouting(config, { reclaimHours: 'soon' }), /number of hours/);
+  refused(() => setExpiryRouting(config, { enabled: 'yes' }), /on or off/);
+  refused(() => setExpiryRouting(config, { preempt: 'no' }), /on or off/);
   assert.deepEqual(config, before);
 });
