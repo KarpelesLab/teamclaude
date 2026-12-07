@@ -203,6 +203,24 @@ test('two hooks running the same turn at once announce it once', async () => {
   }
 });
 
+test('hooks clearing the same stale lock at once still announce the turn once', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-surface-lock-'));
+  await chmod(dir, 0o700);
+  try {
+    const id = '3f2a1b9c-0000-4000-8000-000000000004';
+    const lock = join(dir, `${id}.lock`);
+    await writeFile(lock, '');
+    const old = new Date(Date.now() - 60_000);
+    await utimes(lock, old, old);
+    const advice = adv('out-of-band', { to: 'B' });
+    const outputs = await Promise.all(Array.from({ length: 4 }, () => stopHookTurn(dir, id, advice)));
+    assert.equal(outputs.filter(Boolean).length, 1);
+    assert.deepEqual((await readdir(dir)).filter(f => f.includes('.lock')), [], 'no lock or set-aside lock is left behind');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a held lock silences the turn, and a stale one is cleared', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tc-surface-lock-'));
   await chmod(dir, 0o700);

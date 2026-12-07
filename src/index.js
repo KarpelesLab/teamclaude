@@ -2429,7 +2429,7 @@ async function chainedStatusLine(stdinText, input) {
     child.stdin.on('error', () => {});
     child.stdin.end(stdinText);
     child.once('error', () => { out = ''; finish(); });
-    child.once('close', finish);
+    child.once('close', code => { if (code !== 0) out = ''; finish(); });
   });
 }
 

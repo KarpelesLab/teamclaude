@@ -2,7 +2,7 @@
 // under a private temp directory, so a notice fires once per transition
 // rather than on every turn. Files are left for the OS's temp cleanup.
 
-import { lstat, mkdir, open, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SESSION_ID_SHAPE } from './server.js';
@@ -19,7 +19,8 @@ const STALE_LOCK_MS = 10_000;
 
 /**
  * Take the session's lock: true when taken, false when another hook holds it.
- * A stale lock is cleared and taken once more.
+ * A stale lock is moved aside and taken once more; a hook that finds the lock
+ * it moved is not the stale one it saw puts it back and yields.
  * @param {string} lock
  */
 async function takeLock(lock) {
@@ -29,9 +30,18 @@ async function takeLock(lock) {
       return true;
     } catch (/** @type {any} */ err) {
       if (err?.code !== 'EEXIST') throw err;
-      const age = Date.now() - (await stat(lock).catch(() => ({ mtimeMs: 0 }))).mtimeMs;
-      if (age < STALE_LOCK_MS) return false;
-      await unlink(lock).catch(() => {});
+      const seen = await stat(lock).catch(() => null);
+      if (seen && Date.now() - seen.mtimeMs < STALE_LOCK_MS) return false;
+      if (!seen) continue;
+      // rename moves one inode once, so of two hooks clearing the same stale lock only one moves it.
+      const aside = `${lock}.${process.pid}.${Math.random().toString(36).slice(2)}.stale`;
+      if (!await rename(lock, aside).then(() => true, () => false)) return false;
+      const moved = await stat(aside).catch(() => null);
+      if (moved && moved.ino !== seen.ino) {
+        await rename(aside, lock).catch(() => {});
+        return false;
+      }
+      await unlink(aside).catch(() => {});
     }
   }
   return false;

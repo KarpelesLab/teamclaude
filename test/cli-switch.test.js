@@ -414,6 +414,9 @@ test('statusline --chain prints the configured status line first, fed the same s
     await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'exit 3' } }));
     const failing = await runCli(configPath, ['statusline', '--chain'], env, input);
     assert.deepEqual([failing.code, failing.stdout], [0, 'teamclaude offline\n'], 'a failing status line adds nothing');
+    await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: `${JSON.stringify(process.execPath)} -e "console.log('half');process.exit(2)"` } }));
+    const printedThenFailed = await runCli(configPath, ['statusline', '--chain'], env, input);
+    assert.equal(printedThenFailed.stdout, 'teamclaude offline\n', 'a status line that prints and then fails adds nothing');
     const wrapper = `${JSON.stringify(process.execPath)} -e "console.log('omc hud');console.log('teamclaude offline')"`;
     await writeFile(join(dir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: wrapper } }));
     const wrapped = await runCli(configPath, ['statusline', '--chain'], env, input);
