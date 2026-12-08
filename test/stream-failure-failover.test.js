@@ -64,6 +64,9 @@ const COMPLETED = { type: 'response.completed', sequence_number: 3, response: { 
 // `response.failed` that follows it.
 const OVERLOADED = { type: 'error', sequence_number: 2, error: { code: 'server_is_overloaded', message: 'Selected model is at capacity. Please try a different model.' } };
 const FAILED = { type: 'response.failed', sequence_number: 3, response: { id: 'resp_1', object: 'response', status: 'failed', error: { code: 'server_is_overloaded', message: 'Selected model is at capacity. Please try a different model.' }, usage: null } };
+// What the ChatGPT backend sends ahead of a refusal since late 2026: moderation
+// metadata, no output. On a stream that answers, it follows the first delta.
+const METADATA = { type: 'response.metadata', sequence_number: 2, response_id: 'resp_1', metadata: { openai_chatgpt_moderation_metadata: { prompt: {}, generation: {}, tool_call: {}, tool_response: {} } } };
 // A refusal that is about the request: every account would say the same.
 const INVALID = { type: 'response.failed', sequence_number: 2, response: { id: 'resp_1', object: 'response', status: 'failed', error: { code: 'invalid_prompt', message: 'Invalid prompt: your prompt was flagged.' }, usage: null } };
 
@@ -180,6 +183,38 @@ test('a refusal reported inside a 200 stream hops once to a sibling', async (t) 
     assert.notEqual(seen[0], seen[1], 'the hop went to a sibling, not back to the same account');
     assert.equal(body, sse(CREATED, IN_PROGRESS, DELTA, COMPLETED), "the client reads exactly the sibling's stream");
     assert.doesNotMatch(body, /server_is_overloaded"\}/, 'the refusal never reached the client');
+  });
+});
+
+// The refusal as the backend sends it now: `response.metadata` sits between
+// `response.in_progress` and the `error`. It carries no output, so it must not
+// decide the peek, or the refusal behind it is relayed as an answer.
+test('a refusal that follows response.metadata still hops to a sibling', async (t) => {
+  await withFleet(t, ['one', 'two', 'three'], (acct, res, seen) => {
+    sseHead(res);
+    if (acct === seen[0]) return res.end(sse(CREATED, IN_PROGRESS, METADATA, OVERLOADED, FAILED));
+    res.end(sse(CREATED, IN_PROGRESS, DELTA, METADATA, COMPLETED));
+  }, async ({ proxyPort, seen, ended }) => {
+    const { status, body } = await codexPost(proxyPort, ended);
+    assert.equal(status, 200);
+    assert.equal(seen.length, 2, 'one hop: the refusing account and one sibling');
+    assert.notEqual(seen[0], seen[1], 'the hop went to a sibling, not back to the same account');
+    assert.equal(body, sse(CREATED, IN_PROGRESS, DELTA, METADATA, COMPLETED), "the client reads exactly the sibling's stream");
+    assert.doesNotMatch(body, /server_is_overloaded"\}/, 'the refusal never reached the client');
+  });
+});
+
+// The same event ahead of real output decides nothing either way: the delta
+// behind it does, and the stream is relayed whole on the account that sent it.
+test('response.metadata ahead of output is relayed untouched, on one account', async (t) => {
+  await withFleet(t, ['one', 'two'], (_acct, res) => {
+    sseHead(res);
+    res.end(sse(CREATED, IN_PROGRESS, METADATA, DELTA, COMPLETED));
+  }, async ({ proxyPort, seen, ended }) => {
+    const { status, body } = await codexPost(proxyPort, ended);
+    assert.equal(status, 200);
+    assert.equal(seen.length, 1, 'a stream that answers spent no sibling');
+    assert.equal(body, sse(CREATED, IN_PROGRESS, METADATA, DELTA, COMPLETED), 'the bytes held by the peek were replayed in order');
   });
 });
 

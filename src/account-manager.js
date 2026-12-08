@@ -4190,7 +4190,9 @@ export class AccountManager {
     if (!best) return null;
 
     this._nextProbeAt = now + this.probeIntervalMs;
-    this._setCurrent(best);
+    // Not when the current account is barred for this model only: a Fable
+    // probe must not carry the Opus/Sonnet traffic with it (#276).
+    if (!this._currentBarredOnlyFor(model, advisorModel, exclude)) this._setCurrent(best);
     this._beginRamp(best);
     if (best.status === 'throttled') {
       console.log(`[TeamClaude] All accounts unavailable — revalidating throttled "${best.name}" with a live request`);
@@ -4954,13 +4956,23 @@ export class AccountManager {
    * and the fleet stays where it is. False for disabled / error / throttled /
    * 5h or shared weekly over threshold, which bar every request and must
    * rotate the fleet as before.
+   *
+   * The request's `exclude` does not decide it. A Fable 429 on the current
+   * account is how its Fable bucket is usually learned to be spent: server.js
+   * adds the account to the request's tried set and retries, so on that retry
+   * the current account is ALWAYS excluded. Reading the exclusion as "barred
+   * outright" moved the global cursor off an account with Opus/Sonnet quota
+   * left every time its Fable bucket ran out, and the other models followed.
+   * An exclusion for a reason that is not model-scoped (a transport error, a
+   * general 429) leaves the account either available for this model or
+   * unavailable for every model, so it still reads false and rotates.
    * @param {string|null} model
    * @param {string|null} [advisorModel]
-   * @param {Set<number>|null} [exclude]
+   * @param {Set<number>|null} [_exclude]  accepted for the callers' symmetry; see above
    */
-  _currentBarredOnlyFor(model, advisorModel = null, exclude = null) {
+  _currentBarredOnlyFor(model, advisorModel = null, _exclude = null) {
     const current = this.accounts[this.currentIndex];
-    return !!model && !!current && !exclude?.has(current.index)
+    return !!model && !!current
       && this._isAvailable(current, null) && !this._isAvailable(current, model, advisorModel);
   }
 
@@ -6819,7 +6831,7 @@ export class AccountManager {
     if (soonestAccount && soonestTime <= Date.now()) {
       soonestAccount.status = 'active';
       soonestAccount.rateLimitedUntil = null;
-      this._setCurrent(soonestAccount);
+      if (!this._currentBarredOnlyFor(model, advisorModel, exclude)) this._setCurrent(soonestAccount);
       this._beginRamp(soonestAccount);
       console.log(`[TeamClaude] Account "${soonestAccount.name}" reset, switching to it`);
       return soonestAccount;
