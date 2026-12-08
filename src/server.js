@@ -785,6 +785,7 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   ['/teamclaude/priority', 'a client key cannot change accounts'],
   ['/teamclaude/disable', 'a client key cannot change accounts'],
   ['/teamclaude/account-cordon', 'a client key cannot change accounts'],
+  ['/teamclaude/account-remove', 'a client key cannot remove accounts'],
   // Not a config write, but it moves every conversation on the account.
   ['/teamclaude/account-release', 'a client key cannot release pins'],
   // Not a config write, but it names a session and moves it: one tenant must
@@ -1244,6 +1245,49 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           if (!known) console.error('[TeamClaude] Account control failed:', message);
           res.writeHead(known ? 400 : 500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: known ? message : 'account change failed; see the proxy log' }));
+        }
+        return;
+      }
+
+      // Remove an account from the config file and reload the running fleet,
+      // the headless equivalent of `teamclaude remove`. There is no undo, so
+      // client keys and keyless remote callers are refused.
+      if (req.method === 'POST' && req.url === '/teamclaude/account-remove') {
+        /** @param {number} code @param {Record<string, any>} payload */
+        const reply = (code, payload) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(payload)); };
+        if (!hooks.removeAccount) { reply(501, { ok: false, error: 'account removal not supported' }); return; }
+        if (!hooks.reload) { reply(501, { ok: false, error: 'reload not supported' }); return; }
+        if (req.tcClient) { reply(403, { ok: false, error: 'a client key cannot remove accounts' }); return; }
+        const keyless = keylessMcpRefusal(req.headers, req.socket.remoteAddress, config.proxy, boundHost(), 'the account removal route');
+        if (keyless) { reply(403, { ok: false, error: keyless }); return; }
+        let body;
+        try {
+          body = JSON.parse(await readControlBody(req) || '{}') ?? {};
+        } catch (err) {
+          const tooLarge = /** @type {Error} */ (err).message === 'body too large';
+          reply(tooLarge ? 413 : 400, { ok: false, error: tooLarge ? 'request body too large' : 'invalid request body' });
+          return;
+        }
+        if (typeof body.account !== 'string' || !body.account.trim()) {
+          reply(400, { ok: false, error: 'missing "account"' });
+          return;
+        }
+        try {
+          const result = await hooks.removeAccount(body.account.trim(), { orgFilter: body.org });
+          try {
+            await hooks.reload();
+          } catch (err) {
+            console.error('[TeamClaude] Reload after account removal failed:', /** @type {Error} */ (err).message);
+            reply(500, { ok: false, error: 'saved to the config file, but the reload failed; see the proxy log' });
+            return;
+          }
+          console.log(`[TeamClaude] Removed account "${safeLine(result.name, 64)}" (control endpoint)`);
+          reply(200, { ok: true, name: result.name, removed: true });
+        } catch (err) {
+          const known = err instanceof ConfigOpError;
+          const message = /** @type {Error} */ (err).message;
+          if (!known) console.error('[TeamClaude] Account removal failed:', message);
+          reply(known ? 400 : 500, { ok: false, error: known ? message : 'account removal failed; see the proxy log' });
         }
         return;
       }
