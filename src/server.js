@@ -4153,7 +4153,13 @@ export function exhaustedDetails(candidates, retryAfter, resetAt) {
 // The lifecycle events a Responses stream emits before it has committed to any
 // output. While only these have been seen the stream is undecided and the peek
 // keeps reading; the first event that is not one of them decides it.
-const SSE_UNCOMMITTED_EVENTS = new Set(['response.created', 'response.queued', 'response.in_progress']);
+//
+// `response.metadata` is one of them: the ChatGPT backend sends it (moderation
+// metadata, no output) between `response.in_progress` and the refusal, so a
+// peek that let it decide released every refused stream as an answer and the
+// hop never ran. On a stream that answers it arrives after the first delta,
+// which has decided the peek by then.
+const SSE_UNCOMMITTED_EVENTS = new Set(['response.created', 'response.queued', 'response.in_progress', 'response.metadata']);
 
 /**
  * The failure codes that name the provider or the account rather than the
