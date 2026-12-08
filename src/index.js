@@ -1249,9 +1249,9 @@ async function serverCommand() {
   // The first credential-sync pass, and the daily one after it. Not awaited:
   // the store is reached over the network and the proxy serves meanwhile.
   credentialSync.start().catch(() => {});
-  // Signed in, this install's tokens live in the callback.net store, and an
-  // approved sign-in someone else started would hand them over: the reminder
-  // goes out at every start (see CALLBACK_PHISHING_WARNING).
+  // Signed in, this install's tokens live in the callback.net store, and the
+  // code shown for a sign-in someone else started would hand them over: the
+  // reminder goes out at every start (see CALLBACK_PHISHING_WARNING).
   loadCallbackToken().then((token) => {
     if (!token) return;
     console.log('[TeamClaude] Signed in to callback.net: account tokens are synced to your credential store there.');
@@ -3084,9 +3084,35 @@ function describeCallbackUser(/** @type {{ id: string|null, email: string|null, 
   return me.name || me.email || me.id || 'an unnamed user';
 }
 
-// Sign-in to callback.net: a poll-token OAuth2 flow (see callback-auth.js), so
-// the browser that approves it can be on any machine. The token is this
-// install's own and lives beside the config, apart from the pooled accounts.
+/**
+ * One line from stdin, after `prompt` on stderr. Rejects when stdin ends (or
+ * Ctrl-C is pressed) before a line arrives, so a piped-in empty stdin fails
+ * rather than hangs.
+ * @param {string} prompt
+ * @returns {Promise<string>}
+ */
+function readLineFromStdin(prompt) {
+  return new Promise((resolve, reject) => {
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    let answered = false;
+    let cancelled = false;
+    rl.on('SIGINT', () => { cancelled = true; rl.close(); });
+    rl.on('close', () => {
+      if (!answered) reject(new Error(cancelled ? 'cancelled' : 'stdin closed before a code was entered'));
+    });
+    rl.question(prompt, (answer) => {
+      answered = true;
+      rl.close();
+      resolve(answer);
+    });
+  });
+}
+
+// Sign-in to callback.net: an authorization-code flow with PKCE whose redirect
+// is callback.net's show-code page (see callback-auth.js), so the browser that
+// approves it can be on any machine and the user pastes the code it shows. The
+// token is this install's own and lives beside the config, apart from the
+// pooled accounts.
 async function callbackCommand() {
   const sub = args[1];
   if (sub === 'login') {
@@ -3113,18 +3139,18 @@ async function callbackCommand() {
     let token;
     try {
       token = await loginCallback({
-        onUrl: (url, { lifetimeSeconds }) => {
+        onUrl: (url) => {
           for (const line of CALLBACK_PHISHING_WARNING) console.log(line);
           console.log('');
           console.log('Open this URL to sign in to callback.net:');
           console.log('');
           console.log(`  ${url}`);
           console.log('');
-          console.log(`Waiting for approval (the link is good for ${Math.round(lifetimeSeconds / 60)} minutes; Ctrl-C to cancel)...`);
           // The URL is on the screen either way; over SSH a browser opened
           // here is one nobody would see.
           if (!args.includes('--no-browser') && !isRemoteSession()) openBrowser(url);
         },
+        readCode: () => readLineFromStdin('Paste the code callback.net shows after you approve: '),
       });
     } catch (/** @type {any} */ err) {
       console.error(`callback.net sign-in failed: ${sanitizeText(err?.message || err)}`);
@@ -3746,7 +3772,8 @@ Commands:
                       Anchor a continuous five-hour reset cadence in an IANA zone
   api <path>          Call an API endpoint with account credentials
   callback login      Sign this install in to callback.net (prints a URL to
-                      approve in any browser; --no-browser to not open one).
+                      approve in a browser, then asks for the code it shows;
+                      --no-browser to not open one).
                       While signed in, OAuth account tokens are kept in step
                       with every other signed-in install of yours
   callback status     Show who is signed in to callback.net
