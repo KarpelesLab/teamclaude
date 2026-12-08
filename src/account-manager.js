@@ -777,6 +777,11 @@ function makeAccount(acct, index, listener = null) {
     // rather than making the field's default depend on it, so a config moved
     // between providers keeps saying the same thing.
     autoRedeemReset: acct.autoRedeemReset !== false,
+    // A last-resort account (accounts[].afterResets): automatic selection
+    // leaves it out until the rest of the pool is dry for a request AND the
+    // reset redeemer has had its turn (server.js, the no-account branch). A pin
+    // still reaches it directly. Only a literal `true` opts in.
+    afterResets: acct.afterResets === true,
     upstream: acct.upstream || null,
     modelMap: acct.modelMap || null,
     // Fields to drop from request bodies for this account (third-party upstreams
@@ -2218,7 +2223,7 @@ export class AccountManager {
    * `sessionId` because it is one for every request that names no conversation,
    * and because the affinity it drives is the same affinity it always was.
    */
-  getActiveAccount(exclude = null, model = null, advisorModel = null, sessionId = null, provider = DEFAULT_PROVIDER, decision = null) {
+  getActiveAccount(exclude = null, model = null, advisorModel = null, sessionId = null, provider = DEFAULT_PROVIDER, decision = null, { reserve = false } = {}) {
     // Selection reads this.currentIndex as "where the fleet is". With more than
     // one provider that is a single slot for several fleets, so a request whose
     // provider does not own it borrows the slot for the walk and hands it back.
@@ -2260,7 +2265,7 @@ export class AccountManager {
     // upstream round trip, by which time another request has selected.
     this._selectionDecision = decision;
     try {
-      const excluded = this._excludeOtherProviders(exclude, provider);
+      const excluded = this._excludeReserve(this._excludeOtherProviders(exclude, provider), reserve);
       // Settled once, here, rather than in the walks: session distribution and
       // the untagged spread select on the advisor model as well, so a check
       // inside _select alone would miss exactly the configurations that spread.
@@ -2580,8 +2585,8 @@ export class AccountManager {
    * Same candidate set as a real selection: the request's own exclusions, the
    * provider partition, the expiry band. Returns the account or null.
    */
-  pickAlternate(exclude, model = null, advisorModel = null, provider = DEFAULT_PROVIDER) {
-    let excluded = this._withoutAdvisorCapped(this._excludeOtherProviders(exclude, provider), model, advisorModel);
+  pickAlternate(exclude, model = null, advisorModel = null, provider = DEFAULT_PROVIDER, { reserve = false } = {}) {
+    let excluded = this._withoutAdvisorCapped(this._excludeReserve(this._excludeOtherProviders(exclude, provider), reserve), model, advisorModel);
     // The fallback as a last resort, through the same pure picker the
     // selection walk uses: a 429/5xx hop off a probed, spent account would
     // otherwise end the request in a 429 while an account that can still serve
@@ -2629,6 +2634,29 @@ export class AccountManager {
     const preferred = this._preferredFallbackCandidates(excluded, model, selectedAdvisor, provider).includes(pick.account);
     this._noteFallback(this._cursorKey(model, null, provider), pick, model, true, selectedAdvisor, preferred);
     return pick.account;
+  }
+
+  /**
+   * Widen a request's exclude set to every last-resort account
+   * (accounts[].afterResets), unless `reserve` says the request may use them.
+   * The server opens the reserve for one request once the rest of the pool has
+   * turned it away and the reset redeemer has had its chance, so a banked reset
+   * is spent before the reserve is. Expressed as exclusion for the reason the
+   * provider partition is: everything downstream already reads `exclude`.
+   *
+   * Returns the caller's own set untouched when nothing needs excluding.
+   *
+   * @param {*} exclude  a set or null, loosely typed like _excludeOtherProviders
+   * @param {boolean} reserve
+   * @returns {*}
+   */
+  _excludeReserve(exclude, reserve) {
+    if (reserve) return exclude;
+    const held = this.accounts.filter(a => a.afterResets && !exclude?.has(a.index));
+    if (held.length === 0) return exclude;
+    const combined = new Set(exclude || []);
+    for (const account of held) combined.add(account.index);
+    return combined;
   }
 
   /**
@@ -8413,6 +8441,9 @@ export class AccountManager {
         switchThreshold: a.switchThreshold ?? null,
         allowExtraUsage: a.allowExtraUsage === true,
         preferExtraUsage: a.preferExtraUsage === true,
+        // A last-resort account, held back from automatic selection until the
+        // rest of the pool is dry and the reset redeemer has had its turn.
+        afterResets: a.afterResets === true,
         // True while this account is the extra-usage fallback — serving past
         // its quota and billing for it. The one state `unavailable` alone
         // cannot tell apart from an account that is simply out.

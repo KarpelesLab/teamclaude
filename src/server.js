@@ -3127,10 +3127,13 @@ function waitForRetry(ms, signal) {
 // 401, a 403, or a 400 that refuses the account) or whose token could not be
 // renewed stays excluded, since waiting changes neither. An account that is
 // still unavailable by its own state is skipped by selection regardless.
+// The last-resort accounts close again too: an account the wait brought back
+// goes ahead of them, and they reopen if the pool is still dry.
 /**
  * @param {Record<string, any>} ctx
  */
 function forgetRecoverableFailures(ctx) {
+  ctx.reserveOpen = false;
   for (const account of [...ctx.tried]) {
     // By account (recordRefusal): a same-named account that was only out of
     // quota is exactly what the wait is for.
@@ -4615,7 +4618,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   let hopTo = hop;
   if (creditsRecheck && hop.index < 0) hopTo = null;
   else if (hop != null && hop.index < 0) {
-    const again = accountManager.pickAlternate(indicesOf([...ctx.tried, ...(ctx.rolledOff || [])]), ctx.model, ctx.advisorModel, ctx.provider);
+    const again = accountManager.pickAlternate(indicesOf([...ctx.tried, ...(ctx.rolledOff || [])]), ctx.model, ctx.advisorModel, ctx.provider, { reserve: !!ctx.reserveOpen });
     hopTo = again && !accountManager.isPaused(again.index) ? again : null;
     console.log(hopTo
       ? `[TeamClaude] "${safeLine(hop.name, 64)}" was removed before the hop reached it — failing over once to "${safeLine(hopTo.name, 64)}" instead`
@@ -4683,6 +4686,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       ? (pinned && !pinBar ? pinned : null)
       : accountManager.getActiveAccount(
         indicesOf(ctx.tried), ctx.model, ctx.advisorModel, ctx.pinKey, ctx.provider, selection,
+        { reserve: !!ctx.reserveOpen },
       );
   // Accounts a rollover deliberately routed this request away from. Request-
   // scoped: the decision belongs to the request, not to one attempt of it.
@@ -4747,7 +4751,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           return entry?.until && entry.until > now ? entry.armedAt : Infinity;
         }));
         if (armedAt === Infinity && !ctx.creditsRefused?.has(a)) { allHeld = false; break; }
-        if (armedAt >= oldest || ctx.tried.has(a) || ctx.rolledOff?.has(a) || !canRecheckFamily(accountManager, a, ctx)) continue;
+        // Not a held-back last resort either: it is reached only after the
+        // redeemer below, and a re-check would send to it first.
+        if (armedAt >= oldest || ctx.tried.has(a) || ctx.rolledOff?.has(a) || (a.afterResets && !ctx.reserveOpen)
+            || !canRecheckFamily(accountManager, a, ctx)) continue;
         oldest = armedAt;
         recheck = a;
       }
@@ -4895,6 +4902,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         if (clientGone(res)) { ctx.abandoned = true; return; }
         return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
       }
+    }
+
+    // The last-resort accounts (accounts[].afterResets), held out of selection
+    // until now: the rest of the pool has turned this request away and the
+    // redeemer above has had its chance — it found nothing to spend, was off,
+    // declined, is holding, or spent a reset that still left nothing
+    // selectable. Opened once per request, and before any wait or hold, so a
+    // reserve that can serve does so now. A pin never reaches here with the
+    // reserve closed: it bypasses selection.
+    if (!ctx.creditsRechecked && !ctx.reserveOpen
+        && accountManager.accounts.some((/** @type {Record<string, any>} */ a) => a.afterResets && !a.disabled && !ctx.tried.has(a))) {
+      ctx.reserveOpen = true;
+      if (clientGone(res)) { ctx.abandoned = true; return; }
+      return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
     }
 
     // Measured once and used twice: the accounts the message counts and the
@@ -5479,7 +5500,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         // must leave the fleet cursor where it is (#286).
         const alt = accountManager.pickAlternate(
           indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
-          ctx.model, ctx.advisorModel, ctx.provider,
+          ctx.model, ctx.advisorModel, ctx.provider, { reserve: !!ctx.reserveOpen },
         );
         if (alt && !accountManager.isPaused(alt.index)) {
           ctx.rateLimitHopped = true;
@@ -5638,7 +5659,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       // Same exclusion as the 429 hop, and the same cursor-preserving pick.
       const alt = accountManager.pickAlternate(
         indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
-        ctx.model, ctx.advisorModel, ctx.provider,
+        ctx.model, ctx.advisorModel, ctx.provider, { reserve: !!ctx.reserveOpen },
       );
       if (alt && !accountManager.isPaused(alt.index)) {
         await upstreamRes.body?.cancel();
@@ -5856,7 +5877,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         && !ctx.streamFailureHopped && retryCount < maxRetries) {
       const alt = accountManager.pickAlternate(
         indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
-        ctx.model, ctx.advisorModel, ctx.provider,
+        ctx.model, ctx.advisorModel, ctx.provider, { reserve: !!ctx.reserveOpen },
       );
       if (alt && !accountManager.isPaused(alt.index)) {
         const peeked = await peekStreamFailure(upstreamBody);

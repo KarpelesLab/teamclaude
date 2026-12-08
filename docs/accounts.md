@@ -929,6 +929,40 @@ credits now spends Claude resets too; exempt an account with
 yours to spend with **r** in the local TUI, on the claude.ai usage page, or with
 `/limit-reset`.
 
+### A last resort after the resets
+
+A third-party backend with budget can always serve, so a pool that contains one
+never runs dry, and the redeemer above never runs: its `priority` decides only
+the order among accounts that can serve, and the backend serves before any
+banked reset is spent. Mark such an account `"afterResets": true` to keep it
+for after the resets:
+
+```json
+{
+  "name": "bedrock",
+  "type": "apikey",
+  "apiKey": "...",
+  "upstream": "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic",
+  "priority": 100,
+  "afterResets": true
+}
+```
+
+Automatic selection leaves the account out while any other account can serve
+the request. When none can, the redeemer runs first, as above. The reserve
+serves the request only if that does not bring an account back into service:
+no reset is held, `autoRedeemResets` is off, the policy declines, the pool is
+holding off after a reset, or a reset landed and still left no account
+selectable. Once a reset lands and an account can serve, traffic goes back to
+it and the reserve sits idle again. Before a [hold](quota.md#hold-on-exhaustion) or an inline
+wait the reserve is offered first, so a request is not held while it can
+serve.
+
+A pinned request (`TC_ACCT`, `/tc-acct/<name>/`) reaches the account directly.
+The flag works on any account, not only a backend, and with several marked
+accounts they compete among themselves by the usual rules. `teamclaude status`
+shows `after resets` next to the account. Applied live on reload.
+
 ## Third-party backend accounts
 
 Any Anthropic-compatible API can be added as an account alongside your Claude accounts. Give it a higher `priority` value (lower = preferred, so use e.g. `100`) and it will be used as a fallback when all Claude accounts are exhausted.
