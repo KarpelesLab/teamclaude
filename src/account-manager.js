@@ -5479,7 +5479,9 @@ export class AccountManager {
    * caps, as a level of that window, or null when nothing caps it. A family
    * window is bound by its own cap and by the shared weekly's, since family
    * spend meters into both (see capExceeded): the room is the smaller of the
-   * two, expressed on the family window's scale. Uncapped accounts get null,
+   * two, expressed on the family window's scale. An unread shared weekly
+   * still bounds it by the cap alone, the most room any reading could leave,
+   * unless the plan states it meters no weekly. Uncapped accounts get null,
    * so their pressure is unchanged.
    *
    * @param {Record<string, any>} account
@@ -5498,6 +5500,12 @@ export class AccountManager {
       const weekly = account.quota.unified7d;
       if (capWeekly != null && typeof weekly === 'number') {
         limit = Math.min(limit ?? 1, used + Math.max(0, capWeekly - weekly));
+      } else if (capWeekly != null && weekly == null && account.quota.weeklyWindowStated !== false) {
+        // Unread is unknown, not zero, but the bound needs no reading: a
+        // utilization is never below 0, so the room under the shared weekly
+        // cap is at most the cap itself. A plan that states no weekly window
+        // (a Team seat) has no shared weekly for family spend to count against.
+        limit = Math.min(limit ?? 1, used + capWeekly);
       }
     }
     return limit;
