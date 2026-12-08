@@ -942,7 +942,10 @@ function renderAccountHeader(account, currentAccount, paint, now, followSessions
   // fleet runs dry which accounts would start billing; serving on it is said
   // in red on the Blocked line (see unavailableLine).
   const xu = account.allowExtraUsage === true ? ', extra usage allowed' : '';
-  return `${marker} ${shown} ${paint.dim(`(${safeLine(account.type, 16)}, prio ${account.priority || 0}${xu})`)} ${status}${org}${sess}`;
+  // A last resort (accounts[].afterResets) reads as available like any other
+  // account; this says why it sits idle while the rest of the pool serves.
+  const ar = account.afterResets === true ? ', after resets' : '';
+  return `${marker} ${shown} ${paint.dim(`(${safeLine(account.type, 16)}, prio ${account.priority || 0}${xu}${ar})`)} ${status}${org}${sess}`;
 }
 
 // "3f2a1b9c → api-1, 9d0e4c11 → work" — each pinned session by the prefix the
