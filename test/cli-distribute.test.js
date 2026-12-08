@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
-async function writeConfig(distributeSessions) {
+async function writeConfig(distributeSessions, extra = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-distribute-'));
   const path = join(dir, 'config.json');
   const config = {
@@ -20,6 +20,7 @@ async function writeConfig(distributeSessions) {
     upstream: 'https://api.anthropic.com',
     upstreamProxy: false,
     accounts: [{ name: 'a@example.com', type: 'apikey', apiKey: 'k1' }],
+    ...extra,
   };
   if (distributeSessions !== undefined) config.distributeSessions = distributeSessions;
   await writeFile(path, JSON.stringify(config));
@@ -98,5 +99,69 @@ test('an unknown argument is refused without touching the config', async () => {
   const res = await runCli(configPath, ['distribute', 'maybe']);
   assert.equal(res.code, 1, res.stderr);
   assert.match(res.stderr, /Usage: teamclaude distribute/);
+  assert.equal(await readFile(configPath, 'utf8'), before);
+});
+
+async function readAdaptive(configPath) {
+  return JSON.parse(await readFile(configPath, 'utf8')).adaptiveDistribution;
+}
+
+test('the report names the adaptive scoring, burndown when none is set', async () => {
+  const configPath = await writeConfig('adaptive');
+  const res = await runCli(configPath, ['distribute']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /Session distribution: adaptive \(scoring: burndown\)/);
+});
+
+test('distribute adaptive --scoring writes the mode and the scoring, keeping the rest of the block', async () => {
+  const configPath = await writeConfig(undefined, { adaptiveDistribution: { maxBurnBoost: 2 } });
+  const set = await runCli(configPath, ['distribute', 'adaptive', '--scoring', 'pressure']);
+  assert.equal(set.code, 0, set.stderr);
+  assert.equal(await readDistribute(configPath), 'adaptive');
+  assert.deepEqual(await readAdaptive(configPath), { maxBurnBoost: 2, scoring: 'pressure' });
+  assert.match(set.stdout, /Adaptive scoring: pressure/);
+
+  const read = await runCli(configPath, ['distribute']);
+  assert.equal(read.code, 0, read.stderr);
+  assert.match(read.stdout, /Session distribution: adaptive \(scoring: pressure\)/);
+
+  // The = spelling too, and back to the default.
+  const back = await runCli(configPath, ['distribute', 'adaptive', '--scoring=burndown']);
+  assert.equal(back.code, 0, back.stderr);
+  assert.deepEqual(await readAdaptive(configPath), { maxBurnBoost: 2, scoring: 'burndown' });
+});
+
+test('the scoring outside adaptive mode is not reported', async () => {
+  const configPath = await writeConfig(true, { adaptiveDistribution: { scoring: 'pressure' } });
+  const res = await runCli(configPath, ['distribute']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /Session distribution: even\n/);
+});
+
+test('a scoring already set is not rewritten', async () => {
+  const configPath = await writeConfig('adaptive', { adaptiveDistribution: { scoring: 'pressure' } });
+  const before = await readFile(configPath, 'utf8');
+  const res = await runCli(configPath, ['distribute', 'adaptive', '--scoring', 'pressure']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(await readFile(configPath, 'utf8'), before);
+});
+
+test('--scoring is refused outside adaptive mode, and an unknown scoring is refused, without touching the config', async () => {
+  const configPath = await writeConfig();
+  const before = await readFile(configPath, 'utf8');
+  for (const cliArgs of [
+    ['distribute', 'on', '--scoring', 'pressure'],
+    ['distribute', '--scoring', 'pressure'],
+    ['distribute', 'adaptive', '--scoring'],
+    ['distribute', 'adaptive', '--soring', 'pressure'],
+  ]) {
+    const res = await runCli(configPath, cliArgs);
+    assert.equal(res.code, 1, `${cliArgs.join(' ')}: ${res.stderr}`);
+    assert.match(res.stderr, /Usage: teamclaude distribute/, cliArgs.join(' '));
+  }
+  const unknown = await runCli(configPath, ['distribute', 'adaptive', '--scoring', 'soonest']);
+  assert.equal(unknown.code, 1, unknown.stderr);
+  assert.match(unknown.stderr, /burndown or pressure/);
+  // A refused scoring leaves the mode unwritten as well.
   assert.equal(await readFile(configPath, 'utf8'), before);
 });

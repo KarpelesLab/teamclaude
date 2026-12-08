@@ -452,6 +452,7 @@ The `Tok` and `Req` bars on an [API-key account](accounts.md#api-key) are per-mi
 - `amount` is the credit per cycle, in dollars (`200` is $200.00). `currency` may be left out; only `USD` is accepted, since Anthropic prices and reports cost in USD.
 - `cycleStart` is any date whose **day of the month** is the renewal day; the Console's Billing page shows the credit's expiry date. The cycle runs from 00:00 UTC on that day to the same day next month. A day past a month's end lands on that month's last day for that month only: an anchor of the 31st renews on Jan 31, Feb 28 (29 in a leap year), Mar 31, Apr 30, and never drifts to the 28th for good. UTC midnight, because the cost report below is bucketed by UTC day and Anthropic publishes no time of day for the renewal ("shortly after your plan payment is processed").
 - Only Anthropic API-key accounts without an `upstream` take the setting; anywhere else it is ignored with one line saying so.
+- When upstream billing refuses the key, it is held out of rotation until the cycle renews rather than for a few minutes, since the credit cannot come back sooner. Re-enable the account to retry earlier. See [Billing refusals](routing.md#billing-refusals).
 
 What is left is the amount minus the spend since the cycle began, from one of two sources. Every payload and display says which, and as of when.
 

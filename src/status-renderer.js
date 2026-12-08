@@ -184,13 +184,17 @@ export const UNAVAILABLE_TEXT = {
   entitlement: 'upstream refused this account for the organization (cooldown)',
   'credits-required': "the plan needs usage credits for this model's family (held, then re-checked)",
   routing: "the account's routing proxy is unreachable (cooldown)",
-  billing: 'upstream billing refused usage (cooldown); check billing or purchase credits',
+  billing: 'upstream billing refused usage (held, then retried); check billing or purchase credits',
   credential: 'upstream rejected its API key with a 401 (cooldown, then retried)',
   route: 'no route allows this account',
   'advisor-quota': "advisor model's weekly bucket spent",
   'advisor-route': 'no route allows the advisor model',
   cordoned: 'cordoned: takes no new conversations',
 };
+
+// The `billing` reason on a key with a `credit` setting, held until the
+// credit renews rather than for a cooldown (AccountManager.markBillingRejected).
+const BILLING_CREDIT_TEXT = 'upstream billing refused usage: the credit is spent until the cycle renews (re-enable to retry sooner)';
 
 /**
  * The paid-overage warning line, or null when this account cannot bill and
@@ -640,6 +644,7 @@ export function unavailableLine(account, paint) {
   const refused = reason !== 'disabled' && isRefused(account);
   const err = reason === 'error' ? account.errorReason : null;
   const text = refused ? refusalText(account.errorReason)
+    : reason === 'billing' && account.billingHold === 'credit' ? BILLING_CREDIT_TEXT
     : !err ? UNAVAILABLE_TEXT[reason] || safeLine(reason, 64)
     : `needs a re-login: ${safeLine(err.detail, 120)}${lastGoodRefresh(account, err)} — run: ${safeLine(err.remedy, 40)}`;
   // An account serving as the extra-usage fallback reads as out of quota like
@@ -1105,6 +1110,14 @@ function formatAccountStatus(account, now, paint) {
   const credentialAt = parseTs(account.credentialRejectedUntil);
   if (credentialAt && credentialAt > now) {
     parts.push(paint.yellow(`API key rejected (401), retry in ${formatDuration(credentialAt - now)}`));
+  }
+
+  // A credit hold can last weeks, so it names the date as well as the wait.
+  const billingAt = parseTs(account.billingRejectedUntil);
+  if (billingAt && billingAt > now) {
+    parts.push(paint.yellow(account.billingHold === 'credit'
+      ? `credit spent, held until ${new Date(billingAt).toISOString().slice(0, 16).replace('T', ' ')} UTC (in ${formatDuration(billingAt - now)})`
+      : `billing refused, retry in ${formatDuration(billingAt - now)}`));
   }
 
   return parts.join(' / ');

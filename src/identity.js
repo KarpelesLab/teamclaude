@@ -133,6 +133,27 @@ export function findUpsertTarget(accounts, incoming) {
 }
 
 /**
+ * Whether a sign-in meant to renew the entry at `index` may be saved onto it.
+ * It may when it is the entry the sign-in would be saved onto anyway
+ * (findUpsertTarget). It may also when no entry matches the sign-in and the
+ * entry at `index` cannot be told apart from it: an entry that carries no
+ * account uuid, or whose organization cannot be compared, is taken to be the
+ * account its name says. It may not when the sign-in is a different account
+ * or organization, an entry of another type or provider, or when another
+ * entry already holds it.
+ *
+ * @param {Array<Record<string, any>>} accounts
+ * @param {number} index
+ * @param {Record<string, any>} incoming  the sign-in's record, as findUpsertTarget takes it
+ */
+export function signInMatchesEntry(accounts, index, incoming) {
+  const entry = accounts[index];
+  if (!entry || entry.type !== incoming?.type || providerOf(entry) !== providerOf(incoming)) return false;
+  const match = findUpsertTarget(accounts, incoming);
+  return match === index || (match < 0 && !distinctAccounts(entry, incoming));
+}
+
+/**
  * The API-key entry named `name`, or null. A Claude login or import is refused
  * under the name it was given, or its profile's email, when such an entry
  * holds it, and nothing is written: the API-key entry is never turned into an

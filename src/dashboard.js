@@ -1461,7 +1461,17 @@ ${SHARED_HELPERS}
     }
     card.appendChild(head);
     // A cordon is the badge's to say: the account still serves what is on it.
-    if (a.unavailable && a.unavailable !== 'cordoned') card.appendChild(el('div', 'blocked', 'blocked: ' + (UNAVAILABLE_TEXT[a.unavailable] || a.unavailable)));
+    if (a.unavailable && a.unavailable !== 'cordoned') {
+      var blockedText = 'blocked: ' + (UNAVAILABLE_TEXT[a.unavailable] || a.unavailable);
+      // A billing hold on a credit key runs to the cycle's renewal, weeks out:
+      // the date says when it is asked again, not only that it is held.
+      var billingUntil = a.unavailable === 'billing' && a.billingRejectedUntil ? Date.parse(a.billingRejectedUntil) : NaN;
+      if (billingUntil > Date.now()) {
+        blockedText += (a.billingHold === 'credit' ? ' \u00b7 credit spent, held until ' : ' \u00b7 retry after ')
+          + new Date(billingUntil).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      }
+      card.appendChild(el('div', 'blocked', blockedText));
+    }
     if (a.entitlementDenial) card.appendChild(el('div', 'blocked', 'denied: ' + (a.entitlementDenial.detail || 'OAuth entitlement denied') + ' \u00b7 first ' + fmtAgo(a.entitlementDenial.since)));
     var q = a.quota || {};
     var models = modelsRow(a.usage);
