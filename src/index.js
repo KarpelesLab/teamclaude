@@ -69,7 +69,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { upstreamFor, applyAuthHeaders, providerForHost } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
 import { envVar } from './brand.js';
-import { loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
+import { CALLBACK_PHISHING_WARNING, loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
 import { CredentialSync, refreshOutsideProxy } from './credential-sync.js';
 import { setRefreshTokenExpiry, createRefreshTokenExpiryWarner } from './refresh-token-expiry.js';
 
@@ -1246,6 +1246,14 @@ async function serverCommand() {
   // The first credential-sync pass, and the daily one after it. Not awaited:
   // the store is reached over the network and the proxy serves meanwhile.
   credentialSync.start().catch(() => {});
+  // Signed in, this install's tokens live in the callback.net store, and an
+  // approved sign-in someone else started would hand them over: the reminder
+  // goes out at every start (see CALLBACK_PHISHING_WARNING).
+  loadCallbackToken().then((token) => {
+    if (!token) return;
+    console.log('[TeamClaude] Signed in to callback.net: account tokens are synced to your credential store there.');
+    for (const line of CALLBACK_PHISHING_WARNING) console.log(`[TeamClaude] ${line}`);
+  }).catch(() => {});
 
   // Background self-update for a backgrounded (headless) server. Skipped under
   // the TUI, where npm's install output would corrupt the display — interactive
@@ -3103,6 +3111,8 @@ async function callbackCommand() {
     try {
       token = await loginCallback({
         onUrl: (url, { lifetimeSeconds }) => {
+          for (const line of CALLBACK_PHISHING_WARNING) console.log(line);
+          console.log('');
           console.log('Open this URL to sign in to callback.net:');
           console.log('');
           console.log(`  ${url}`);

@@ -38,6 +38,20 @@ const REST_PREFIX = '/_special/rest/';
 // callback.net's own) that the account sync keeps the pool's tokens in.
 // Nothing else, so the grant is as small a thing to lose as it can be.
 export const SCOPE = 'profile user_credentials';
+
+// The sign-in is a poll-token flow: whoever starts it gets the token once the
+// URL it printed is approved. So a phisher can start one on their own machine
+// and send the URL to someone signed in to callback.net; approving it hands
+// them that person's credential store, every pooled account token in it. The
+// only defence is the user's: approve a sign-in they started themselves, here.
+// Said at `callback login`, before the URL, and at every server start while
+// this install is signed in, so the habit is in place before anyone tries.
+export const CALLBACK_PHISHING_WARNING = [
+  'Beware of phishing: only approve a callback.net sign-in that you started yourself,',
+  'from this app (`teamclaude callback login`), on your own machine, just now.',
+  'Never approve a callback.net link or code that someone sent you (chat, email,',
+  'an issue, a website): approving it gives them every account token synced there.',
+];
 // token_poll is a long poll (the API holds it ~10s before answering "retry"),
 // so the per-request bound has to sit well above that.
 const REQUEST_TIMEOUT_MS = 45_000;
