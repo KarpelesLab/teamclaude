@@ -189,6 +189,7 @@ export const UNAVAILABLE_TEXT = {
   route: 'no route allows this account',
   'advisor-quota': "advisor model's weekly bucket spent",
   'advisor-route': 'no route allows the advisor model',
+  'advisor-stripped': 'drops the advisor tool (stripRequestFields: tools.advisor)',
   cordoned: 'cordoned: takes no new conversations',
 };
 

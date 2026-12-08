@@ -10,6 +10,7 @@ import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
+import { sanitizeTools, toolPrefixesToStrip, stripToolBetas } from './tool-sanitize.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
@@ -5070,6 +5071,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Every rewrite below runs inside rewriteRequestBody (exported for tests);
   // Content-Length is refreshed below because the body can shrink.
   let sendBody = rewriteRequestBody(body, account, req.url, req.headers['content-type']);
+  // The beta that enables a tool the account strips (`tools.advisor` →
+  // `advisor-tool-…`) goes with it: the account never runs that tool, and a
+  // backend that lacks the tool can refuse its beta as well.
+  if (rewritesBody(account)) stripToolBetas(headers, toolPrefixesToStrip(account.stripRequestFields));
   // The model this attempt names upstream after the account's modelMap, read
   // now so a reload during the reply cannot change what it is priced at.
   ctx.sentModel = typeof ctx.model === 'string' && account.modelMap && Object.hasOwn(account.modelMap, ctx.model) && typeof account.modelMap[ctx.model] === 'string'
@@ -6529,6 +6534,13 @@ export function rewriteRequestBody(body, account, url, contentType) {
     // Align the body's account_uuid (in metadata.user_id) with the account whose
     // token we're injecting (same-length patch; no-op if absent).
     if (account.accountUuid) sendBody = patchAccountUuid(sendBody, account.accountUuid);
+    // A tool the upstream does not support (Bedrock and Claude Code's advisor,
+    // `advisor_20260301`) fails every request it is declared on. Opt-in:
+    // `stripRequestFields: ["tools.advisor"]` drops it with its tool_choice and
+    // its own history blocks. Before the content and cache_control passes, as
+    // it can move a breakpoint onto a tool or block that stays.
+    const toolPrefixes = toolPrefixesToStrip(account.stripRequestFields);
+    if (toolPrefixes.size) sendBody = sanitizeTools(sendBody, url, contentType, toolPrefixes);
     // Block types a strict upstream rejects (`tool_addition` once a tool appears
     // mid-conversation) stay in the history, so one of them fails every later
     // turn too. Opt-in: `stripRequestFields: ["content.tool_addition"]`. Runs
