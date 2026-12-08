@@ -25,6 +25,7 @@ import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expir
 import { isLongLived } from './long-lived.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
 import { isSelfProxy } from './upstream-proxy.js';
+import { stripsAdvisorTool } from './tool-sanitize.js';
 import { envVar } from './brand.js';
 import { accountCredit, cycleBounds, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
@@ -777,6 +778,11 @@ function makeAccount(acct, index, listener = null) {
     // rather than making the field's default depend on it, so a config moved
     // between providers keeps saying the same thing.
     autoRedeemReset: acct.autoRedeemReset !== false,
+    // A last-resort account (accounts[].afterResets): automatic selection
+    // leaves it out until the rest of the pool is dry for a request AND the
+    // reset redeemer has had its turn (server.js, the no-account branch). A pin
+    // still reaches it directly. Only a literal `true` opts in.
+    afterResets: acct.afterResets === true,
     upstream: acct.upstream || null,
     modelMap: acct.modelMap || null,
     // Fields to drop from request bodies for this account (third-party upstreams
@@ -1447,6 +1453,7 @@ export class AccountManager {
    * @param {string|null} [advisorModel]
    */
   capBars(account, model = null, advisorModel = null, { pinned = false, recheckFamily = false } = {}) {
+    advisorModel = this._advisorOn(account, advisorModel);
     return this.capExceeded(account, model)
       || (advisorModel && this.advisorEligibility !== 'prefer' ? this._familyCapExceeded(account, advisorModel) : null)
       // Not a cap, but the same kind of bar, needed on the same paths: these
@@ -2218,7 +2225,7 @@ export class AccountManager {
    * `sessionId` because it is one for every request that names no conversation,
    * and because the affinity it drives is the same affinity it always was.
    */
-  getActiveAccount(exclude = null, model = null, advisorModel = null, sessionId = null, provider = DEFAULT_PROVIDER, decision = null) {
+  getActiveAccount(exclude = null, model = null, advisorModel = null, sessionId = null, provider = DEFAULT_PROVIDER, decision = null, { reserve = false } = {}) {
     // Selection reads this.currentIndex as "where the fleet is". With more than
     // one provider that is a single slot for several fleets, so a request whose
     // provider does not own it borrows the slot for the walk and hands it back.
@@ -2260,7 +2267,7 @@ export class AccountManager {
     // upstream round trip, by which time another request has selected.
     this._selectionDecision = decision;
     try {
-      const excluded = this._excludeOtherProviders(exclude, provider);
+      const excluded = this._excludeReserve(this._excludeOtherProviders(exclude, provider), reserve);
       // Settled once, here, rather than in the walks: session distribution and
       // the untagged spread select on the advisor model as well, so a check
       // inside _select alone would miss exactly the configurations that spread.
@@ -2580,8 +2587,8 @@ export class AccountManager {
    * Same candidate set as a real selection: the request's own exclusions, the
    * provider partition, the expiry band. Returns the account or null.
    */
-  pickAlternate(exclude, model = null, advisorModel = null, provider = DEFAULT_PROVIDER) {
-    let excluded = this._withoutAdvisorCapped(this._excludeOtherProviders(exclude, provider), model, advisorModel);
+  pickAlternate(exclude, model = null, advisorModel = null, provider = DEFAULT_PROVIDER, { reserve = false } = {}) {
+    let excluded = this._withoutAdvisorCapped(this._excludeReserve(this._excludeOtherProviders(exclude, provider), reserve), model, advisorModel);
     // The fallback as a last resort, through the same pure picker the
     // selection walk uses: a 429/5xx hop off a probed, spent account would
     // otherwise end the request in a 429 while an account that can still serve
@@ -2629,6 +2636,29 @@ export class AccountManager {
     const preferred = this._preferredFallbackCandidates(excluded, model, selectedAdvisor, provider).includes(pick.account);
     this._noteFallback(this._cursorKey(model, null, provider), pick, model, true, selectedAdvisor, preferred);
     return pick.account;
+  }
+
+  /**
+   * Widen a request's exclude set to every last-resort account
+   * (accounts[].afterResets), unless `reserve` says the request may use them.
+   * The server opens the reserve for one request once the rest of the pool has
+   * turned it away and the reset redeemer has had its chance, so a banked reset
+   * is spent before the reserve is. Expressed as exclusion for the reason the
+   * provider partition is: everything downstream already reads `exclude`.
+   *
+   * Returns the caller's own set untouched when nothing needs excluding.
+   *
+   * @param {*} exclude  a set or null, loosely typed like _excludeOtherProviders
+   * @param {boolean} reserve
+   * @returns {*}
+   */
+  _excludeReserve(exclude, reserve) {
+    if (reserve) return exclude;
+    const held = this.accounts.filter(a => a.afterResets && !exclude?.has(a.index));
+    if (held.length === 0) return exclude;
+    const combined = new Set(exclude || []);
+    for (const account of held) combined.add(account.index);
+    return combined;
   }
 
   /**
@@ -2759,9 +2789,10 @@ export class AccountManager {
     let another = false;
     for (const account of this.accounts) {
       if (exclude?.has(account.index)) continue;
+      const advisor = this._advisorOn(account, advisorModel);
       // Even the executor-only walk must not retry a known advisor refusal.
-      if (this._familyRefused(account, advisorModel)) held.push(account.index);
-      else if (this._familyCapExceeded(account, advisorModel)) capped.push(account.index);
+      if (advisor && this._familyRefused(account, advisor)) held.push(account.index);
+      else if (advisor && this._familyCapExceeded(account, advisor)) capped.push(account.index);
       else if (this._isAvailable(account, model, null)) another = true;
     }
     const barred = another ? [...held, ...capped] : held;
@@ -4414,7 +4445,7 @@ export class AccountManager {
     // the fleet. A 429 hop keeps the advisor when no account can serve the
     // request at all (_advisorReach answers 0 of 0), so without this a spent
     // fleet under 'prefer' refused the hop its fallback account could serve.
-    if (advisorModel && this.advisorEligibility !== 'prefer' && !this._routeAllows(account, advisorModel)) return null;
+    if (advisorModel && this.advisorEligibility !== 'prefer' && !stripsAdvisorTool(account) && !this._routeAllows(account, advisorModel)) return null;
     // The executor's caps were read above; the advisor's family is its own.
     if (this.capBars(account, model, advisorModel)) return null;
     // `quota` is reported ahead of `upstream-rejected`, so a rejected account
@@ -4423,6 +4454,19 @@ export class AccountManager {
     if (this._maxUtilization(account, model) < 1 && account.quota.unifiedStatus !== 'rejected') return 'free';
     if (!account.allowExtraUsage || account.quota.spend?.enabled === false) return null;
     return 'paid';
+  }
+
+  /**
+   * The advisor model as it bears on `account`: null when the account drops
+   * the advisor tool (`stripRequestFields: ["tools.advisor"]`), since the
+   * advisor call never runs there and its caps, refusals and routes are not
+   * that account's business.
+   * @param {Record<string, any>|undefined} account
+   * @param {string|null|undefined} advisorModel
+   * @returns {string|null}
+   */
+  _advisorOn(account, advisorModel) {
+    return advisorModel && !stripsAdvisorTool(account) ? advisorModel : null;
   }
 
   /** @param {Record<string, any>|undefined} account
@@ -4442,7 +4486,7 @@ export class AccountManager {
    * Returns one of: 'disabled', 'spend-capped', 'capped', 'throttled', 'error',
    * 'entitlement', 'model-unsupported', 'credits-required', 'exhausted', 'upstream-rejected', 'quota',
    * 'route', 'routing', 'credential', 'billing', 'advisor-capped', 'advisor-quota',
-   * 'advisor-route', 'cordoned'.
+   * 'advisor-route', 'advisor-stripped', 'cordoned'.
    * @param {Record<string, any>|undefined} account
    * @param {string|null} [model]
    * @param {string|null} [advisorModel]
@@ -4535,7 +4579,14 @@ export class AccountManager {
     // The money cap on the advisor's family reads as `spend-capped`, not
     // `advisor-capped`: the reason is the account's bill, whichever model's
     // bucket showed it, and `advisor-capped` names a maxUsage cap.
-    if (advisorModel) {
+    // An account that drops the advisor tool cannot serve the advisor at all,
+    // so it reads like one no route allows it on: off the fleet under
+    // 'strict' while another account can serve both models, and the
+    // main-model-only walk (or 'prefer') still reaches it. A pin is served
+    // without the advisor.
+    if (advisorModel && stripsAdvisorTool(account)) {
+      if (!named) return 'advisor-stripped';
+    } else if (advisorModel) {
       const advisorCap = this._familyCapExceeded(account, advisorModel);
       if (advisorCap === 'spend') return 'spend-capped';
       if (advisorCap) return 'advisor-capped';
@@ -5479,7 +5530,9 @@ export class AccountManager {
    * caps, as a level of that window, or null when nothing caps it. A family
    * window is bound by its own cap and by the shared weekly's, since family
    * spend meters into both (see capExceeded): the room is the smaller of the
-   * two, expressed on the family window's scale. Uncapped accounts get null,
+   * two, expressed on the family window's scale. An unread shared weekly
+   * still bounds it by the cap alone, the most room any reading could leave,
+   * unless the plan states it meters no weekly. Uncapped accounts get null,
    * so their pressure is unchanged.
    *
    * @param {Record<string, any>} account
@@ -5498,6 +5551,12 @@ export class AccountManager {
       const weekly = account.quota.unified7d;
       if (capWeekly != null && typeof weekly === 'number') {
         limit = Math.min(limit ?? 1, used + Math.max(0, capWeekly - weekly));
+      } else if (capWeekly != null && weekly == null && account.quota.weeklyWindowStated !== false) {
+        // Unread is unknown, not zero, but the bound needs no reading: a
+        // utilization is never below 0, so the room under the shared weekly
+        // cap is at most the cap itself. A plan that states no weekly window
+        // (a Team seat) has no shared weekly for family spend to count against.
+        limit = Math.min(limit ?? 1, used + capWeekly);
       }
     }
     return limit;
@@ -6810,7 +6869,7 @@ export class AccountManager {
       // A routed/owned model must not fall back to an ineligible account —
       // neither the executor's nor an advisor's.
       if (model && !this._routeAllows(account, model)) continue;
-      if (advisorModel && !this._routeAllows(account, advisorModel)) continue;
+      if (this._advisorOn(account, advisorModel) && !this._routeAllows(account, advisorModel)) continue;
       // Nor one at its cap (or over its spend cap): a lapsed throttle would
       // otherwise read as the soonest reset and hand a capped account the
       // request, clearing its throttle on the way. The probe skips these too.
@@ -8413,6 +8472,9 @@ export class AccountManager {
         switchThreshold: a.switchThreshold ?? null,
         allowExtraUsage: a.allowExtraUsage === true,
         preferExtraUsage: a.preferExtraUsage === true,
+        // A last-resort account, held back from automatic selection until the
+        // rest of the pool is dry and the reset redeemer has had its turn.
+        afterResets: a.afterResets === true,
         // True while this account is the extra-usage fallback — serving past
         // its quota and billing for it. The one state `unavailable` alone
         // cannot tell apart from an account that is simply out.

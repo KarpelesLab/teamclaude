@@ -747,6 +747,9 @@ async function serverCommand() {
     // Both are read per request off this object (server.js) and the TUI already
     // persists them; without this a hand edit or another writer waited for a restart.
     config.eventLogging = diskConfig.eventLogging || 'hide';
+    // Read per request too (resolveStreamFailover), which normalises each
+    // field as it reads it, so it is copied raw.
+    config.streamFailover = diskConfig.streamFailover;
     // The fleet-wide message-thread declaration (see refusesThreadContinue) is
     // read per request off this object as well. When it changes, the accounts
     // on the global upstream get to report a refusal again, as they do when
@@ -929,7 +932,7 @@ async function serverCommand() {
       },
       // `p` key: on-demand fleet-wide quota refresh. The prober is constructed
       // after the TUI, so this is a thunk over the closure variable.
-      probeQuota: () => prober?.probeAll(),
+      probeQuota: () => prober?.probeAll({ forceProfile: true }),
       // ctrl-c / q from the TUI: funnel through the same idempotent shutdown as
       // POSIX signals (defined below). In raw mode ctrl-c never reaches the OS as
       // a signal, so without this the process would only tear down via keypress.
@@ -1214,7 +1217,7 @@ async function serverCommand() {
   // The web dashboard's one-shot probe button uses the same zero-spend action
   // as the TUI's `p` key. Assigned after construction because the hook object
   // is already shared with the server created above.
-  hooks.probeQuota = () => prober?.probeAll();
+  hooks.probeQuota = () => prober?.probeAll({ forceProfile: true });
   prober.start();
   // A money cap (accounts[].maxSpend) is judged against the month-to-date
   // figure only the probe refreshes — a response carries none — so with the
