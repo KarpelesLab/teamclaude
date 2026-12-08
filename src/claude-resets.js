@@ -296,11 +296,11 @@ export class ClaudeResetRedeemer {
   /**
    * The fleet hold: armed by a reset that landed or may have, it stops the next
    * refusal — and the rest of this one's walk — spending a sibling's reset on
-   * top of it. Kept on the accounts' saved quota (`claudeResetHoldUntil`), so a
-   * restart minutes after a claim that may have landed does not spend another;
-   * the latest any account carries holds them all. The latest this process
-   * armed counts as well, because an account removed while its claim was in
-   * flight takes its saved hold out of the fleet.
+   * top of it. Kept on the saved quota (`claudeResetHoldUntil`) of every Claude
+   * account, so a restart minutes after a claim that may have landed does not
+   * spend another even when the claimed account is gone; the latest any account
+   * carries holds them all. The latest this process armed counts as well, for
+   * when no listed account is stamped with it.
    */
   get fleetHoldUntil() {
     let until = this.heldUntil;
@@ -316,11 +316,17 @@ export class ClaudeResetRedeemer {
    * @param {number} until
    */
   _holdFleet(account, until) {
-    account.quota ??= {};
-    const held = account.quota.claudeResetHoldUntil;
-    if (!Number.isFinite(held) || until >= held) this.fleetHoldStartedAt = this.now();
-    account.quota.claudeResetHoldUntil = Number.isFinite(held) ? Math.max(held, until) : until;
-    this.heldUntil = Math.max(this.heldUntil, until);
+    const previous = this.fleetHoldUntil;
+    if (until >= previous) this.fleetHoldStartedAt = this.now();
+    // An account added during a longer hold has no stamp of it, and after a
+    // restart it may be the only account left.
+    const fleetUntil = Math.max(previous, until);
+    for (const a of this.am.accounts || []) {
+      if (!this._isClaude(a)) continue;
+      a.quota ??= {};
+      a.quota.claudeResetHoldUntil = fleetUntil;
+    }
+    this.heldUntil = fleetUntil;
   }
 
   /** Every status read, including auto-redeem and post-claim quota reapply.

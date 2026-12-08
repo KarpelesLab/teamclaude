@@ -1,6 +1,7 @@
 {
   "proxy": {
     "port": 3456,
+    "maxBodyBytes": 67108864,
     "apiKey": "tc-change-me-to-a-secret",
     "clientKeys": [
       { "name": "laptop", "key": "tc-laptop-own-secret" },
@@ -16,13 +17,15 @@
     "drainTimeoutSeconds": 0,
     "cliproxyApi": "off",
     "controlPlane": "client",
-    "usageHistory": false
+    "usageHistory": false,
+    "usageHistorySessions": false
   },
   "upstream": "https://api.anthropic.com",
   "switchThreshold": 0.98,
   "stripOverageHeaders": false,
   "synthesizeQuotaHeaders": false,
   "poolQuotaHeaders": false,
+  "streamFailover": { "hops": 1, "retries": 0, "retryDelaySeconds": 5 },
   "distributeSessions": false,
   "compactBeforeSwitch": false,
   "persistSessionAffinity": false,

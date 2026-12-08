@@ -58,6 +58,20 @@ test('a rate-limit 429 fails over once to an idle sibling', async () => {
   });
 });
 
+// A failover after a success would send the answered request again. The extra
+// answer is a success too, so only the attempt count can show it.
+test('a served request reaches upstream once, also when requests overlap', async () => {
+  await withFleet((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  }, async ({ proxyPort, seen }) => {
+    assert.equal((await post(proxyPort)).status, 200);
+    const overlapping = await Promise.all([post(proxyPort), post(proxyPort)]);
+    assert.deepEqual(overlapping.map(r => r.status), [200, 200]);
+    assert.equal(seen.length, 3, `three requests, upstream saw ${seen.length} attempts`);
+  });
+});
+
 // Never onto an account already tried. a refuses the credential (a 403 fails
 // the request over and leaves a in rotation), then b answers a rate-limit 429:
 // the only idle sibling is a, which this request has tried, so there is no hop
@@ -189,6 +203,35 @@ test('a fleet-wide 429 stops after one hop instead of walking every account', as
   });
 });
 
+// Unlike the test above, a third account here would serve, so only the one-hop
+// budget keeps the request from reaching it.
+test('a second rate-limit 429 goes back to the client even when a third account would serve', async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    const token = tokenOf(req);
+    seen.push(token);
+    if (token !== 't-c') {
+      res.writeHead(429, { 'retry-after': '300', 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([...accounts(),
+    { name: 'c', type: 'oauth', accessToken: 't-c', refreshToken: 'r', expiresAt: Date.now() + HOUR },
+  ], 0.98, { refreshFn: async () => { throw new Error('no refresh'); } });
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` });
+  const proxyPort = await listen(proxy);
+  try {
+    const { status } = await post(proxyPort);
+    assert.equal(status, 429);
+    assert.deepEqual(seen, ['t-a', 't-b']);
+  } finally { proxy.close(); upstream.close(); }
+});
+
 // #156: a 529 is the provider saying it is overloaded, not a statement about
 // this account. Surfacing it turned a provider transient into a client failure.
 test('an upstream 529 fails over instead of reaching the client', async () => {
@@ -239,6 +282,40 @@ test('a quota-rejection 429 still rotates as before', async () => {
     assert.deepEqual(seen, ['t-a', 't-b']);
     assert.equal(am.accounts[0].status, 'throttled', 'a quota rejection still throttles the account');
   });
+});
+
+// The one-hop budget covers rate limits only; a quota rejection still rotates
+// (docs/routing.md: "A **quota rejection** (a 429 carrying
+// `...unified-*-status: rejected`) is durable exhaustion and rotates").
+test('a hop\'s destination that answers a quota rejection rotates on', async () => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    const token = tokenOf(req);
+    seen.push(token);
+    if (token === 't-a' || token === 't-b') {
+      res.writeHead(429, {
+        'retry-after': '1',
+        ...(token === 't-b' ? { 'anthropic-ratelimit-unified-5h-status': 'rejected' } : {}),
+        'content-type': 'application/json',
+      });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([...accounts(),
+    { name: 'c', type: 'oauth', accessToken: 't-c', refreshToken: 'r', expiresAt: Date.now() + HOUR },
+  ], 0.98, { refreshFn: async () => { throw new Error('no refresh'); } });
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` });
+  const proxyPort = await listen(proxy);
+  try {
+    const { status } = await post(proxyPort);
+    assert.equal(status, 200);
+    assert.deepEqual(seen, ['t-a', 't-b', 't-c']);
+  } finally { proxy.close(); upstream.close(); }
 });
 
 test('isPaused reports the rate-limit pause selection does not model', () => {

@@ -17,6 +17,7 @@ import { applySchema, SchemaTooNewError } from './schema.js';
  * @property {string} path
  * @property {() => number} now
  * @property {((label: string, err: Error) => void)|null} onError
+ * @property {boolean} sessions  whether raw rows carry the session and upstream request ids
  * @property {import('node:sqlite').DatabaseSync|null} db
  * @property {Record<string, import('node:sqlite').StatementSync>} stmts
  * @property {Map<string, DimCache>} dims
@@ -66,8 +67,8 @@ const STATEMENTS = {
   insertDim: 'INSERT OR IGNORE INTO dim (kind, label) VALUES (?, ?)',
   selectDim: 'SELECT id FROM dim WHERE kind = ? AND label = ?',
   insertUsage: `INSERT INTO usage
-      (ts, caller_id, model_id, account_id, tokens, input, cache_read, cache_write, output, status, cost_micro, capped)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (ts, caller_id, model_id, account_id, tokens, input, cache_read, cache_write, output, status, cost_micro, capped, session_id, request_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   upsertHourly: `INSERT INTO usage_hourly
       (caller_id, model_id, account_id, hour, req, tokens, input, cache_read, cache_write, output, refusals, capped)
     VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
@@ -93,15 +94,19 @@ const STATEMENTS = {
  * database that will not open leaves `disabled` set and every later call a
  * no-op; a corrupt one is renamed aside and recreated, because corruption does
  * not self-heal and losing history beats refusing to serve.
- * @param {{ path: string, now?: () => number, onError?: ((label: string, err: Error) => void)|null }} opts
+ *
+ * `sessions` (proxy.usageHistorySessions) lets each raw row carry the client's
+ * session id and the upstream's request id. Off, both columns stay NULL.
+ * @param {{ path: string, now?: () => number, onError?: ((label: string, err: Error) => void)|null, sessions?: boolean }} opts
  * @returns {Store}
  */
-export function openUsageStore({ path, now = Date.now, onError = null }) {
+export function openUsageStore({ path, now = Date.now, onError = null, sessions = false }) {
   /** @type {Store} */
   const store = {
     path,
     now,
     onError,
+    sessions: sessions === true,
     db: null,
     stmts: {},
     dims: new Map([['caller', newDim()], ['model', newDim()], ['account', newDim()]]),
@@ -292,7 +297,7 @@ export function checkpoint(store) {
 
 /**
  * Drop rows past retention. Raw rows go at 90 days and rollup rows at 400, so
- * the rollup — the thing actually served for 7d and 30d — can be rebuilt from
+ * the rollup — the thing actually served for 24h, 7d and 30d — can be rebuilt from
  * nothing but itself after a bug in the aggregation.
  * @param {Store} store
  * @param {number} [at]

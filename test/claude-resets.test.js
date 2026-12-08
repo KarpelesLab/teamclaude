@@ -283,8 +283,8 @@ test('no verdict on one account: no sibling is spent in the same refusal', async
   assert.equal(calls.claim.length, 1);
 });
 
-// The hold is saved on the account it was armed for, and a removed account is
-// no longer among those fleetHoldUntil reads.
+// The answer can arrive after its account is gone; the hold is then stamped on
+// the accounts that remain.
 test('a claim on an account removed while it was in flight still holds the rest of the fleet off', async () => {
   for (const verdict of [{ result: 'reset', resetsLeft: 0, cleared: ['seven_day_overage_included'] }, { error: 'socket hang up' }]) {
     const h = harness({ accounts: [oauth('a'), oauth('b')], claim: () => {
@@ -293,6 +293,24 @@ test('a claim on an account removed while it was in flight still holds the rest 
     } });
     await h.redeemer.maybeRedeemForPool(h.am.accounts);
     assert.deepEqual(h.am.accounts.map(a => a.name), ['a'], 'b, which waits longest, was claimed on and removed');
+    const next = await h.redeemer.maybeRedeemForPool(h.am.accounts);
+    assert.equal(next.redeemed, false); assert.match(next.reason, /holding off/, JSON.stringify(verdict));
+    assert.deepEqual(h.calls.claim, ['b']);
+  }
+});
+
+// With no account left to stamp, only the redeemer's in-memory hold stops an
+// account added next from spending a second reset.
+test('a claim on the only Claude account, removed while it was in flight, still holds off an account added after it', async () => {
+  for (const verdict of [{ result: 'reset', resetsLeft: 0, cleared: ['seven_day_overage_included'] }, { error: 'socket hang up' }]) {
+    const h = harness({ accounts: [oauth('b')], claim: () => {
+      h.am.removeAccount(0);
+      return verdict;
+    } });
+    await h.redeemer.maybeRedeemForPool(h.am.accounts);
+    assert.equal(h.am.accounts.length, 0);
+    h.am.addAccount(oauth('c'));
+    Object.assign(fableSpent(h.am.accounts[0], DAY), { status: 'throttled', rateLimitedUntil: Date.now() + H });
     const next = await h.redeemer.maybeRedeemForPool(h.am.accounts);
     assert.equal(next.redeemed, false); assert.match(next.reason, /holding off/, JSON.stringify(verdict));
     assert.deepEqual(h.calls.claim, ['b']);
@@ -327,6 +345,44 @@ test('the fleet hold is saved with the quota state, so a restart does not lift i
   const saved = am.exportQuotaState();
   // A fresh process: new manager, new redeemer, nothing held in memory.
   const { am: am2, redeemer: r2, calls } = harness({ accounts: [oauth('a'), oauth('b')] });
+  am2.restoreQuotaState(saved);
+  const r = await r2.maybeRedeemForPool(am2.accounts);
+  assert.equal(r.redeemed, false); assert.match(r.reason, /holding off/);
+  assert.equal(calls.claim.length, 0);
+});
+
+test('the fleet hold survives a restart that no longer has the account it was armed on', async () => {
+  for (const verdict of [{ result: 'reset', resetsLeft: 0, cleared: ['seven_day_overage_included'] }, { error: 'socket hang up' }]) {
+    const { am, redeemer, calls: first } = harness({ accounts: [oauth('a'), oauth('b')], claim: () => verdict });
+    await redeemer.maybeRedeemForPool(am.accounts);
+    assert.deepEqual(first.claim, ['b'], 'b, which waits longest, was claimed on');
+    const saved = am.exportQuotaState();
+    // b is removed while the proxy is stopped, so the next start has only a.
+    const { am: am2, redeemer: r2, calls } = harness({ accounts: [oauth('a')] });
+    am2.restoreQuotaState(saved);
+    const r = await r2.maybeRedeemForPool(am2.accounts);
+    assert.equal(r.redeemed, false, JSON.stringify(verdict));
+    assert.match(r.reason, /holding off/);
+    assert.equal(calls.claim.length, 0);
+  }
+});
+
+test('a shorter hold armed inside a longer one saves the longer on every account', async () => {
+  const MIN = 60_000;
+  let clock = Date.now();
+  const { am, redeemer } = harness({ claim: n => (n === 1 ? { result: 'reset', resetsLeft: 1, cleared: ['seven_day_overage_included'] } : { error: 'socket hang up' }) });
+  redeemer.now = () => clock;
+  assert.equal((await redeemer.maybeRedeemForPool(am.accounts)).redeemed, true);
+  const fleetUntil = redeemer.fleetHoldUntil;
+  am.addAccount(oauth('b'));
+  clock += 5 * MIN;
+  const manual = await redeemer.redeemGrant(am.accounts[0], 'opus55-launch-promax-20260921', { manual: true });
+  assert.equal(manual.uncertain, true);
+  assert.deepEqual(am.accounts.map(a => a.quota.claudeResetHoldUntil), [fleetUntil, fleetUntil]);
+  am.removeAccount(0);
+  const saved = am.exportQuotaState();
+  const { am: am2, redeemer: r2, calls } = harness({ accounts: [oauth('b')] });
+  r2.now = () => clock + 35 * MIN;
   am2.restoreQuotaState(saved);
   const r = await r2.maybeRedeemForPool(am2.accounts);
   assert.equal(r.redeemed, false); assert.match(r.reason, /holding off/);

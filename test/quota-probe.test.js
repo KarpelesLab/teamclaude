@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { normalizeUsageBucket, findScopedWeeklyLimit, normalizeUsagePayload } from '../src/oauth.js';
 import { AccountManager, isFableModel, parseRequestModel } from '../src/account-manager.js';
 import { Prober, MAX_PROBE_INTERVAL_MS, probeApplicable } from '../src/prober.js';
+import * as qt from '../test-helpers/quota-table.js';
 
 function oauth(name, extra = {}) {
   return { name, type: 'oauth', accessToken: 't-' + name, expiresAt: Date.now() + 3600_000, ...extra };
@@ -544,4 +545,44 @@ test('prober clamps its interval so the timer cannot overflow', () => {
   const huge = new Prober(am, { intervalMs: Number.MAX_SAFE_INTEGER, probeFn: async () => ({}), log: () => {} });
   assert.equal(huge.intervalMs, MAX_PROBE_INTERVAL_MS, 'the constructor clamps too');
   assert.equal(new Prober(am, { intervalMs: NaN, log: () => {} }).intervalMs, 0, 'a non-number is off');
+});
+
+// What one usage-probe payload stores. Session and weekly facts follow the
+// header path (docs/quota.md#accounts-without-a-5-hour-window); a family is
+// cleared only when an enumeration leaves it out
+// (docs/quota.md#revalidating-a-spent-family-bucket); every fresh weekly
+// reading, scoped ones included, feeds the burn-rate learner
+// (docs/routing.md#adaptive-distribution). Payloads go through
+// normalizeUsagePayload, as every caller's do, so a Fable reading arrives both
+// as its own field and in the scoped map.
+test('applyUsageData: payload in, stored fields out', (t) => {
+  const r5h = qt.NOW + 2 * qt.HOUR;
+  const r7d = qt.NOW + 3 * qt.DAY;
+  const at = (/** @type {number} */ ms) => new Date(ms).toISOString();
+  const scoped = (/** @type {string} */ name, /** @type {number|null} */ percent, /** @type {number|null} */ reset) =>
+    ({ kind: 'weekly_scoped', group: 'weekly', percent, resets_at: reset && at(reset), scope: { model: { display_name: name } } });
+  const spentFable = { unified7dFable: 0.99, unified7dFableReset: r7d, unified7dFableSeenAt: qt.NOW - 60_000 };
+  qt.quotaTable(t, {
+    config: qt.oauth,
+    read: (am, payload) => am.applyUsageData(0, normalizeUsagePayload(payload, qt.NOW)),
+    rows: [
+      { row: 'both windows', input: { five_hour: { utilization: 20, resets_at: at(r5h) }, seven_day: { utilization: 40, resets_at: at(r7d) } },
+        want: { unified5h: 0.2, unified5hReset: r5h, unified7d: 0.4, unified7dReset: r7d, weeklyWindowStated: true, sessionWindowStated: true } },
+      { row: 'a weekly reading with no reset keeps the stored reset', quota: { unified7dReset: r7d }, input: { seven_day: { utilization: 40, resets_at: null } },
+        want: { unified7d: 0.4, unified7dReset: r7d } },
+      { row: 'a 5-hour reading alone is a Team seat', input: { five_hour: { utilization: 20, resets_at: at(r5h) } },
+        want: { weeklyWindowStated: false } },
+      { row: 'a 5-hour reset with no utilization says nothing', quota: { weeklyWindowStated: true }, input: { five_hour: { utilization: null, resets_at: at(r5h) } },
+        want: { weeklyWindowStated: true } },
+      { row: 'a listed family with no reading keeps its spent reading', quota: spentFable,
+        input: { limits: [scoped('Fable', null, null)] },
+        want: spentFable },
+      { row: 'every fresh weekly reading reaches the learner',
+        input: { seven_day: { utilization: 40, resets_at: at(r7d) }, limits: [scoped('Fable', 50, r7d), scoped('Mythos', 30, r7d)] },
+        want: { learned: [['scoped:fable', 0.5], ['scoped:mythos', 0.3], ['unified7d', 0.4], ['unified7dFable', 0.5]] } },
+      { row: 'a gating session reading that is still reported is no session reset',
+        quota: { unified5h: 0.99, unified5hReset: r5h, sessionWindowStated: true }, input: { five_hour: { utilization: 99, resets_at: at(r5h) } },
+        want: { unified5h: 0.99, sessionReset: false } },
+    ],
+  });
 });

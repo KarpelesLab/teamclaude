@@ -1,4 +1,4 @@
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 // Group keys precede ts in usage_group so the 5h aggregate reads one index
 // range per group instead of building a temporary B-tree. usage_ts is what the
@@ -54,12 +54,23 @@ ALTER TABLE usage ADD COLUMN capped INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage_hourly ADD COLUMN capped INTEGER NOT NULL DEFAULT 0;
 `;
 
+// The Claude Code session a request belonged to and the upstream's id for the
+// response the client received (proxy.usageHistorySessions). Nullable with no
+// default, so adding them rewrites no rows, and every row written before this
+// or with the setting off reads NULL. Raw rows only: the hourly rollup stays
+// keyed by caller, model and account.
+const V3 = `
+ALTER TABLE usage ADD COLUMN session_id TEXT;
+ALTER TABLE usage ADD COLUMN request_id TEXT;
+`;
+
 // Index i takes a database at user_version i to i+1. Append only: an entry that
 // has ever shipped has already run against a file somebody still has.
 /** @type {((db: import('node:sqlite').DatabaseSync) => void)[]} */
 const MIGRATIONS = [
   (db) => db.exec(V1),
   (db) => db.exec(V2),
+  (db) => db.exec(V3),
 ];
 
 export class SchemaTooNewError extends Error {
