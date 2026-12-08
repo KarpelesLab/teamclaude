@@ -747,6 +747,9 @@ async function serverCommand() {
     // Both are read per request off this object (server.js) and the TUI already
     // persists them; without this a hand edit or another writer waited for a restart.
     config.eventLogging = diskConfig.eventLogging || 'hide';
+    // Read per request too (resolveStreamFailover), which normalises each
+    // field as it reads it, so it is copied raw.
+    config.streamFailover = diskConfig.streamFailover;
     // The fleet-wide message-thread declaration (see refusesThreadContinue) is
     // read per request off this object as well. When it changes, the accounts
     // on the global upstream get to report a refusal again, as they do when

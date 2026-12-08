@@ -2858,7 +2858,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
-      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage };
+      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), streamFailover: resolveStreamFailover(config), cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -4253,6 +4253,41 @@ export function resolveStreamPeekBounds() {
   };
 }
 
+// What an in-stream failure may spend before it is relayed (`streamFailover`).
+// One hop and no retry is the default: a second account refusing the same way
+// is usually the provider talking. It is not always. When a provider is short
+// of capacity it refuses a share of all requests for seconds at a time, on
+// every account at once, and tells the client to stay away for minutes; the
+// same account then answers the same request a few seconds later. A pool that
+// sees this can let the failure walk more siblings (`hops`), and once they have
+// all refused, wait and go around again (`retries`, `retryDelaySeconds`).
+const DEFAULT_STREAM_FAILOVER = Object.freeze({ hops: 1, retries: 0, retryDelayMs: 5000 });
+const STREAM_FAILOVER_MAX_RETRIES = 5;
+const STREAM_FAILOVER_MAX_RETRY_DELAY_SECONDS = 60;
+
+/**
+ * `config.streamFailover`, read per request. A field that is not a whole
+ * number in range (a finite number, for the delay) keeps its default, so a
+ * slip in one field does not switch the others off.
+ * @param {any} config
+ * @returns {{ hops: number, retries: number, retryDelayMs: number }}
+ */
+export function resolveStreamFailover(config) {
+  const raw = config?.streamFailover;
+  if (!raw || typeof raw !== 'object') return DEFAULT_STREAM_FAILOVER;
+  const whole = (/** @type {unknown} */ v, /** @type {number} */ max) =>
+    typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= max;
+  const delay = raw.retryDelaySeconds;
+  return {
+    // No ceiling of its own: the accounts that can take the request bound it.
+    hops: whole(raw.hops, Number.MAX_SAFE_INTEGER) ? raw.hops : DEFAULT_STREAM_FAILOVER.hops,
+    retries: whole(raw.retries, STREAM_FAILOVER_MAX_RETRIES) ? raw.retries : DEFAULT_STREAM_FAILOVER.retries,
+    retryDelayMs: typeof delay === 'number' && Number.isFinite(delay) && delay >= 0 && delay <= STREAM_FAILOVER_MAX_RETRY_DELAY_SECONDS
+      ? delay * 1000
+      : DEFAULT_STREAM_FAILOVER.retryDelayMs,
+  };
+}
+
 // What the wall clock resolves to when it beats a read.
 const STREAM_PEEK_TIMED_OUT = Symbol('stream peek timed out');
 
@@ -4638,6 +4673,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Same reason: a ctx built by an external caller carries no log settings.
   ctx.logLevel ??= DEFAULT_LOG_LEVEL;
   ctx.logMaxBodyBytes ??= DEFAULT_LOG_MAX_BODY_BYTES;
+  ctx.streamFailover ??= DEFAULT_STREAM_FAILOVER;
   // Whether THIS attempt dials via sx.org. Undefined on the first call → derive
   // from the default policy ('always' routes; 'off'/'429' start direct).
   const route = useSx === undefined ? !!(sx?.useByDefault()) : useSx;
@@ -5901,24 +5937,45 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // way is the provider talking, not the account — keyed on the first
     // decisive event instead of the status. The sibling is picked first so a
     // request with nowhere to hop to is never held for nothing. Never for a
-    // pinned request, as for the 429 hop above.
-    if (!creditsRecheck && ctx.pinnedIndex == null && isStreaming && upstreamRes.status < 400 && upstreamBody && !res.headersSent
-        && !ctx.streamFailureHopped && retryCount < maxRetries) {
-      const alt = accountManager.pickAlternate(
-        indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
-        ctx.model, ctx.advisorModel, ctx.provider,
-      );
-      if (alt && !accountManager.isPaused(alt.index)) {
+    // pinned request, as for the 429 hop above. `streamFailover` widens the
+    // budget for a pool that wants it (see DEFAULT_STREAM_FAILOVER): more hops
+    // per pass, and a pause and another pass once the hops are spent.
+    if (!creditsRecheck && ctx.pinnedIndex == null && isStreaming && upstreamRes.status < 400 && upstreamBody && !res.headersSent) {
+      const policy = ctx.streamFailover;
+      const hops = ctx.streamFailureHops || 0;
+      const retries = ctx.streamFailureRetries || 0;
+      let alt = hops < policy.hops && retryCount < maxRetries
+        ? accountManager.pickAlternate(
+          indicesOf([...ctx.tried, ...(ctx.rolledOff || []), account]),
+          ctx.model, ctx.advisorModel, ctx.provider,
+        )
+        : null;
+      if (alt && accountManager.isPaused(alt.index)) alt = null;
+      const mayRetry = retries < policy.retries;
+      if (alt || mayRetry) {
         const peeked = await peekStreamFailure(upstreamBody);
         upstreamBody = peeked.body;
-        if (peeked.failureCode && !accountManager.isPaused(alt.index)) {
+        if (peeked.failureCode && alt && !accountManager.isPaused(alt.index)) {
           await peeked.cancel();
-          ctx.streamFailureHopped = true;
+          ctx.streamFailureHops = hops + 1;
           ctx.hopTo = alt;
           ctx.tried.add(account);
           console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${account.name}" (${peeked.failureCode}) — failing over once to "${alt.name}"`);
           if (clientGone(res)) { ctx.abandoned = true; return; }
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+        }
+        if (peeked.failureCode && mayRetry) {
+          await peeked.cancel();
+          ctx.streamFailureRetries = retries + 1;
+          ctx.streamFailureHops = 0;
+          console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${account.name}" (${peeked.failureCode}) with its hops spent — retrying in ${policy.retryDelayMs / 1000}s (retry ${retries + 1} of ${policy.retries})`);
+          await waitForRetry(policy.retryDelayMs, ctx.signal);
+          if (clientGone(res)) { ctx.abandoned = true; return; }
+          // The accounts this pass spent are what the wait was for. Like a
+          // hold, the retry is a new attempt and not one more failover, so it
+          // starts with the hop budget whole; `retries` bounds the loop.
+          forgetRecoverableFailures(ctx);
+          return forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir, sx, route);
         }
         // The hold was real time, and the client may have left during it.
         if (clientGone(res)) { await peeked.cancel(); ctx.abandoned = true; return; }
