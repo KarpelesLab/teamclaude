@@ -25,6 +25,7 @@ import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expir
 import { isLongLived } from './long-lived.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
 import { isSelfProxy } from './upstream-proxy.js';
+import { stripsAdvisorTool } from './tool-sanitize.js';
 import { envVar } from './brand.js';
 import { accountCredit, cycleBounds, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
@@ -1447,6 +1448,7 @@ export class AccountManager {
    * @param {string|null} [advisorModel]
    */
   capBars(account, model = null, advisorModel = null, { pinned = false, recheckFamily = false } = {}) {
+    advisorModel = this._advisorOn(account, advisorModel);
     return this.capExceeded(account, model)
       || (advisorModel && this.advisorEligibility !== 'prefer' ? this._familyCapExceeded(account, advisorModel) : null)
       // Not a cap, but the same kind of bar, needed on the same paths: these
@@ -2759,9 +2761,10 @@ export class AccountManager {
     let another = false;
     for (const account of this.accounts) {
       if (exclude?.has(account.index)) continue;
+      const advisor = this._advisorOn(account, advisorModel);
       // Even the executor-only walk must not retry a known advisor refusal.
-      if (this._familyRefused(account, advisorModel)) held.push(account.index);
-      else if (this._familyCapExceeded(account, advisorModel)) capped.push(account.index);
+      if (advisor && this._familyRefused(account, advisor)) held.push(account.index);
+      else if (advisor && this._familyCapExceeded(account, advisor)) capped.push(account.index);
       else if (this._isAvailable(account, model, null)) another = true;
     }
     const barred = another ? [...held, ...capped] : held;
@@ -4414,7 +4417,7 @@ export class AccountManager {
     // the fleet. A 429 hop keeps the advisor when no account can serve the
     // request at all (_advisorReach answers 0 of 0), so without this a spent
     // fleet under 'prefer' refused the hop its fallback account could serve.
-    if (advisorModel && this.advisorEligibility !== 'prefer' && !this._routeAllows(account, advisorModel)) return null;
+    if (advisorModel && this.advisorEligibility !== 'prefer' && !stripsAdvisorTool(account) && !this._routeAllows(account, advisorModel)) return null;
     // The executor's caps were read above; the advisor's family is its own.
     if (this.capBars(account, model, advisorModel)) return null;
     // `quota` is reported ahead of `upstream-rejected`, so a rejected account
@@ -4423,6 +4426,19 @@ export class AccountManager {
     if (this._maxUtilization(account, model) < 1 && account.quota.unifiedStatus !== 'rejected') return 'free';
     if (!account.allowExtraUsage || account.quota.spend?.enabled === false) return null;
     return 'paid';
+  }
+
+  /**
+   * The advisor model as it bears on `account`: null when the account drops
+   * the advisor tool (`stripRequestFields: ["tools.advisor"]`), since the
+   * advisor call never runs there and its caps, refusals and routes are not
+   * that account's business.
+   * @param {Record<string, any>|undefined} account
+   * @param {string|null|undefined} advisorModel
+   * @returns {string|null}
+   */
+  _advisorOn(account, advisorModel) {
+    return advisorModel && !stripsAdvisorTool(account) ? advisorModel : null;
   }
 
   /** @param {Record<string, any>|undefined} account
@@ -4442,7 +4458,7 @@ export class AccountManager {
    * Returns one of: 'disabled', 'spend-capped', 'capped', 'throttled', 'error',
    * 'entitlement', 'model-unsupported', 'credits-required', 'exhausted', 'upstream-rejected', 'quota',
    * 'route', 'routing', 'credential', 'billing', 'advisor-capped', 'advisor-quota',
-   * 'advisor-route', 'cordoned'.
+   * 'advisor-route', 'advisor-stripped', 'cordoned'.
    * @param {Record<string, any>|undefined} account
    * @param {string|null} [model]
    * @param {string|null} [advisorModel]
@@ -4535,7 +4551,14 @@ export class AccountManager {
     // The money cap on the advisor's family reads as `spend-capped`, not
     // `advisor-capped`: the reason is the account's bill, whichever model's
     // bucket showed it, and `advisor-capped` names a maxUsage cap.
-    if (advisorModel) {
+    // An account that drops the advisor tool cannot serve the advisor at all,
+    // so it reads like one no route allows it on: off the fleet under
+    // 'strict' while another account can serve both models, and the
+    // main-model-only walk (or 'prefer') still reaches it. A pin is served
+    // without the advisor.
+    if (advisorModel && stripsAdvisorTool(account)) {
+      if (!named) return 'advisor-stripped';
+    } else if (advisorModel) {
       const advisorCap = this._familyCapExceeded(account, advisorModel);
       if (advisorCap === 'spend') return 'spend-capped';
       if (advisorCap) return 'advisor-capped';
@@ -6818,7 +6841,7 @@ export class AccountManager {
       // A routed/owned model must not fall back to an ineligible account —
       // neither the executor's nor an advisor's.
       if (model && !this._routeAllows(account, model)) continue;
-      if (advisorModel && !this._routeAllows(account, advisorModel)) continue;
+      if (this._advisorOn(account, advisorModel) && !this._routeAllows(account, advisorModel)) continue;
       // Nor one at its cap (or over its spend cap): a lapsed throttle would
       // otherwise read as the soonest reset and hand a capped account the
       // request, clearing its throttle on the way. The probe skips these too.

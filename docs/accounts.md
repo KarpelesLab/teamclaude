@@ -993,6 +993,23 @@ A [Z.ai GLM Coding Plan](https://docs.z.ai/devpack/tool/claude) is the same shap
 
 Its 5-hour and weekly windows show up in `teamclaude status` (see [third-party backend quota](quota.md#third-party-backend-quota)). `priority: 100` makes it a fallback once the Claude accounts are spent — and then the `modelMap` above rewrites the Claude names onto GLM. A [route](routing.md#model-routes) matching `glm-*` sends a session to it on purpose, but a route only restricts who serves the models it matches; it does not keep the account out of ordinary rotation for the rest, so keep the priority high either way.
 
+[Amazon Bedrock](https://docs.aws.amazon.com/bedrock/)'s Anthropic route takes a Bedrock API key in `x-api-key`, so it is an `apikey` account with its regional `upstream` and the Bedrock model IDs in `modelMap`. Two things Claude Code sends must be stripped, or it fails on the first request: Bedrock checks `metadata.user_id` against a pattern Claude Code's value does not match, and it does not support the advisor tool (`400 tool type 'advisor_20260301' is not supported`). `tools.advisor` drops the tool along with its history and beta token, and selection then treats the account as one that cannot run the advisor (see [`stripRequestFields`](configuration.md#fields)):
+
+```json
+{
+  "name": "bedrock",
+  "type": "apikey",
+  "apiKey": "your-bedrock-api-key",
+  "upstream": "https://bedrock-runtime.us-west-2.amazonaws.com/anthropic",
+  "priority": 100,
+  "stripRequestFields": ["metadata", "tools.advisor"],
+  "modelMap": {
+    "claude-opus-5-5": "global.anthropic.claude-opus-5-5",
+    "claude-haiku-5-5": "global.anthropic.claude-haiku-5-5"
+  }
+}
+```
+
 Reserve the backend for sessions that explicitly ask for its models with a [route](routing.md#model-routes):
 
 ```json

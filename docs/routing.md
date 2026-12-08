@@ -232,6 +232,8 @@ The counts are the accounts that can serve the request right now, and how many o
 
 In both modes, no account able to serve the advisor at all means main-model-only routing, as before.
 
+An account that drops the advisor tool ([`stripRequestFields: ["tools.advisor"]`](configuration.md#fields), for a backend without it) can never serve the advisor, whatever its quota: it is counted like one no route allows for the advisor's model, and its `maxUsage` cap on the advisor's family does not bar it, since the advisor call never runs there. A `TC_ACCT` or session pin to it is served without the advisor.
+
 An account's [`maxUsage`](quota.md#per-account-usage-caps) cap on the advisor's family is read in both modes: while another account can serve the request, selection and a failover hop stay off an account whose cap bars that family, since the advisor call would cross it. When no other account can serve the request, the mode decides. Under `"strict"` the cap is a cap: the request is not sent to that account, a `TC_ACCT` or session pin to it gets the exhausted answer, and a fleet with nowhere else to send the request answers that no account can serve it. Under `"prefer"` the request is routed by its main model as usual and a pin stays where it is pinned, so a cap on the advisor's family never refuses a request by itself, and the advisor call can cross it.
 
 Unwanted models can be rejected outright with [`blockedModels`](configuration.md#fields) instead of being forwarded — a model no account can serve otherwise gets rate-limited upstream and hangs the pipeline.
