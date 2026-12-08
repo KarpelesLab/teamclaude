@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream, existsSync } from 'node:fs';
 import net from 'node:net';
+import { join } from 'node:path';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
@@ -53,7 +54,9 @@ import { captureEarlyConsole } from './early-log.js';
 import { RemoteControl, createAttachSession } from './tui-remote.js';
 import { SxManager } from './sx.js';
 import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installKind, updateAvailableFromCache, updateCommandFor, PKG_NAME } from './updater.js';
-import { renderStatus, formatPercent } from './status-renderer.js';
+import { renderStatus, formatPercent, localAIText } from './status-renderer.js';
+import { LocalAI, resolveLocalAIConfig, localAIHome } from './local-ai.js';
+import { installOxinfer, listInstalled } from './oxinfer-install.js';
 import { sanitizeText, safeLine, shellWord } from './safe-text.js';
 import { parseEndsAt, describeEndsAt } from './ends-at.js';
 import { modelLabel } from './model.js';
@@ -352,6 +355,10 @@ switch (command) {
     await callbackCommand();
     process.exit(0);
     break;
+  case 'local':
+    await localCommand();
+    process.exit(0);
+    break;
   case 'version':
   case '--version':
   case '-V':
@@ -459,6 +466,12 @@ async function serverCommand() {
     process.exit(1);
   }
   const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: config.distributeSessions, expiryRouting: config.expiryRouting, sessionAdvice: config.sessionAdvice, preferSoonestWeeklyReset: config.preferSoonestWeeklyReset, switchOnSessionReset: config.switchOnSessionReset, advisorEligibility: config.advisorEligibility, adaptive, listener: localListener(config) });
+  // The managed oxinfer instance behind `localAI` (local-ai.js). Configured
+  // now, started once the port is open (autoStart) or by the first request
+  // that needs it.
+  const localAI = new LocalAI({ configPath: getConfigPath(), log: (line) => console.log(line) });
+  await localAI.configure(config.localAI, { launch: false });
+  process.on('exit', () => localAI.killNow());
   // Names the activity log's session column from Claude Code's own on-disk
   // session titles. Built whether or not the TUI runs, so a reload has one
   // object to reconfigure.
@@ -781,6 +794,10 @@ async function serverCommand() {
     // Read by the prober off this object per cycle, like the switch above.
     config.probeDisabledAccounts = diskConfig.probeDisabledAccounts === true;
     config.blockedModels = Array.isArray(diskConfig.blockedModels) ? diskConfig.blockedModels : [];
+    // Local AI: a changed block stops the instance (and starts it again when
+    // autoStart is on); a removed or disabled one stops it for good.
+    config.localAI = diskConfig.localAI;
+    await localAI.configure(diskConfig.localAI);
     // Resolved off this object per request (server.js compactAskFor), so the
     // assignment is the whole application, and removing the key turns it off.
     config.compactBeforeSwitch = diskConfig.compactBeforeSwitch;
@@ -996,6 +1013,9 @@ async function serverCommand() {
 
   // Expose reload to the proxy's control endpoint (works with or without TUI).
   hooks.reload = reloadAccounts;
+  // The managed oxinfer instance, for the forwarding path, the passthrough
+  // routes and the MCP tools.
+  hooks.localAI = localAI;
   hooks.persistAccounts = () => atomicConfigUpdate(mergeAccountsOnto);
 
   // Account controls for the dashboard's POST /teamclaude/{priority,disable}.
@@ -1075,6 +1095,8 @@ async function serverCommand() {
       eventLoop: eventLoopMonitor.status(),
     },
     callbackSync: credentialSync.summary(),
+    // The managed oxinfer instance (local-ai.js): state, pid, port, version.
+    localAI: localAI.status(),
     probe: prober?.getStatus() || {
       enabled: false,
       intervalSeconds: config.quotaProbeSeconds || 0,
@@ -1149,6 +1171,9 @@ async function serverCommand() {
     // benign runtime handler so a later 'error' is logged rather than thrown.
     server.removeListener('error', onListenError);
     server.on('error', err => console.error(`[TeamClaude] Server error: ${err.message}`));
+    // Local AI starts with the server when the config asks (localAI.autoStart);
+    // otherwise the first request that needs it starts it.
+    if (localAI.enabled() && localAI.config()?.autoStart) localAI.startInBackground();
     // Announce an egress proxy, especially one inherited from the environment:
     // it changes where every upstream byte goes, and a value nobody typed here
     // should never be in force silently.
@@ -1303,10 +1328,15 @@ async function serverCommand() {
       // The requests that finished while draining moved quota and usage
       // counters after the save above, and the periodic save is already off.
       await persistQuotaState();
+      // The local oxinfer instance goes with the server that started it, once
+      // the requests it was serving have finished.
+      await localAI.stop().catch(() => {});
       closeUsageStore(usageStore);
       process.exit(0);
     }
     closeUsageStore(usageStore);
+    // The local oxinfer instance goes with the server that started it.
+    await localAI.stop().catch(() => {});
     // Don't linger waiting on keep-alive / streaming connections: actively
     // destroy them so server.close() can complete promptly, and hard-exit after a
     // short grace period in case anything still hangs.
@@ -2061,6 +2091,71 @@ async function statusCommand() {
     if (err?.message) console.error(`Details: ${err.message}`);
     process.exit(1);
   }
+}
+
+// ── local ───────────────────────────────────────────────────
+
+// `teamclaude local install` downloads and verifies oxinfer for local AI;
+// `teamclaude local status` shows the running server's instance, or what is
+// configured and installed when no server answers.
+async function localCommand() {
+  const sub = args[1];
+  const config = await loadOrCreateConfig();
+  const home = localAIHome(getConfigPath());
+  if (sub === 'install') {
+    /** @type {import('./local-ai.js').LocalAIConfig|null} */
+    let cfg = null;
+    try {
+      cfg = resolveLocalAIConfig(config.localAI, { home });
+    } catch (/** @type {any} */ err) {
+      console.error(`Bad localAI setting in ${getConfigPath()}: ${err.message}`);
+      process.exit(1);
+    }
+    if (cfg?.binary) {
+      console.log(`localAI.binary is set (${cfg.binary}): that executable is used, and nothing is downloaded.`);
+      return;
+    }
+    const version = argValue('--version') || cfg?.version || 'latest';
+    try {
+      const installed = await installOxinfer(version, join(home, 'oxinfer'), { log: (/** @type {string} */ line) => console.log(line.replace(/^\[TeamClaude\] /, '')) });
+      console.log(`oxinfer ${installed.version}${installed.fresh ? ' installed' : ' already installed'}`);
+      console.log(`  binary:  ${installed.binary}`);
+      console.log(`  release: ${installed.asset}, sha256 ${installed.digest} (checked against the GitHub release)`);
+      console.log(`  binary sha256 ${installed.binarySha256} (checked again at each launch)`);
+    } catch (/** @type {any} */ err) {
+      console.error(`Could not install oxinfer: ${err.message}`);
+      process.exit(1);
+    }
+    return;
+  }
+  if (sub === 'status' || sub === undefined) {
+    try {
+      const res = await fetch(`http://localhost:${config.proxy.port}/teamclaude/status`, {
+        headers: { 'x-api-key': config.proxy.apiKey },
+        signal: AbortSignal.timeout(5_000),
+      });
+      const data = await res.json();
+      console.log(`Local AI    ${localAIText(data.localAI)}`);
+      if (data.localAI?.models?.length) console.log(`  models    ${data.localAI.models.join(', ')}${data.localAI.imageModel ? ` (images: ${data.localAI.imageModel})` : ''}`);
+      for (const line of data.localAI?.log || []) console.log(`  | ${line}`);
+      return;
+    } catch {
+      console.log(`No server answers on port ${config.proxy.port}.`);
+    }
+    try {
+      const cfg = resolveLocalAIConfig(config.localAI, { home });
+      console.log(`localAI: ${cfg?.enabled ? 'enabled' : 'not enabled'}${cfg?.binary ? `, binary ${cfg.binary}` : `, version ${cfg?.version ?? 'latest'}`}`);
+    } catch (/** @type {any} */ err) {
+      console.log(`localAI: bad setting: ${err.message}`);
+    }
+    const installs = await listInstalled(join(home, 'oxinfer'));
+    if (!installs.length) console.log('No oxinfer installed (teamclaude local install).');
+    for (const i of installs) console.log(`Installed: oxinfer ${i.version} at ${i.binary} (release sha256 ${i.digest})`);
+    return;
+  }
+  console.error('Usage: teamclaude local install [--version X.Y.Z]   Download and verify oxinfer');
+  console.error('       teamclaude local status                     Show the local AI instance');
+  process.exit(1);
 }
 
 // ── attach ──────────────────────────────────────────────────
@@ -3779,6 +3874,9 @@ Commands:
   callback status     Show who is signed in to callback.net
   callback sync       Reconcile the running server with the store now
   callback logout     Revoke that session and forget it
+  local install       Download oxinfer for local AI (localAI.version), verify
+                      its SHA-256 against the GitHub release, and install it
+  local status        Show the local AI instance (state, pid, port, version)
   update              Check npm for a newer teamclaude and install it
   version             Print the installed version
   help                Show this help

@@ -1061,6 +1061,8 @@ claude --model 'deepseek-v4-pro[1m]'
 
 Model names with brackets (e.g. `deepseek-v4-pro[1m]`) must be quoted in the shell.
 
+To run a model on your own machine instead, see [Local AI](local-ai.md): TeamClaude launches oxinfer, and an account with `"localAI": true` routes to it.
+
 ### Message threads
 
 Claude Code keeps the conversation on the server once a thread exists: the first `/v1/messages` body carries `thread: {"type": "create"}` with the whole messages array, and every later one carries `thread: {"type": "continue"}` with only the new delta. A backend that keeps no thread state ignores the unknown field and answers the delta on its own, so from the second turn onward the model no longer sees the conversation — and nothing anywhere reports an error.

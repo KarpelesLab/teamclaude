@@ -58,6 +58,10 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
   if (status.server?.startedAt || status.server?.uptimeSeconds != null) {
     lines.push(`${paint.dim('Server'.padEnd(12))} ${formatServerSummary(status.server, now)}`);
   }
+  // The managed oxinfer instance (local-ai.js), only when the config has one.
+  if (status.localAI?.enabled || status.localAI?.state === 'error') {
+    lines.push(`${paint.dim('Local AI'.padEnd(12))} ${localAIText(status.localAI)}`);
+  }
   // Only when the fleet runs out within the forecast horizon (#550).
   const fleetForecast = fleetForecastText(status.fleetForecast, now);
   if (fleetForecast) lines.push(`${paint.dim('Fleet'.padEnd(12))} ${paint.yellow(fleetForecast)}`);
@@ -187,6 +191,7 @@ export const UNAVAILABLE_TEXT = {
   billing: 'upstream billing refused usage (held, then retried); check billing or purchase credits',
   credential: 'upstream rejected its API key with a 401 (cooldown, then retried)',
   route: 'no route allows this account',
+  'local-only': 'local AI: serves only the models its modelMap or a route sends it',
   'advisor-quota': "advisor model's weekly bucket spent",
   'advisor-route': 'no route allows the advisor model',
   'advisor-stripped': 'drops the advisor tool (stripRequestFields: tools.advisor)',
@@ -196,6 +201,35 @@ export const UNAVAILABLE_TEXT = {
 // The `billing` reason on a key with a `credit` setting, held until the
 // credit renews rather than for a cooldown (AccountManager.markBillingRejected).
 const BILLING_CREDIT_TEXT = 'upstream billing refused usage: the credit is spent until the cycle renews (re-enable to retry sooner)';
+
+/**
+ * The local AI instance in one line, from the status payload's `localAI`.
+ * Strings in it come off the wire, so each is bounded and sanitized.
+ * @param {Record<string, any>|null|undefined} local
+ * @returns {string}
+ */
+export function localAIText(local) {
+  if (!local) return 'not configured';
+  const version = local.version ? `oxinfer ${safeLine(local.version, 16)}` : 'oxinfer';
+  switch (local.state) {
+    case 'running':
+      return `running: ${version}, pid ${Number(local.pid) || '?'}, port ${Number(local.port) || '?'}`;
+    case 'starting':
+      return `starting ${version}`;
+    case 'installing':
+      return 'installing oxinfer';
+    case 'stopped':
+      return local.idle
+        ? `stopped after ${Number(local.idleShutdownMinutes) || '?'} idle minutes; the next local request starts it`
+        : 'stopped; the next local request starts it';
+    case 'error':
+      return `error: ${safeLine(local.error || 'unknown', 160)}${local.restartAt ? ` (retry at ${safeLine(local.restartAt, 30)})` : ''}`;
+    case 'disabled':
+      return 'not enabled';
+    default:
+      return safeLine(local.state, 20);
+  }
+}
 
 /**
  * The paid-overage warning line, or null when this account cannot bill and
