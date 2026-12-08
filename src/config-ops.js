@@ -554,3 +554,18 @@ export function renameAccount(config, query, newName, spec = {}) {
   }
   return { from, name, routes };
 }
+
+/**
+ * Remove an account from the configured list, credentials included.
+ *
+ * @param {any} config
+ * @param {string} query
+ * @param {{ orgFilter?: string }} [spec]
+ * @returns {{ name: string, removed: true }}
+ */
+export function removeAccount(config, query, spec = {}) {
+  const account = resolveConfiguredAccount(config, query, spec.orgFilter);
+  const idx = (config.accounts || []).indexOf(account);
+  if (idx >= 0) config.accounts.splice(idx, 1);
+  return { name: account.name, removed: true };
+}
