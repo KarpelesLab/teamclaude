@@ -785,6 +785,7 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   ['/teamclaude/priority', 'a client key cannot change accounts'],
   ['/teamclaude/disable', 'a client key cannot change accounts'],
   ['/teamclaude/account-cordon', 'a client key cannot change accounts'],
+  ['/teamclaude/account-remove', 'a client key cannot remove accounts'],
   // Not a config write, but it moves every conversation on the account.
   ['/teamclaude/account-release', 'a client key cannot release pins'],
   // Not a config write, but it names a session and moves it: one tenant must
@@ -1244,6 +1245,49 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           if (!known) console.error('[TeamClaude] Account control failed:', message);
           res.writeHead(known ? 400 : 500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: known ? message : 'account change failed; see the proxy log' }));
+        }
+        return;
+      }
+
+      // Remove an account from the config file and reload the running fleet,
+      // the headless equivalent of `teamclaude remove`. There is no undo, so
+      // client keys and keyless remote callers are refused.
+      if (req.method === 'POST' && req.url === '/teamclaude/account-remove') {
+        /** @param {number} code @param {Record<string, any>} payload */
+        const reply = (code, payload) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(payload)); };
+        if (!hooks.removeAccount) { reply(501, { ok: false, error: 'account removal not supported' }); return; }
+        if (!hooks.reload) { reply(501, { ok: false, error: 'reload not supported' }); return; }
+        if (req.tcClient) { reply(403, { ok: false, error: 'a client key cannot remove accounts' }); return; }
+        const keyless = keylessMcpRefusal(req.headers, req.socket.remoteAddress, config.proxy, boundHost(), 'the account removal route');
+        if (keyless) { reply(403, { ok: false, error: keyless }); return; }
+        let body;
+        try {
+          body = JSON.parse(await readControlBody(req) || '{}') ?? {};
+        } catch (err) {
+          const tooLarge = /** @type {Error} */ (err).message === 'body too large';
+          reply(tooLarge ? 413 : 400, { ok: false, error: tooLarge ? 'request body too large' : 'invalid request body' });
+          return;
+        }
+        if (typeof body.account !== 'string' || !body.account.trim()) {
+          reply(400, { ok: false, error: 'missing "account"' });
+          return;
+        }
+        try {
+          const result = await hooks.removeAccount(body.account.trim(), { orgFilter: body.org });
+          try {
+            await hooks.reload();
+          } catch (err) {
+            console.error('[TeamClaude] Reload after account removal failed:', /** @type {Error} */ (err).message);
+            reply(500, { ok: false, error: 'saved to the config file, but the reload failed; see the proxy log' });
+            return;
+          }
+          console.log(`[TeamClaude] Removed account "${safeLine(result.name, 64)}" (control endpoint)`);
+          reply(200, { ok: true, name: result.name, removed: true });
+        } catch (err) {
+          const known = err instanceof ConfigOpError;
+          const message = /** @type {Error} */ (err).message;
+          if (!known) console.error('[TeamClaude] Account removal failed:', message);
+          reply(known ? 400 : 500, { ok: false, error: known ? message : 'account removal failed; see the proxy log' });
         }
         return;
       }
@@ -2175,7 +2219,8 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 // fleet; the whole prefix is the fix, not a growing allowlist of sub-paths.
 // Artifacts (deploy, read, list, comments) are served under /api/frame/*, owned
 // by the client's user like the identity plane above; a rotated account's token
-// sees them as not found.
+// sees them as not found. The Artifact tool's MCP server, /api/artifacts/mcp,
+// answers for the same user: rotated, each call listed another account's.
 //
 // The claude.ai connector list (/v1/mcp_servers) is the same plane. Claude Code
 // calls each listed connector on mcp-proxy.anthropic.com, a host this proxy
@@ -2228,7 +2273,7 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 const CLIENT_CREDENTIAL_PATHS = [
   '/api/auth/trusted_devices/',
   '/v1/privacy-consents/',
-  '/v1/code/', '/api/oauth/', '/api/frame/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
+  '/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
 ];
 
 // Bootstrap, policy, feature flags and registry access belong to the client
@@ -4152,7 +4197,13 @@ export function exhaustedDetails(candidates, retryAfter, resetAt) {
 // The lifecycle events a Responses stream emits before it has committed to any
 // output. While only these have been seen the stream is undecided and the peek
 // keeps reading; the first event that is not one of them decides it.
-const SSE_UNCOMMITTED_EVENTS = new Set(['response.created', 'response.queued', 'response.in_progress']);
+//
+// `response.metadata` is one of them: the ChatGPT backend sends it (moderation
+// metadata, no output) between `response.in_progress` and the refusal, so a
+// peek that let it decide released every refused stream as an answer and the
+// hop never ran. On a stream that answers it arrives after the first delta,
+// which has decided the peek by then.
+const SSE_UNCOMMITTED_EVENTS = new Set(['response.created', 'response.queued', 'response.in_progress', 'response.metadata']);
 
 /**
  * The failure codes that name the provider or the account rather than the
