@@ -2,24 +2,26 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, writeFile, stat, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  approvalUrl, callbackBase, callbackClientId, CALLBACK_CLIENT_ID, loginCallback, refreshCallbackToken,
+  approvalUrl, callbackBase, callbackClientId, CALLBACK_CLIENT_ID, loginCallback, pkcePair, pkceChallenge, refreshCallbackToken,
   getCallbackAuthPath, loadCallbackToken, saveCallbackToken, clearCallbackToken,
   callbackCall, callbackApi, callbackWhoami, logoutCallback, callbackTokenLapsed, CALLBACK_PHISHING_WARNING,
 } from '../src/callback-auth.js';
 
-// Sign-in to callback.net: a poll-token OAuth2 flow. The client asks for a poll
-// token, shows a URL, and polls until the user has approved in a browser; the
-// poll answers with a code, the code buys a token. Everything here runs against
-// a stand-in for the platform's REST API that speaks its real shapes: the
-// `{ result, data }` envelope, `{ retry: true }` for a poll with nothing yet,
-// a BARE token document from the form-posted OAuth2:token, bare OpenID claims
-// from OAuth2:me, and `invalid_request_token` / `token_expired` for an access
-// token that has lapsed.
+// Sign-in to callback.net: an authorization-code flow with PKCE whose
+// redirect_uri is `showcode:`. The client prints a URL carrying the S256
+// challenge; callback.net shows the code once the user approves; the user pastes
+// it; the code and the verifier buy a token. Everything here runs against a
+// stand-in for the platform that speaks its real shapes: the `{ result, data }`
+// envelope, a BARE token document from the form-posted OAuth2:token, bare
+// OpenID claims from OAuth2:me, and `invalid_request_token` / `token_expired`
+// for an access token that has lapsed. "Opening" the approval URL against the
+// stand-in is approving it: it answers with the code it would show.
 
 const CLIENT = 'oaap-test00-aaaa-bbbb-cccc-dddddddd';
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -33,47 +35,55 @@ function readBody(req) {
 }
 
 /**
- * The stand-in API. `state` is the test's to read and to steer:
- * `pollsBeforeApproval` empty polls, then the code; `access` is the access
- * token the API currently honours, `refresh` the refresh token it accepts.
+ * The stand-in API. `state` is the test's to read and to steer: `access` is the
+ * access token the API currently honours, `refresh` the refresh token it
+ * accepts. `codes` maps each code the approval page has shown to the request
+ * that page was opened with; a code is good once.
  */
 async function mockApi(t, overrides = {}) {
   const state = {
-    pollsBeforeApproval: 0, access: 'at-1', refresh: 'rt-1', nextAccess: 2,
-    seen: [], revoked: [], refuseRefresh: false, xox: undefined, lifetime: 900,
+    access: 'at-1', refresh: 'rt-1', nextAccess: 2, nextCode: 1, codes: new Map(),
+    seen: [], revoked: [], refuseRefresh: false, tokenReply: null,
     ...overrides,
   };
   const json = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
+  const oauthError = (res, error, description) => json(res, 400, { result: 'error', code: 400, token: `error_${error}`, error: description });
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
+    if (url.pathname === '/_rest/OAuth2:auth') {
+      // The approval page, approved: it shows the code, bound to what the URL asked.
+      const q = Object.fromEntries(url.searchParams);
+      if (q.client_id !== CLIENT) return oauthError(res, 'invalid_client_id', 'Invalid value for client_id');
+      const code = `code-${state.nextCode++}`;
+      state.codes.set(code, q);
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      return res.end(code);
+    }
     const path = url.pathname.replace('/_special/rest/', '');
     const raw = await readBody(req);
     const auth = req.headers.authorization || null;
     state.seen.push({ method: req.method, path, auth, raw, type: req.headers['content-type'] || null, rest: req.headers['sec-rest-http'] || null });
 
-    if (path === `OAuth2/App/${CLIENT}:token_create`) {
-      return json(res, 200, { result: 'success', data: { polltoken: 'poll-1', lifetime: state.lifetime, xox: state.xox } });
-    }
-    if (path === `OAuth2/App/${CLIENT}:token_poll`) {
-      if (JSON.parse(raw).polltoken !== 'poll-1') return json(res, 403, { result: 'error', code: 403, token: 'error_login_required', error: 'Access denied' });
-      if (state.pollsBeforeApproval > 0) { state.pollsBeforeApproval--; return json(res, 200, { result: 'success', data: { retry: true } }); }
-      return json(res, 200, { result: 'success', data: state.pollReply ?? { response: { code: 'code-1' } } });
-    }
-    if (path.startsWith('OAuth2/App/')) {
-      return json(res, 404, { result: 'error', code: 404, token: 'error_not_found', error: 'Not Found: OAuth2\\App' });
-    }
     if (path === 'OAuth2:token') {
       const form = Object.fromEntries(new URLSearchParams(raw));
-      if (form.client_id !== CLIENT) return json(res, 400, { result: 'error', code: 400, token: 'error_invalid_client_id', error: 'Invalid value for client_id on field client_id' });
-      if (form.grant_type === 'authorization_code' && form.code === 'code-1') {
-        return json(res, 200, { access_token: state.access, refresh_token: state.refresh, token_type: 'Bearer', expires_in: 3600 });
+      if (form.client_id !== CLIENT) return oauthError(res, 'invalid_client_id', 'Invalid value for client_id on field client_id');
+      if (form.grant_type === 'authorization_code') {
+        const shown = state.codes.get(form.code);
+        if (!shown) return oauthError(res, 'invalid_grant', 'Invalid grant');
+        state.codes.delete(form.code);
+        if (form.redirect_uri !== 'showcode:' || shown.redirect_uri !== 'showcode:') return oauthError(res, 'invalid_grant', 'redirect_uri mismatch');
+        if (shown.code_challenge_method !== 'S256' || typeof form.code_verifier !== 'string'
+          || createHash('sha256').update(form.code_verifier).digest('base64url') !== shown.code_challenge) {
+          return oauthError(res, 'invalid_grant', 'PKCE verification failed');
+        }
+        return json(res, 200, state.tokenReply ?? { access_token: state.access, refresh_token: state.refresh, token_type: 'Bearer', expires_in: 3600 });
       }
       if (form.grant_type === 'refresh_token' && form.refresh_token === state.refresh && !state.refuseRefresh) {
         state.access = `at-${state.nextAccess++}`;
         // No refresh_token restated: the old one stays good.
         return json(res, 200, { access_token: state.access, token_type: 'Bearer', expires_in: 3600 });
       }
-      return json(res, 400, { result: 'error', code: 400, token: 'error_invalid_grant', error: 'Invalid grant' });
+      return oauthError(res, 'invalid_grant', 'Invalid grant');
     }
     if (path === 'OAuth2:me') {
       if (!auth) return json(res, 403, { result: 'redirect', code: 403, exception: 'Exception\\Login', error: 'Identification required to access private API', redirect_url: '/login' });
@@ -116,25 +126,31 @@ async function tempConfig(t) {
   return dir;
 }
 
-const noSleep = async () => {};
+/** Approve a sign-in URL the way the user would, and read the code it shows. */
+async function approve(url) {
+  const res = await fetch(url);
+  assert.equal(res.status, 200, `approving ${url}`);
+  return res.text();
+}
 
 // ── the pieces ───────────────────────────────────────────────
 
-test('the approval URL is the API\'s own, or a short link only when it looks like one', () => {
+test('the approval URL is the API\'s own, asks for showcode:, and carries the S256 challenge', () => {
   const base = 'https://www.callback.net';
-  const full = approvalUrl(base, CLIENT, 'poll-1');
-  const u = new URL(full);
+  const { verifier, challenge } = pkcePair();
+  // 32 random bytes, base64url without padding; the challenge is its SHA-256.
+  assert.match(verifier, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(challenge, createHash('sha256').update(verifier).digest('base64url'));
+  assert.equal(pkceChallenge(verifier), challenge);
+  assert.notEqual(pkcePair().verifier, verifier, 'a fresh verifier each time');
+
+  const u = new URL(approvalUrl(base, CLIENT, challenge));
   assert.equal(u.origin, base);
   assert.equal(u.pathname, '/_rest/OAuth2:auth');
-  assert.deepEqual(Object.fromEntries(u.searchParams), { response_type: 'code', client_id: CLIENT, redirect_uri: 'polltoken:poll-1', scope: 'profile user_credentials' });
-  // The platform's short links come without a scheme.
-  assert.equal(approvalUrl(base, CLIENT, 'poll-1', 'oid.jp/P2KA3Z'), 'https://oid.jp/P2KA3Z');
-  assert.equal(approvalUrl(base, CLIENT, 'poll-1', 'https://oid.jp/P2KA3Z'), 'https://oid.jp/P2KA3Z');
-  // Anything else is not taken on trust: another scheme, a query, a path that
-  // goes somewhere, terminal escapes, a non-string.
-  for (const odd of ['http://oid.jp/P2KA3Z', 'javascript:alert(1)', 'oid.jp/a?next=evil', 'oid.jp/a/b', 'oid.jp/\x1b[2J', 'localhost/x', '', null, 7, { a: 1 }]) {
-    assert.equal(approvalUrl(base, CLIENT, 'poll-1', odd), full, JSON.stringify(odd));
-  }
+  assert.deepEqual(Object.fromEntries(u.searchParams), {
+    response_type: 'code', client_id: CLIENT, redirect_uri: 'showcode:', scope: 'profile user_credentials',
+    code_challenge: challenge, code_challenge_method: 'S256',
+  });
 });
 
 test('the API origin can only be overridden to https, or to plain http on this machine', () => {
@@ -158,64 +174,77 @@ test('the client id is the built-in one unless the environment names another', (
 
 // ── signing in ───────────────────────────────────────────────
 
-test('sign-in polls until the approval arrives, then trades the code for a token', async (t) => {
-  const api = await mockApi(t, { pollsBeforeApproval: 2, xox: 'oid.jp/AbC123' });
+test('sign-in shows the URL, takes the pasted code, and trades it with the verifier for a token', async (t) => {
+  const api = await mockApi(t);
   const urls = [];
-  const sleeps = [];
   const token = await loginCallback({
     clientId: CLIENT, base: api.base, now: () => 1_000_000,
-    onUrl: (url, info) => urls.push([url, info.lifetimeSeconds]),
-    sleep: async (ms) => { sleeps.push(ms); },
+    onUrl: (url) => urls.push(url),
+    // Pasted with the stray whitespace a terminal paste brings along.
+    readCode: async () => `  ${await approve(urls[0])}\n`,
   });
-  assert.deepEqual(urls, [['https://oid.jp/AbC123', 900]]);
-  assert.equal(sleeps.length, 2, 'one pause per empty poll');
+  assert.equal(urls.length, 1);
+  const shown = new URL(urls[0]);
+  assert.equal(`${shown.origin}${shown.pathname}`, `${api.base}/_rest/OAuth2:auth`);
+  assert.equal(shown.searchParams.get('redirect_uri'), 'showcode:');
+  assert.equal(shown.searchParams.get('code_challenge_method'), 'S256');
   // Stamped with when it was signed in, which tells this sign-in from the next.
   assert.deepEqual(token, { access_token: 'at-1', refresh_token: 'rt-1', token_type: 'Bearer', expires_in: 3600, client_id: CLIENT, obtained_at: 1_000_000, signed_in_at: 1_000_000 });
 
-  const paths = api.state.seen.map((s) => s.path);
-  assert.deepEqual(paths, [
-    `OAuth2/App/${CLIENT}:token_create`,
-    `OAuth2/App/${CLIENT}:token_poll`, `OAuth2/App/${CLIENT}:token_poll`, `OAuth2/App/${CLIENT}:token_poll`,
-    'OAuth2:token',
-  ]);
-  // The API calls ask for the JSON envelope; the token exchange is a form post.
-  assert.equal(api.state.seen[0].rest, 'false');
-  assert.deepEqual(JSON.parse(api.state.seen[0].raw), { scope: 'profile user_credentials' }, 'the scope goes with token_create, since the short link carries none');
-  const exchange = api.state.seen.at(-1);
+  // One call: the exchange, a form post naming showcode: and the verifier that
+  // hashes to the challenge the URL carried.
+  assert.deepEqual(api.state.seen.map((s) => s.path), ['OAuth2:token']);
+  const exchange = api.state.seen[0];
   assert.equal(exchange.type, 'application/x-www-form-urlencoded');
-  assert.deepEqual(Object.fromEntries(new URLSearchParams(exchange.raw)), { client_id: CLIENT, grant_type: 'authorization_code', code: 'code-1' });
+  const { code_verifier: verifier, ...form } = Object.fromEntries(new URLSearchParams(exchange.raw));
+  assert.deepEqual(form, { client_id: CLIENT, grant_type: 'authorization_code', code: 'code-1', redirect_uri: 'showcode:' });
+  assert.equal(pkceChallenge(verifier), shown.searchParams.get('code_challenge'));
   assert.ok(api.state.seen.every((s) => s.auth === null), 'nothing is sent as anyone before the token exists');
 });
 
-test('without a short link the user is sent to the API\'s own authorization page', async (t) => {
+test('a code shown for someone else\'s sign-in is refused: it does not match this verifier', async (t) => {
   const api = await mockApi(t);
-  let shown = null;
-  await loginCallback({ clientId: CLIENT, base: api.base, onUrl: (url) => { shown = url; }, sleep: noSleep });
-  assert.equal(shown, `${api.base}/_rest/OAuth2:auth?response_type=code&client_id=${CLIENT}&redirect_uri=polltoken%3Apoll-1&scope=profile+user_credentials`);
+  // The phisher's sign-in: their URL, approved by the victim, and the code it showed.
+  const theirs = pkcePair();
+  const stolen = await approve(approvalUrl(api.base, CLIENT, theirs.challenge));
+  await assert.rejects(
+    loginCallback({ clientId: CLIENT, base: api.base, readCode: async () => stolen }),
+    (err) => err.token === 'error_invalid_grant' && /PKCE/.test(err.message),
+  );
+  // And an exchange that leaves the verifier out is refused too.
+  let url = '';
+  const noVerifier = (target, init) => {
+    const form = new URLSearchParams(init.body);
+    form.delete('code_verifier');
+    return fetch(target, { ...init, body: form.toString() });
+  };
+  await assert.rejects(
+    loginCallback({ clientId: CLIENT, base: api.base, fetchImpl: noVerifier, onUrl: (u) => { url = u; }, readCode: () => approve(url) }),
+    (err) => err.token === 'error_invalid_grant' && /PKCE/.test(err.message),
+  );
 });
 
-test('a sign-in nobody approves ends when the poll token does, not never', async (t) => {
-  const api = await mockApi(t, { pollsBeforeApproval: Infinity, lifetime: 120 });
-  // The clock is the test's: each pause moves it a minute, so the 2-minute poll
-  // token is dead after two.
-  let clock = 0;
-  await assert.rejects(
-    loginCallback({ clientId: CLIENT, base: api.base, now: () => clock, sleep: async () => { clock += 60_000; } }),
-    /not approved within 2 minutes/,
-  );
-  assert.equal(api.state.seen.filter((s) => s.path.endsWith(':token_poll')).length, 3);
+test('an empty pasted code is an error, and nothing is exchanged', async (t) => {
+  const api = await mockApi(t);
+  for (const pasted of ['', '   \n', undefined]) {
+    await assert.rejects(loginCallback({ clientId: CLIENT, base: api.base, readCode: async () => pasted }), /no authorization code was entered/);
+  }
+  assert.deepEqual(api.state.seen, []);
 });
 
 test('a reply that is not what the flow expects is an error, never a token', async (t) => {
-  const unknown = await mockApi(t);
-  await assert.rejects(loginCallback({ clientId: 'oaap-nope', base: unknown.base, sleep: noSleep }), (err) => {
-    assert.equal(err.token, 'error_not_found');
-    assert.equal(err.code, 404);
+  const api = await mockApi(t, { tokenReply: { token_type: 'Bearer' } });
+  let url = '';
+  await assert.rejects(
+    loginCallback({ clientId: CLIENT, base: api.base, onUrl: (u) => { url = u; }, readCode: () => approve(url) }),
+    /without an access token/,
+  );
+  await assert.rejects(loginCallback({ clientId: 'oaap-nope', base: api.base, readCode: async () => 'code-1' }), (err) => {
+    assert.equal(err.token, 'error_invalid_client_id');
+    assert.equal(err.code, 400);
     return true;
   });
-  const noCode = await mockApi(t, { pollReply: { response: { state: 'x' } } });
-  await assert.rejects(loginCallback({ clientId: CLIENT, base: noCode.base, sleep: noSleep }), /without an authorization code/);
-  await assert.rejects(loginCallback({ clientId: '', base: unknown.base }), /no callback\.net client id/);
+  await assert.rejects(loginCallback({ clientId: '', base: api.base }), /no callback\.net client id/);
 });
 
 // ── the stored token ─────────────────────────────────────────
@@ -372,7 +401,12 @@ test('signing out revokes the grant and forgets the token, reachable server or n
 
 // ── the command ──────────────────────────────────────────────
 
-function runCli(configPath, base, cliArgs) {
+/**
+ * Run `teamclaude callback ...`. By default the child's stdin is closed at once;
+ * with `approve`, the approval URL the child prints is approved and the code it
+ * shows is typed in, as the user would.
+ */
+function runCli(configPath, base, cliArgs, { approve: approveUrl = null } = {}) {
   // The child must not inherit a proxy from the shell: see test/README.md.
   const env = {
     ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1',
@@ -380,10 +414,19 @@ function runCli(configPath, base, cliArgs) {
   };
   for (const key of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(key) || /^TEAMROUTER_/.test(key)) delete env[key];
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cliPath, 'callback', ...cliArgs], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [cliPath, 'callback', ...cliArgs], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
-    child.stdout.setEncoding('utf8').on('data', (c) => { stdout += c; });
+    let answered = false;
+    child.stdin.on('error', () => {}); // a child that exits without reading
+    if (!approveUrl) child.stdin.end();
+    child.stdout.setEncoding('utf8').on('data', (c) => {
+      stdout += c;
+      const url = !answered && approveUrl && /^ {2}(http\S+\/_rest\/OAuth2:auth\S*)$/m.exec(stdout)?.[1];
+      if (!url) return;
+      answered = true;
+      approveUrl(url).then((code) => child.stdin.end(`${code}\n`), (err) => { child.kill(); reject(err); });
+    });
     child.stderr.setEncoding('utf8').on('data', (c) => { stderr += c; });
     child.on('error', reject);
     child.on('close', (code) => resolve({ code, stdout, stderr }));
@@ -401,12 +444,21 @@ test('teamclaude callback: login prints the URL and saves the token, status name
   assert.equal(before.code, 1);
   assert.match(before.stderr, /Not signed in to callback\.net/);
 
-  const login = await runCli(configPath, api.base, ['login', '--no-browser']);
+  // Nothing pasted: stdin ends before a code arrives, and the sign-in fails
+  // rather than waits.
+  const closed = await runCli(configPath, api.base, ['login', '--no-browser']);
+  assert.equal(closed.code, 1, closed.stdout);
+  assert.match(closed.stderr, /callback\.net sign-in failed: stdin closed before a code was entered/);
+  await assert.rejects(stat(tokenPath), { code: 'ENOENT' });
+
+  const login = await runCli(configPath, api.base, ['login', '--no-browser'], { approve });
   assert.equal(login.code, 0, login.stderr);
   // The phishing warning comes before the URL, so it is read before approving.
   const warnedAt = login.stdout.indexOf(CALLBACK_PHISHING_WARNING[0]);
   assert.ok(warnedAt >= 0 && warnedAt < login.stdout.indexOf('Open this URL'), login.stdout);
-  assert.ok(login.stdout.includes(`${api.base}/_rest/OAuth2:auth?response_type=code&client_id=${CLIENT}`), login.stdout);
+  assert.ok(login.stdout.includes(`${api.base}/_rest/OAuth2:auth?response_type=code&client_id=${CLIENT}&redirect_uri=showcode%3A&`), login.stdout);
+  assert.match(login.stderr, /Paste the code callback\.net shows after you approve: /);
+  assert.doesNotMatch(login.stdout, /Waiting for approval/);
   assert.match(login.stdout, /Signed in to callback\.net as Some One <someone@example\.com>/);
   const saved = JSON.parse(await readFile(tokenPath, 'utf8'));
   assert.equal(saved.access_token, 'at-1');
@@ -421,7 +473,7 @@ test('teamclaude callback: login prints the URL and saves the token, status name
   const again = await runCli(configPath, api.base, ['login', '--no-browser']);
   assert.equal(again.code, 0, again.stderr);
   assert.match(again.stdout, /Already signed in to callback\.net as Some One/);
-  assert.equal(api.state.seen.filter((s) => s.path.endsWith(':token_create')).length, 1);
+  assert.equal(api.state.seen.filter((s) => s.path === 'OAuth2:token').length, 1);
 
   const logout = await runCli(configPath, api.base, ['logout']);
   assert.equal(logout.code, 0, logout.stderr);

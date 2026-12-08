@@ -1,23 +1,24 @@
 // callback.net sign-in.
 //
-// A device-style OAuth2 flow, the one the platform behind callback.net offers a
-// CLI: the client asks the API for a POLL TOKEN, shows the user a URL whose
-// redirect_uri is `polltoken:<token>`, and polls until the user has approved in
-// a browser — any browser, on any machine, which is the point: no local callback
-// listener, so it works over SSH and in a container. The poll answers with an
-// authorization code, which is exchanged for an access and a refresh token.
+// An OAuth2 authorization-code flow with PKCE (S256) whose redirect_uri is
+// `showcode:`: once the user approves, callback.net shows the authorization
+// code on a page of its own instead of redirecting anywhere, and the user
+// pastes it back into the CLI. The browser can be on any machine and no local
+// callback listener is needed, so it works over SSH and in a container. The
+// code is useless without the PKCE verifier, which only the login that printed
+// the URL holds.
 //
-//   POST OAuth2/App/<client_id>:token_create        → { polltoken, lifetime, xox }
-//   (user opens  <base>/_rest/OAuth2:auth?...&redirect_uri=polltoken:<token>)
-//   POST OAuth2/App/<client_id>:token_poll          → { retry: true } | { response: { code } }
-//   POST OAuth2:token  grant_type=authorization_code → the token
-//   POST OAuth2:token  grant_type=refresh_token      → a fresh access token
+//   (user opens  <base>/_rest/OAuth2:auth?...&redirect_uri=showcode:&code_challenge=...)
+//   (callback.net shows the code; the user pastes it)
+//   POST OAuth2:token  grant_type=authorization_code + code_verifier -> the token
+//   POST OAuth2:token  grant_type=refresh_token                      -> a fresh access token
 //
 // The token is this install's own and has nothing to do with the pooled
 // accounts: it is kept in a file of its own beside the config (0600, written
 // atomically), never in the config, so nothing that reads or rewrites accounts
 // touches it.
 
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile, unlink } from 'node:fs/promises';
 import { getConfigPath, writeJsonAtomic } from './config.js';
 import { envVar } from './brand.js';
@@ -39,28 +40,27 @@ const REST_PREFIX = '/_special/rest/';
 // Nothing else, so the grant is as small a thing to lose as it can be.
 export const SCOPE = 'profile user_credentials';
 
-// The sign-in is a poll-token flow: whoever starts it gets the token once the
-// URL it printed is approved. So a phisher can start one on their own machine
-// and send the URL to someone signed in to callback.net; approving it hands
-// them that person's credential store, every pooled account token in it. The
-// only defence is the user's: approve a sign-in they started themselves, here.
-// Said at `callback login`, before the URL, and at every server start while
-// this install is signed in, so the habit is in place before anyone tries.
+// The redirect the sign-in names: callback.net shows the code on a page of its
+// own rather than sending it anywhere.
+export const SHOWCODE_REDIRECT = 'showcode:';
+
+// The code is shown to whoever approved, so the attack is a phisher starting a
+// sign-in on their own machine, sending the URL to someone signed in to
+// callback.net, and asking for the code it shows: that code, with the verifier
+// the phisher holds, is the victim's credential store. The only defence is the
+// user's. Said at `callback login`, before the URL, and at every server start
+// while this install is signed in, so the habit is in place before anyone tries.
 export const CALLBACK_PHISHING_WARNING = [
-  'Beware of phishing: only approve a callback.net sign-in that you started yourself,',
-  'from this app (`teamclaude callback login`), on your own machine, just now.',
-  'Never approve a callback.net link or code that someone sent you (chat, email,',
-  'an issue, a website): approving it gives them every account token synced there.',
+  'Beware of phishing: only start a callback.net sign-in yourself, from this app',
+  '(`teamclaude callback login`), and paste the code callback.net shows only into',
+  'that same teamclaude prompt on your own machine. Never give that code to anyone,',
+  'and never approve a callback.net link someone sent you: whoever holds the code',
+  'gets every account token synced there.',
 ];
-// token_poll is a long poll (the API holds it ~10s before answering "retry"),
-// so the per-request bound has to sit well above that.
+// The bound on one API request.
 const REQUEST_TIMEOUT_MS = 45_000;
 // A reply here is a few hundred bytes.
 const MAX_REPLY_BYTES = 1 << 20;
-// The pause after a poll that came back empty, before asking again.
-const POLL_PAUSE_MS = 1000;
-// Used when token_create does not say how long its poll token lives.
-const DEFAULT_POLL_LIFETIME_S = 900;
 // An access token this close to the end of its stated lifetime is renewed
 // before the call rather than after a refusal: not every endpoint reports a
 // lapsed token as one (`:lock` answers "Access denied").
@@ -205,7 +205,7 @@ function apiError(body, status) {
   // The platform reports an expired access token this way, and only this way.
   err.tokenExpired = body?.token === 'invalid_request_token' && body?.extra === 'token_expired';
   // No (or no longer any) session: a private endpoint answers with a redirect
-  // to the login page, a poll for a dead poll token with error_login_required.
+  // to the login page, or with error_login_required.
   err.loginRequired = body?.result === 'redirect' || body?.token === 'error_login_required'
     || body?.token === 'error_authentication_required' || (body?.token === 'invalid_request_token' && !err.tokenExpired);
   return err;
@@ -216,7 +216,7 @@ function apiError(body, status) {
  * rejects with a CallbackApiError when the API says no.
  *
  * @param {string} method
- * @param {string} path     e.g. `OAuth2/App/<id>:token_create`, `User/@`
+ * @param {string} path     e.g. `OAuth2:me`, `User/Credential`
  * @param {Record<string, any>|null} [params]
  * @param {CallOptions} [opts]
  * @returns {Promise<any>}
@@ -276,45 +276,55 @@ async function tokenRequest(form, { base = callbackBase(), fetchImpl = fetch, ti
 }
 
 /**
- * The URL the user opens to approve the sign-in.
- *
- * `token_create` may offer a short link (`xox`, e.g. `oid.jp/P2KA3Z`, with no
- * scheme). It is taken only when it is what it looks like — a host and a short
- * path — and always as https; anything else falls back to the full URL, which
- * is built here and so cannot be anything but the API's own origin.
+ * A fresh PKCE pair (RFC 7636, S256): 32 random bytes as the verifier, and the
+ * SHA-256 of it as the challenge, both base64url without padding.
+ * @returns {{ verifier: string, challenge: string }}
+ */
+export function pkcePair() {
+  const verifier = randomBytes(32).toString('base64url');
+  return { verifier, challenge: pkceChallenge(verifier) };
+}
+
+/**
+ * The S256 challenge for a verifier.
+ * @param {string} verifier
+ * @returns {string}
+ */
+export function pkceChallenge(verifier) {
+  return createHash('sha256').update(verifier).digest('base64url');
+}
+
+/**
+ * The URL the user opens to approve the sign-in. Built here, so it cannot be
+ * anything but the API's own origin.
  *
  * @param {string} base
  * @param {string} clientId
- * @param {string} polltoken
- * @param {unknown} [short]
+ * @param {string} codeChallenge  the S256 challenge of this sign-in's verifier
  * @returns {string}
  */
-export function approvalUrl(base, clientId, polltoken, short) {
-  if (typeof short === 'string') {
-    const bare = short.replace(/^https:\/\//i, '');
-    if (/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}\/[A-Za-z0-9_-]{1,64}$/i.test(bare)) return `https://${bare}`;
-  }
+export function approvalUrl(base, clientId, codeChallenge) {
   const url = new URL('/_rest/OAuth2:auth', base);
   url.searchParams.set('response_type', 'code');
   url.searchParams.set('client_id', clientId);
-  url.searchParams.set('redirect_uri', `polltoken:${polltoken}`);
+  url.searchParams.set('redirect_uri', SHOWCODE_REDIRECT);
   url.searchParams.set('scope', SCOPE);
+  url.searchParams.set('code_challenge', codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
   return url.toString();
 }
 
 /**
- * Sign in: create a poll token, hand the approval URL to `onUrl`, and wait for
- * the user to approve it. Resolves with the token (not yet saved).
- *
- * The wait is bounded by the poll token's own lifetime, which the API states;
- * past it the poll token is dead and no approval can arrive.
+ * Sign in: hand the approval URL to `onUrl`, read the code callback.net showed
+ * from `readCode`, and trade it, with this sign-in's PKCE verifier, for a
+ * token. Resolves with the token (not yet saved).
  *
  * @param {Object} [opts]
  * @param {string} [opts.clientId]
  * @param {string} [opts.base]
  * @param {typeof fetch} [opts.fetchImpl]
- * @param {(url: string, info: { lifetimeSeconds: number }) => void} [opts.onUrl]
- * @param {(ms: number) => Promise<void>} [opts.sleep]
+ * @param {(url: string) => void} [opts.onUrl]
+ * @param {() => Promise<string>} [opts.readCode]  the code the user pastes
  * @param {() => number} [opts.now]
  * @returns {Promise<CallbackToken>}
  */
@@ -323,36 +333,20 @@ export async function loginCallback({
   base = callbackBase(),
   fetchImpl = fetch,
   onUrl = () => {},
-  sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }),
+  readCode = async () => '',
   now = Date.now,
 } = {}) {
   if (!clientId) throw new Error('no callback.net client id is configured (set TEAMROUTER_CALLBACK_CLIENT_ID)');
-  const app = `OAuth2/App/${encodeURIComponent(clientId)}`;
-  const call = { base, fetchImpl };
-
-  // The scope goes to token_create as well as onto the URL: the short link the
-  // API hands back carries no query string, so this is where it learns it.
-  const created = await callbackApi('POST', `${app}:token_create`, { scope: SCOPE }, call);
-  const polltoken = created?.polltoken;
-  if (typeof polltoken !== 'string' || !polltoken) throw new Error('callback.net did not return a poll token');
-  const lifetimeSeconds = Number.isFinite(created.lifetime) && created.lifetime > 0 ? created.lifetime : DEFAULT_POLL_LIFETIME_S;
-  const deadline = now() + lifetimeSeconds * 1000;
-  onUrl(approvalUrl(base, clientId, polltoken, created.xox), { lifetimeSeconds });
-
-  for (;;) {
-    const polled = await callbackApi('POST', `${app}:token_poll`, { polltoken }, call);
-    const code = polled?.response?.code;
-    if (polled?.response && (typeof code !== 'string' || !code)) {
-      throw new Error('callback.net answered the sign-in without an authorization code');
-    }
-    if (code) {
-      const token = await tokenRequest({ client_id: clientId, grant_type: 'authorization_code', code }, call);
-      const at = now();
-      return /** @type {CallbackToken} */ ({ ...token, client_id: clientId, obtained_at: at, signed_in_at: at });
-    }
-    if (now() >= deadline) throw new Error(`the sign-in was not approved within ${Math.round(lifetimeSeconds / 60)} minutes`);
-    await sleep(POLL_PAUSE_MS);
-  }
+  const { verifier, challenge } = pkcePair();
+  onUrl(approvalUrl(base, clientId, challenge));
+  const code = String((await readCode()) ?? '').trim();
+  if (!code) throw new Error('no authorization code was entered');
+  const token = await tokenRequest({
+    client_id: clientId, grant_type: 'authorization_code', code,
+    redirect_uri: SHOWCODE_REDIRECT, code_verifier: verifier,
+  }, { base, fetchImpl });
+  const at = now();
+  return /** @type {CallbackToken} */ ({ ...token, client_id: clientId, obtained_at: at, signed_in_at: at });
 }
 
 /**

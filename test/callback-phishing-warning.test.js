@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import { CALLBACK_PHISHING_WARNING } from '../src/callback-auth.js';
 import { closedPort, spawnServer } from '../test-helpers/spawn-server.js';
 
-// An approved callback.net sign-in hands its session to whoever started it, so
-// a phisher who gets a signed-in user to approve their URL gets every synced
-// token. The server repeats the warning at every start while the install is
+// The code callback.net shows for an approved sign-in finishes the sign-in of
+// whoever started it, so a phisher who gets a signed-in user to approve their
+// URL and hand over the code gets every synced token. The server repeats the warning at every start while the install is
 // signed in (`callback login` prints it above the URL; see callback-auth.test.js).
 
 const CLIENT = 'oaap-test00-aaaa-bbbb-cccc-dddddddd';
