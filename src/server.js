@@ -34,6 +34,7 @@ import { createUsageRecorder, resolveUsageDimensions, usageDimensionHeaderNames 
 import { responsesEventUsage, isResponsesBody, normalizeResponsesUsage } from './responses-usage.js';
 import { classificationPath } from './classification-path.js';
 import { serveManagementMcp } from './mcp-tools.js';
+import { isLocalAIPath, serveLocalAIPassthrough } from './local-ai.js';
 import { isCliproxyPath, presentedManagementKey, serveCliproxyApi } from './cliproxy-api.js';
 import { codexSpentWindows, isAccountWideCodexWindow } from './codex-quota.js';
 import { atomicConfigUpdate } from './config.js';
@@ -160,6 +161,10 @@ const ERROR_BODY_INSPECTION_LIMIT = 64 * 1024;
 // the one to close. headersTimeout bounds an in-progress request's headers, not
 // the idle gap between them (measured), so it is deliberately left alone.
 export const KEEP_ALIVE_TIMEOUT_MS = 120_000;
+
+// How long a local-AI request may wait for its response head: oxinfer loads a
+// model inside the request that first names it, from disk and onto the GPU.
+const LOCAL_AI_HEADERS_TIMEOUT_MS = 30 * 60_000;
 
 // The `unavailableReason` verdicts a redeemed Codex reset credit actually
 // clears, and therefore the only ones worth spending one over. A redemption
@@ -1733,6 +1738,15 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       if (isControlPath(controlPath)) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'unknown teamclaude control route (check the path and the method)' }));
+        return;
+      }
+
+      // Local AI's extras (local-ai.js): images, audio and embeddings go to
+      // the managed oxinfer instance, past the same gates as /v1/messages.
+      // The whole namespace is answered here, on or off, so none of it is
+      // forwarded to Anthropic under a fleet credential.
+      if (isLocalAIPath(controlPath)) {
+        await serveLocalAIPassthrough(req, res, hooks.localAI);
         return;
       }
 
@@ -5110,6 +5124,31 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
   }
 
+  // A local-AI account (accounts[].localAI) is served by the managed oxinfer
+  // instance: started here when it is not running (it stops itself when
+  // idle), and its address and per-launch key are what this request uses.
+  // When it cannot be had the request is answered here: the account was
+  // chosen because the model is sent to it, so nothing else would serve it.
+  /** @type {{ url: string, key: string }|null} */
+  let localEndpoint = null;
+  if (account.localAI) {
+    try {
+      if (!hooks.localAI) throw new Error('local AI is not set up on this server');
+      localEndpoint = await hooks.localAI.ensureRunning();
+    } catch (/** @type {any} */ err) {
+      if (!res.headersSent && !clientGone(res)) {
+        ctx.status = 503;
+        ctx.delivered = true;
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          type: 'error',
+          error: { type: 'api_error', message: `Local AI (account "${safeLine(account.name, 64)}") is not available: ${safeLine(err?.message || String(err), 300)}` },
+        }));
+      }
+      return;
+    }
+  }
+
   // Build upstream request headers
   /** @type {import('node:http').OutgoingHttpHeaders} */
   const headers = {};
@@ -5139,8 +5178,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // both use a bearer token, Anthropic API keys use x-api-key, and Codex also
   // needs ChatGPT-Account-Id to scope the token to one account.
   applyAuthHeaders(headers, account);
+  if (localEndpoint) {
+    delete headers['authorization'];
+    headers['x-api-key'] = localEndpoint.key;
+  }
 
-  const upstreamUrl = `${upstreamFor(account, upstream)}${req.url}`;
+  const upstreamUrl = `${localEndpoint ? localEndpoint.url : upstreamFor(account, upstream)}${req.url}`;
   const method = req.method;
 
   // An upstream that keeps no thread state would receive only this turn's delta
@@ -5309,13 +5352,18 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         // any failover that lands back on it — leaves through that proxy, and
         // sx's per-attempt policy does not apply to it. Null for every other
         // account, where the fleet path is unchanged.
-        routing: account.routing || null,
+        routing: localEndpoint ? null : (account.routing || null),
+        // The local instance is on loopback: straight there, never through a
+        // proxy that would carry its key off the machine.
+        direct: !!localEndpoint,
         // How long the head may stay silent before the socket is called dead,
         // when the operator has set no override. It is the account's provider
         // that knows: Codex reasons with the head held open, so its first byte
         // arrives minutes in and a two-minute deadline would cut a healthy
-        // request — and the client would only re-send and reason again.
-        defaultHeadersTimeoutMs: defaultHeadersTimeoutFor(account),
+        // request — and the client would only re-send and reason again. A
+        // local model may be loaded from disk inside the request, which takes
+        // longer still.
+        defaultHeadersTimeoutMs: localEndpoint ? LOCAL_AI_HEADERS_TIMEOUT_MS : defaultHeadersTimeoutFor(account),
         body: ['GET', 'HEAD'].includes(method) ? undefined : sendBody,
         redirect: 'manual',
       }, sx, route);
@@ -6816,7 +6864,7 @@ export function refusesThreadContinue(body, account, url, configuredUpstream = n
   // (the global `upstream`), and a fleet sent to a third party has the same
   // problem as one account sent there (#379). The top-level `messageThreads`
   // is the fleet-wide counterpart of the per-account flag for that case.
-  if (!account.upstream && fleetKeepsThreads) return false;
+  if (!account.upstream && !account.localAI && fleetKeepsThreads) return false;
   if (!Buffer.isBuffer(body) || body.length === 0) return false;
   // Only a completion continues a thread. count_tokens carries a body of the
   // same shape, and a refusal there is unrecoverable — there is no conversation

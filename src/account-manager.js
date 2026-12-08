@@ -783,6 +783,11 @@ function makeAccount(acct, index, listener = null) {
     // reset redeemer has had its turn (server.js, the no-account branch). A pin
     // still reaches it directly. Only a literal `true` opts in.
     afterResets: acct.afterResets === true,
+    // Served by the managed local oxinfer instance (accounts[].localAI, see
+    // local-ai.js): the server fills in its address and key per request.
+    // Opt-in by construction: it serves only the models its `modelMap` or a
+    // route names it for (see _localAIClaims), never a request by default.
+    localAI: acct.localAI === true,
     upstream: acct.upstream || null,
     modelMap: acct.modelMap || null,
     // Fields to drop from request bodies for this account (third-party upstreams
@@ -4209,6 +4214,7 @@ export class AccountManager {
       // Same for routing/ownership: a probe for a routed or owned model must not
       // land on an ineligible account (it would just reject the unknown model id).
       if (model && !this._routeAllows(account, model)) continue;
+      if (account.localAI && !this._localAIClaims(account, model)) continue;
       const priority = account.priority || 0;
       const usage = this._maxUtilization(account, model);
       if (priority < bestPriority ||
@@ -4485,7 +4491,7 @@ export class AccountManager {
    *
    * Returns one of: 'disabled', 'spend-capped', 'capped', 'throttled', 'error',
    * 'entitlement', 'model-unsupported', 'credits-required', 'exhausted', 'upstream-rejected', 'quota',
-   * 'route', 'routing', 'credential', 'billing', 'advisor-capped', 'advisor-quota',
+   * 'route', 'local-only', 'routing', 'credential', 'billing', 'advisor-capped', 'advisor-quota',
    * 'advisor-route', 'advisor-stripped', 'cordoned'.
    * @param {Record<string, any>|undefined} account
    * @param {string|null} [model]
@@ -4570,6 +4576,9 @@ export class AccountManager {
     // an exclusive set of accounts; failing that, a per-account `models` claim
     // restricts an owned model to its owners. Either way an account not eligible
     // for this model is skipped so the request never lands somewhere it can't run.
+    // A local-AI account serves only what its modelMap or a route sends it,
+    // and a request with no model is never that; a pin still reaches it.
+    if (account.localAI && !named && !this._localAIClaims(account, model)) return 'local-only';
     if (model && !named && !this._routeAllows(account, model)) return 'route';
 
     // An advisor request additionally needs the account to serve the ADVISOR's
@@ -5979,6 +5988,7 @@ export class AccountManager {
    * route — or a route that lists no accounts — it falls back to the per-account
    * `models` ownership claim (deprecated — use `routes` instead). */
   _routeAllows(account, model) {
+    if (account.localAI && !this._localAIClaims(account, model)) return false;
     const route = this._routeForModel(model);
     if (route && route.accounts.length) {
       return route.accounts.includes(account.name) || route.accounts.includes(String(account.index));
@@ -5986,13 +5996,37 @@ export class AccountManager {
     return this._accountOwnsModel(account, model);
   }
 
+  /**
+   * Whether a local-AI account (accounts[].localAI) is asked for `model`:
+   * the first route matching the model lists it by name or index, or, with no
+   * such route listing accounts, its `modelMap` maps the model. A request
+   * that names no model is never one. This is what keeps the local instance
+   * opt-in: nothing reaches it that the operator did not send there.
+   * @param {Record<string, any>} account
+   * @param {string|null|undefined} model
+   * @returns {boolean}
+   */
+  _localAIClaims(account, model) {
+    if (!model) return false;
+    const route = this._routeForModel(model);
+    if (route && route.accounts.length) {
+      return route.accounts.includes(account.name) || route.accounts.includes(String(account.index));
+    }
+    return !!(account.modelMap && Object.hasOwn(account.modelMap, model) && typeof account.modelMap[model] === 'string');
+  }
+
   /** @deprecated Use `routes` with an `accounts` list instead.
-   *  Returns true if no account claims model ownership, or this account does. */
+   *  Returns true if no account claims model ownership, or this account does.
+   *  A local-AI account's `modelMap` claims the models it maps the same way:
+   *  a model mapped to the local instance is served there, not by the fleet. */
   _accountOwnsModel(account, model) {
+    const claims = (/** @type {Record<string, any>} */ a) => !!(
+      (a.models && a.models.some((/** @type {string} */ m) => modelMatches(m, model)))
+      || (a.localAI && model && a.modelMap && Object.hasOwn(a.modelMap, model) && typeof a.modelMap[model] === 'string'));
     for (const a of this.accounts) {
-      if (a.models && a.models.some(m => modelMatches(m, model))) {
+      if (claims(a)) {
         // Some other account owns this model — this account must own it too.
-        return !!(account.models && account.models.some(m => modelMatches(m, model)));
+        return claims(account);
       }
     }
     return true; // no one claims ownership → any account is fine
@@ -6869,6 +6903,7 @@ export class AccountManager {
       // A routed/owned model must not fall back to an ineligible account —
       // neither the executor's nor an advisor's.
       if (model && !this._routeAllows(account, model)) continue;
+      if (account.localAI && !this._localAIClaims(account, model)) continue;
       if (this._advisorOn(account, advisorModel) && !this._routeAllows(account, advisorModel)) continue;
       // Nor one at its cap (or over its spend cap): a lapsed throttle would
       // otherwise read as the soonest reset and hand a capped account the
@@ -8475,6 +8510,7 @@ export class AccountManager {
         // A last-resort account, held back from automatic selection until the
         // rest of the pool is dry and the reset redeemer has had its turn.
         afterResets: a.afterResets === true,
+        localAI: a.localAI === true,
         // True while this account is the extra-usage fallback — serving past
         // its quota and billing for it. The one state `unavailable` alone
         // cannot tell apart from an account that is simply out.
