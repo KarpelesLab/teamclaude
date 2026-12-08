@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   approvalUrl, callbackBase, callbackClientId, CALLBACK_CLIENT_ID, loginCallback, refreshCallbackToken,
   getCallbackAuthPath, loadCallbackToken, saveCallbackToken, clearCallbackToken,
-  callbackCall, callbackApi, callbackWhoami, logoutCallback, callbackTokenLapsed,
+  callbackCall, callbackApi, callbackWhoami, logoutCallback, callbackTokenLapsed, CALLBACK_PHISHING_WARNING,
 } from '../src/callback-auth.js';
 
 // Sign-in to callback.net: a poll-token OAuth2 flow. The client asks for a poll
@@ -403,6 +403,9 @@ test('teamclaude callback: login prints the URL and saves the token, status name
 
   const login = await runCli(configPath, api.base, ['login', '--no-browser']);
   assert.equal(login.code, 0, login.stderr);
+  // The phishing warning comes before the URL, so it is read before approving.
+  const warnedAt = login.stdout.indexOf(CALLBACK_PHISHING_WARNING[0]);
+  assert.ok(warnedAt >= 0 && warnedAt < login.stdout.indexOf('Open this URL'), login.stdout);
   assert.ok(login.stdout.includes(`${api.base}/_rest/OAuth2:auth?response_type=code&client_id=${CLIENT}`), login.stdout);
   assert.match(login.stdout, /Signed in to callback\.net as Some One <someone@example\.com>/);
   const saved = JSON.parse(await readFile(tokenPath, 'utf8'));
