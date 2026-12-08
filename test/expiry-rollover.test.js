@@ -1829,6 +1829,36 @@ test('a fail-back holds the roll on the account it is leaving', () => {
     'the fail-back off b, which had not rolled, held a roll b never gained');
 });
 
+test('the roll a fail-back holds keeps the leaving account\'s reading exactly', () => {
+  // docs/routing.md: "The account a hand-back leaves keeps its own roll the
+  // same way". The hold is compared against the account's window again when
+  // the traffic returns, so any drift in the held reading moves the rollover
+  // boundary.
+  const am = mgr(['a', 'b', 'c', 'd'], ON);
+  for (const [i, hours] of [[0, 10], [1, 20], [2, 30], [3, 40]]) bucket(am, i, 'unified7d', 0.4, hours);
+  am.selectActiveAccount();
+  assert.equal(serve(am, null, OPUS).name, 'a', 'the fixture must start on a');
+  rollWindow(am, 0);
+  assert.equal(serve(am, null, OPUS).name, 'b', 'a\'s roll did not preempt');
+  assert.equal(serve(am, null, OPUS).name, 'b', 'the preemption did not settle on b');
+  rollWindow(am, 1);
+  assert.equal(serve(am, null, OPUS).name, 'c', 'b\'s roll did not preempt');
+  assert.equal(serve(am, null, OPUS).name, 'c', 'the second preemption did not settle on c');
+  const preRoll = new Map(Object.entries(am._accountWindows(am.accounts[2])));
+  rollWindow(am, 2);
+
+  assert.equal(serve(am, null, OPUS, { exclude: new Set([1, 2, 3]) }).name, 'a',
+    'the forced fail-back did not reach a');
+  const held = am._currentObs.unescaped;
+  assert.equal(held?.kind, 'hand-back');
+  assert.equal(held?.idx, 2);
+  assert.deepEqual(held?.windows, preRoll, 'the held reading is not c\'s reading from before its roll');
+
+  assert.equal(serve(am, null, OPUS, { exclude: new Set([0, 1, 3]) }).name, 'c',
+    'the forced return did not reach c');
+  assert.deepEqual(am._currentObs.windows, preRoll, 'the return was handed a reading c never had');
+});
+
 test('a pinned fail-back holds the roll on the account it is leaving', () => {
   // The same reading, in the store a session pin keeps. Both stores go through
   // the one restore, so a fix reaching only the sticky current account would

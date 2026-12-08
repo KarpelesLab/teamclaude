@@ -68,18 +68,46 @@ Rotating on a rate-limit 429 would just move the burst to the next account and t
 An HTTP `400` with Anthropic's `invalid_request_error` message beginning
 `Your credit balance is too low to access the Anthropic API.`, or an HTTP
 `400` or `402` with a structured `billing_error`, excludes that account from
-automatic rotation for five minutes. The request fails over immediately,
+automatic rotation for a while. The request fails over immediately,
 including to [subscription usage credits] when the existing fallback policy
 allows them. Other validation errors pass through unchanged. A request
 pinned to one account is not moved; one pinned to a
 [list of API-key accounts](#a-list-of-api-key-accounts) moves to the next one
 listed.
 
-Status reports the billing refusal separately from quota exhaustion and
-recommends checking billing or purchasing credits. If every eligible account
-is in this cooldown, the proxy returns `402 billing_error`. The next request
-after the cooldown retries the account. Re-enabling the account or replacing
-its API key also clears the cooldown.
+How long the account is held depends on whether it has a
+[`credit` setting](quota.md#prepaid-api-credit):
+
+- **With one**, the credit is spent and comes back only when the cycle
+  renews, so the account is held until the cycle's end (00:00 UTC on the
+  renewal day). A dry pool then reaches the redeemer or the `429` straight
+  away, instead of asking every spent key again every few minutes. In the
+  first two days of a cycle the hold is the back-off below instead, because
+  Anthropic renews the credit "shortly after your plan payment is processed",
+  not at midnight, and a refusal then may be a renewal that has not landed yet.
+- **Without one**, the hold lengthens while refusals keep coming with no
+  completion served in between: 5 min, 15 min, 1 h, then 3 h for every one
+  after that. A refusal that arrives while the account is already held (a
+  request sent before the hold, or a pinned one) does not lengthen it.
+
+A completion served by the account ends the hold and starts the back-off over.
+So does re-enabling it (the TUI toggle, the MCP `set_account_enabled` tool, or
+`teamclaude disable` then `teamclaude enable`, since `enable` on an account that
+is already enabled changes nothing), replacing its API key, or reloading a
+config whose `credit` amount or renewal day changed or that no longer has the
+setting. A reload that changes nothing else keeps it. Holds are not persisted:
+after a restart the next request asks upstream again, and a refusal sets the
+hold again.
+
+Nothing probes an API-key account with a message, so no probe can lift a hold
+early; the [credit report](quota.md#with-an-admin-api-key-the-organizations-cost-report-authoritative)
+keeps being read while it lasts. Status reports the billing refusal separately from quota exhaustion and
+says until when the account is held: `teamclaude status` prints `billing refused,
+retry in 15m` or `credit spent, held until 2026-12-02 00:00 UTC (in 20d4h)` on the
+account's status line, the TUI status column reads `bill 15m` or `bill 20d`, the
+dashboard card gives the date, and the status payload carries
+`billingRejectedUntil` (ISO 8601) and `billingHold` (`credit` or `cooldown`). If
+every eligible account is held, the proxy returns `402 billing_error`.
 
 [subscription usage credits]: quota.md#extra-usage-fallback
 
@@ -118,6 +146,8 @@ Some refusals are about the account rather than the request: `error.details.erro
 ## Token scope denials
 
 A `403` with `error.details.error_code: oauth_scope_insufficient` is about the token, not the account. A `claude setup-token` token carries `user:inference` only and cannot reach endpoints that require `user:profile`. An account signed in with [`teamclaude login --long-lived`](accounts.md#long-lived-login) holds such a token. Known [client control-plane calls](proxy-modes.md#mitm-proxy-mode-default) bypass rotation from the start, unless `proxy.controlPlane` is `"pool"`. For other endpoints, and for those calls in that mode, an unpinned `GET` that draws a scope denial goes out once more on the client's own bearer, over the same upstream proxy, sx route and admission queue as any forwarded request, and rotation stays where it was. Any other method, which includes every completion, a [pinned](#pin-a-session-to-one-account) request, and a client with no bearer of its own get the normal handling.
+
+A `401` whose `error.reason` is `oauth_scope_insufficient` ("OAuth token lacks a scope this endpoint accepts") is the same kind of answer, and the account stays in rotation for it: it is not a sign of a dead token, and every other such account would answer the same ([#795](https://github.com/KarpelesLab/teamclaude/issues/795)). An unpinned `GET` goes out once more on the client's own bearer, as above. Any other request gets the `401` as upstream sent it, without failing over. Every other `401` is handled as before: it fails over, and an account nothing can repair leaves rotation (see [Why an account is in `error`](accounts.md#why-an-account-is-in-error)). The log line for each `401` quotes upstream's message.
 
 ## One failover hop on a rate limit
 
@@ -245,7 +275,7 @@ Default rotation is purely quota-driven, so many parallel conversations all pile
 "distributeSessions": true
 ```
 
-When on, TeamClaude routes each **new** conversation to the least-loaded eligible account (fewest active conversations, then fewest in-flight) and **pins** it there for the model family's weekly quota bucket, so it keeps hitting the same account for that family and preserves its prompt cache — while other conversations spread across accounts instead of funnelling onto one. Account **priority still wins** (a higher-priority account is never skipped to balance load), and a conversation whose account becomes exhausted re-routes automatically. Off by default; single-session use is unaffected either way.
+When on, TeamClaude routes each **new** conversation to the least-loaded eligible account (fewest active conversations, then fewest in-flight) and **pins** it there for the model family's weekly quota bucket, so it keeps hitting the same account for that family and preserves its prompt cache — while other conversations spread across accounts instead of funnelling onto one. Account **priority still wins** (a higher-priority account is never skipped to balance load), and a conversation whose account becomes exhausted re-routes automatically. Off by default; single-session use is unaffected either way. [Even-placement order](#even-placement-order) lists every key placement compares, in order.
 
 **What is pinned is a conversation, and one client session may hold many.** Claude Code sends the same session id for its own turns and for every subagent it launches, so a fan-out arrives as N concurrent requests wearing one tag; pinning on that tag alone held all N on one account, queueing behind its concurrency ceiling while equal-priority siblings sat idle — [#109](https://github.com/KarpelesLab/teamclaude/issues/109) again, re-entered through the tag rather than through rotation. Nothing was gained for it, because a subagent given a context of its own shares no prompt cache with its siblings or with its parent. So a request is filed under its session id narrowed by a digest of the conversation's opening — the identity of the cached prefix — and the agents of one session are placed like any other conversations. Both edges of that key are safe by construction: a conversation cannot be separated from its own cache, because a first message that changed is a cached prefix that changed with it; and two conversations that open identically simply share an account, each keeping its own cache.
 
@@ -361,6 +391,8 @@ Even distribution treats every account as interchangeable, which is wrong once a
 
 Adaptive mode does the opposite of even: it concentrates new conversations on the account with the **least remaining weekly credit**, to finish that window off — while tapering its share away as it nears the switch threshold, so the account is spent down to the wall and never into it, and backing off when it is congested, so concentrating never costs response time. A conversation's pin, priority ordering, and the drain-on-disable behaviour are all unchanged.
 
+This default score, `"burndown"`, does not look at when a window resets. Two accounts at the same utilization score the same whether one resets in 12 hours or in 6 days, and the reset time only breaks an exact tie. For reset-aware placement, turn on [expiry-pressure routing](#expiry-pressure-routing), and choose [`"scoring": "pressure"`](#scoring-by-expiry-pressure) to rank inside its band by how soon each account's quota expires. `teamclaude distribute` reports the scoring in use (`Session distribution: adaptive (scoring: burndown)`), `teamclaude status --json` reports it as `sessions.scoring`, and `teamclaude distribute adaptive --scoring pressure` sets it.
+
 Plan size comes from authoritative account metadata; only dynamic behavior is learned from traffic:
 
 | Input | Source | Used for |
@@ -408,9 +440,9 @@ score = P ÷ (1 + load)
 
 `P` is the same figure the band uses: the room under the account's [`maxUsage`](quota.md#per-account-usage-caps) caps (the whole window with none) per second until the governing weekly window resets. `load` is active conversations plus requests in flight, as above. New conversations then land in proportion to how soon each account's quota expires, instead of all on the most urgent account or by room left. The burn boost, taper and concurrency cap are not part of this score.
 
-Every candidate needs a score, so the states the band leaves open are priced: a reset that has already passed, or no reading, counts as a fresh window (the cap, or 1, over one week); a reading with no reset time uses the band's own lower bound; and an account with nothing left under its caps scores 0. When every candidate scores 0 the even walk places the conversation, as it does when every account is reserved. Nothing else changes: availability, priority, the band, pins and the decision whether a pinned conversation moves (the `preempt` rollover above) are untouched. When that decision has moved a conversation, `"pressure"` picks the destination among the other accounts. With `expiryRouting` off the band lets every account through and only the score changes. The setting applies to `"adaptive"` only and is read at startup.
+Every candidate needs a score, so the states the band leaves open are priced: a reset that has already passed, or no reading, counts as a fresh window (the cap, or 1, over one week); a reading with no reset time uses the band's own lower bound; and an account with nothing left under its caps scores 0. When every candidate scores 0 the even walk places the conversation, as it does when every account is reserved. Nothing else changes: availability, priority, the band, pins and the decision whether a pinned conversation moves (the `preempt` rollover above) are untouched. When that decision has moved a conversation, `"pressure"` picks the destination among the other accounts. With `expiryRouting` off the band lets every account through and only the score changes. The setting applies to `"adaptive"` only. Set it with `teamclaude distribute adaptive --scoring <burndown|pressure>`, or in the config; a running server applies it on reload, and the learned burn rates and concurrency caps are kept.
 
-With `"pressureFiveHour": true` in `adaptiveDistribution` (off by default, read at startup, and only under `"scoring": "pressure"`), the score also counts the 5-hour window, so an account close to that wall takes fewer new conversations:
+With `"pressureFiveHour": true` in `adaptiveDistribution` (off by default, applied on reload, and only under `"scoring": "pressure"`), the score also counts the 5-hour window, so an account close to that wall takes fewer new conversations:
 
 ```
 score = P × h5 ÷ (1 + load),   h5 = (T5 − 5h use) ÷ T5
@@ -418,7 +450,7 @@ score = P × h5 ÷ (1 + load),   h5 = (T5 − 5h use) ÷ T5
 
 `T5` is the lower of the account's own 5-hour cap and switch threshold. `h5` runs from 1 for an untouched window to 0 at `T5`, and a window with no reading, no reset time or a reset already passed counts as 1. It places new conversations only: it can slow how quickly one busy pinned conversation reaches the wall, not stop it, and the decision whether a pinned conversation moves does not read it. `teamclaude status` shows the factor as `5h room`.
 
-With `"fiveHourSoftMargin": 0.15` in `adaptiveDistribution` (`0`, off, by default; read at startup, and only under `"scoring": "pressure"`), a new conversation stops going to an account once its live 5-hour use reaches its own 5-hour cap, or a full window with no cap, less the margin: at `0.15`, a `0.7` cap stops at `0.55` and an uncapped account at `0.85`. Otherwise placement ignores that window until the account leaves rotation, and every conversation pinned there then moves at once and loses its cache. It is only a preference: it applies while another account of the same priority can take the conversation, so it never refuses a request or reaches for a lower priority such as a metered key. Conversations already pinned to the account stay, and it shows in `status` as not competing.
+With `"fiveHourSoftMargin": 0.15` in `adaptiveDistribution` (`0`, off, by default; applied on reload, and only under `"scoring": "pressure"`), a new conversation stops going to an account once its live 5-hour use reaches its own 5-hour cap, or a full window with no cap, less the margin: at `0.15`, a `0.7` cap stops at `0.55` and an uncapped account at `0.85`. Otherwise placement ignores that window until the account leaves rotation, and every conversation pinned there then moves at once and loses its cache. It is only a preference: it applies while another account of the same priority can take the conversation, so it never refuses a request or reaches for a lower priority such as a metered key. Conversations already pinned to the account stay, and it shows in `status` as not competing.
 
 ### Load distribution
 
@@ -432,13 +464,22 @@ The count is of requests the proxy forwarded, kept in a bounded ring per account
 
 ## Expiry-pressure routing
 
-> **The config key `expiryRouting` is provisional.** [#176](https://github.com/KarpelesLab/teamclaude/issues/176) proposes a `routingStrategy` enum for the adjacent drain-concentration problem, and a strategy value such as `"expiry"` is a plausible home for this behaviour. The mechanism below is settled; only its spelling on disk is open, and it will follow whatever shape that discussion settles on.
-
 The soonest-reset preference in [Choosing an account](#choosing-an-account) only applies at the moments selection *has* to pick — daemon start and threshold rotation. On a fleet whose weekly utilization never reaches the threshold, those moments never come: routing can sit on the account whose window just reset a full week out while another account's ample weekly quota quietly expires unspent. Enable `expiryRouting` to make the horizon a standing preference instead:
 
 ```json
 "expiryRouting": { "enabled": true, "tolerance": 1.5, "preempt": true }
 ```
+
+or, from the command line:
+
+```sh
+teamclaude expiry                    # show the current setting
+teamclaude expiry on --tolerance 1.5 # turn it on
+teamclaude expiry on --reclaim-hours 24 --no-preempt
+teamclaude expiry off
+```
+
+`--tolerance`, `--reclaim-hours` and `--preempt` / `--no-preempt` set `tolerance`, `reclaimHours` and `preempt`; a field not given keeps its stored value. The command writes the config and notifies a running server, which applies it at once.
 
 Each account gets a **pressure** score for the request's model: headroom in the governing weekly bucket over the seconds until it resets. High pressure means ample quota about to expire, so spend it first. Headroom is the numerator, so a soon reset alone does not favour a nearly-drained account. Both halves come from the **same** bucket, so an account reporting Fable use but no Fable window is not given the shared window's horizon and ranked on quota it does not have. Fable and Sonnet requests score on their own weekly bucket, so one account can rank differently per model. A family with no bucket of its own scores on whichever binds it, the shared weekly or a scoped weekly upstream reports for it, the same tighter-of-the-two the availability gate uses. So a learned bucket the family table never heard of cannot be spent past while the shared window looks roomy. Codex is outside that: upstream files its per-model weeklies under `codexModelBuckets`, which no governing-window reader consults, so its pressure comes from the shared weekly alone. The 5h bucket stays an availability gate: its much shorter horizon would swamp the weekly comparison. `teamclaude status --json` reports each account's `pressure` against the shared weekly, the ordering the router works from.
 
@@ -493,7 +534,7 @@ If several accounts qualify, the conversation goes to the one a new conversation
 
 With `"preempt": false` the band only refines the moments selection was already going to pick — a rotation, or placing a new conversation — so the "standing preference" above is really a property of `preempt: true`. Without it, the sticky current account (distribution off) or an existing conversation's pin stays where it is across a rollover, and long-lived conversations can still ride an account whose window just reset a week out.
 
-Off by default. With the knob off, every routing decision is byte-identical to the one the router makes without this feature, and with `reclaimHours` unset or 0 every decision is the one the router makes without the reclaim window. The one addition either way is the status payload: `teamclaude status --json` gains an `expiryRouting` echo of the resolved settings and a per-account `pressure` figure whether the knob is on or off, since pressure is a measurement of the fleet rather than a report of the feature's state. Changes apply to a running server via `POST /teamclaude/reload` (or any CLI command that notifies the server). **Off means there is no state at all**, and that is what makes the byte-identity promise checkable rather than a rule every reader has to remember: no reading is taken while preemption is off, and every reading is dropped the moment it is turned off. Switching it back on takes a fresh reading for the current account and for every live conversation's pin — including any that a reload turning `distributeSessions` off in the same pass has just put into the drain, whose only bound is the rollover above — so the fleet is measured from the reload rather than from its next roll. The cost of that lifetime is stated rather than hidden: **a rollover that happens while the feature is off is not carried across.** It was not being watched for, and the alternative is mechanism state that outlives the knob.
+Off by default. With the knob off, every routing decision is byte-identical to the one the router makes without this feature, and with `reclaimHours` unset or 0 every decision is the one the router makes without the reclaim window. The one addition either way is the status payload: `teamclaude status --json` gains an `expiryRouting` echo of the resolved settings and a per-account `pressure` figure whether the knob is on or off, since pressure is a measurement of the fleet rather than a report of the feature's state. Changes apply to a running server via `POST /teamclaude/reload` (or any CLI command that notifies the server, `teamclaude expiry` among them). **Off means there is no state at all**, and that is what makes the byte-identity promise checkable rather than a rule every reader has to remember: no reading is taken while preemption is off, and every reading is dropped the moment it is turned off. Switching it back on takes a fresh reading for the current account and for every live conversation's pin — including any that a reload turning `distributeSessions` off in the same pass has just put into the drain, whose only bound is the rollover above — so the fleet is measured from the reload rather than from its next roll. The cost of that lifetime is stated rather than hidden: **a rollover that happens while the feature is off is not carried across.** It was not being watched for, and the alternative is mechanism state that outlives the knob.
 
 A status read, a TUI paint, the quota poll behind the status line and the opening placement at launch all meet an expired 5-hour window before any request. The status read clears the window and never switches, knob off or on. The other three call the combined clear-and-switch. With the knob off they take it themselves, with no request in hand and so on the model-less ranking. Launch then places the cursor outright, so its switch settles nothing either way. With the knob on none of them switches, because a reset is spent by a request and none of these is one.
 
@@ -579,7 +620,7 @@ The rotation index is **not** accepted — it is array position, so deleting an 
 TC_ACCT=credit-one,credit-two,credit-three teamclaude run
 ```
 
-The session is pinned to the first. When upstream billing refuses the account a request is on (no API credit left, see [Billing refusals](#billing-refusals)), that request goes to the next account in the list, and later requests pass over a listed account for as long as its billing cooldown lasts. The refusal arrives before the model runs and before anything reaches the client, so the request runs once, on the account that takes it. A listed account serves while it is disabled, as a pinned one does, so accounts kept out of rotation can be spent this way and no other.
+The session is pinned to the first. When upstream billing refuses the account a request is on (no API credit left, see [Billing refusals](#billing-refusals)), that request goes to the next account in the list, and later requests pass over a listed account for as long as its billing hold lasts. The refusal arrives before the model runs and before anything reaches the client, so the request runs once, on the account that takes it. A listed account serves while it is disabled, as a pinned one does, so accounts kept out of rotation can be spent this way and no other.
 
 That is the only move. A rate limit, a `5xx`, a credential refusal or any other answer is handled as for a pin to one account; a response that has started reaching the client is never moved; and the list never moves a request to or from a subscription, whatever it names (a list headed by a subscription is [a list of subscriptions](#a-list-of-subscriptions)). A listed account at its usage cap, or of another provider, is passed over. When no listed account is left, the request ends as a pin to the last one tried does.
 
@@ -599,7 +640,9 @@ Each request goes to the first listed subscription that can serve it under its [
 
 So a session can be kept to the accounts that have something the others lack (one organization's access to a model or a feature, its data terms), and a per-account `switchThreshold` below 1 on those accounts leaves the rest of their quota to the sessions that name them: rotation stops at the threshold (bar the one revalidating request an exhausted fleet sends), the list spends on past it. Give it for every weekly bucket the session's models use (`unified7d`, `unified7dSonnet`, `unified7dFable`), since a family model is held to its own bucket's threshold.
 
-The list moves nowhere else. It never reaches an account it does not name, nor an API key it names. Only subscriptions of the first one's provider are used. A transient rate limit, a `5xx` or a response that has started reaching the client is handled as for a pin to one account. A listed subscription serves while disabled or cordoned and whatever routes say, as a pinned one does. One at its usage cap, with a spent window, held by a rate limit or refused upstream is passed over while another listed one can serve; when none can, the request goes to the first one it has not tried, as a pin to that account would. When every listed account has been tried, the request ends as a pin to the last one does.
+The list moves nowhere else. It never reaches an account it does not name, nor an API key it names. Only subscriptions of the first one's provider are used. A transient rate limit, a `5xx` or a response that has started reaching the client is handled as for a pin to one account. A listed subscription serves while disabled or cordoned and whatever routes say, as a pinned one does. One at its usage cap, with a spent window, held by a rate limit or refused upstream is passed over while another listed one can serve; when none can, the request goes to the first one it has not tried, as a pin to that account would. When every listed account has been tried, the request ends as a pin to the last one does. Under [`advisorEligibility: "prefer"`](configuration.md#fields) an advisor that bars every listed account is set aside, and the list is read again by the main model alone.
+
+Moves along the list share the request's retry budget, one retry per account in the fleet, with its other retries (a transient `429`, a `5xx`, a renewed token). A request that has spent part of it elsewhere, or a list that names most of the fleet, can end in the client's `429` before its last accounts are tried.
 
 Before this, a list headed by a subscription pinned the session to that subscription alone. A one-name pin is unchanged, and so is a list headed by an API key.
 
@@ -693,3 +736,15 @@ Read this before turning it on:
 **Session distribution.** With `distributeSessions` off, one account serves the fleet, so the account in question is the current one, and each long conversation on it is asked as it comes in. With it on, each conversation is held to the account it is pinned to, so only conversations on the account near its threshold are asked.
 
 Invalid values are not an error: anything other than `true` or an object is off, and a field that is not a usable number takes its default (`margin` above 0 and below 1, the other two above 0). The setting is read for each request, so `POST /teamclaude/reload` applies an edit to the next one. Each request answered this way writes one log line naming the session, the account and the window, and shows in the activity log with status `400` and `(compact before switch: <account>)` in place of the account. `GET /teamclaude/status` reports the setting as resolved and the count since start under `compactBeforeSwitch`. An error inside the decision forwards the request.
+
+## Even-placement order
+
+Placement compares the eligible accounts on these keys, in this order, and the first key on which two accounts differ decides between them:
+
+1. **Priority**: the lowest `priority` number.
+2. **Nearly spent**: with [expiry-pressure routing](#expiry-pressure-routing) on, an account whose window is unknown and whose reported utilization puts its pressure's lower bound below the top pressure band waits behind one that does not.
+3. **Recent requests**, in [`load` mode](#load-distribution) only: the fewest requests served in the last ten minutes.
+4. **Active conversations**: the fewest.
+5. **In flight**: the fewest requests in flight.
+6. **Expiry pressure**: the highest, with expiry-pressure routing on.
+7. **Deadline**: the soonest [deadline](#an-account-with-an-end-date), an unknown one first.

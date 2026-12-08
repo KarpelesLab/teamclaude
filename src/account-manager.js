@@ -1,4 +1,5 @@
 import { performance } from 'node:perf_hooks';
+import { createHash } from 'node:crypto';
 import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
 import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
@@ -25,12 +26,39 @@ import { isLongLived } from './long-lived.js';
 import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
 import { isSelfProxy } from './upstream-proxy.js';
 import { envVar } from './brand.js';
-import { accountCredit, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
+import { accountCredit, cycleBounds, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
 /** @typedef {import('./session-advice.js').SessionAdviceConfig} SessionAdviceConfig */
 
 // Re-exported for callers that import these model helpers from here.
 export { isFableModel, parseRequestModel, parseAdvisorModel } from './model.js';
+
+/**
+ * The `expiryRouting` config block as the router applies it. Enabling changes
+ * which accounts selection considers, so only a literal `true` turns it on and
+ * a hand-edited `"false"` reads as off. `tolerance` is not coerced, because an
+ * explicit 0 is a meaningful setting that clamps to 1, the strictest band.
+ * @param {unknown} cfg
+ * @returns {{ enabled: boolean, tolerance: number, preempt: boolean, reclaimHours: number, reclaimAcrossOrganizations: boolean }}
+ */
+export function resolveExpiryRouting(cfg) {
+  /** @type {Record<string, any>} */
+  const c = cfg && typeof cfg === 'object' ? cfg : {};
+  return {
+    enabled: c.enabled === true,
+    tolerance: typeof c.tolerance === 'number' && Number.isFinite(c.tolerance)
+      ? Math.max(1, c.tolerance)
+      : 1.5,
+    preempt: typeof c.preempt === 'boolean' ? c.preempt : true,
+    // The reclaim window (see _reclaimDestination). Read on every selection,
+    // so storing it is the whole of applying it. Anything but a positive
+    // finite number of hours is off.
+    reclaimHours: typeof c.reclaimHours === 'number' && Number.isFinite(c.reclaimHours) && c.reclaimHours > 0
+      ? c.reclaimHours
+      : 0,
+    reclaimAcrossOrganizations: c.reclaimAcrossOrganizations === true,
+  };
+}
 
 /**
  * Normalize the `distributeSessions` setting to a mode.
@@ -93,7 +121,19 @@ const MAX_RECENT_MODELS = 8;
 // discovered without a restart. Indexed by how many denials came in a row, as
 // the 401 hold below is: an organization that keeps refusing is asked hourly.
 const ENTITLEMENT_DENIAL_COOLDOWNS_SECONDS = [5 * 60, 15 * 60, 60 * 60];
-const BILLING_REJECTION_COOLDOWN_MS = 5 * 60_000;
+// A billing refusal on a key with no `credit` setting says nothing about when
+// money returns: the operator may top up in a minute or never. Indexed by how
+// many refusals came in a row, so a key that briefly ran dry is asked again
+// soon and one that stays dry is asked a few times a day, not every 5 minutes.
+const BILLING_REJECTION_COOLDOWNS_MS = [5 * 60_000, 15 * 60_000, 60 * 60_000, 3 * 60 * 60_000];
+// A key with a `credit` setting that billing refuses has spent the cycle's
+// credit, which comes back only when the cycle renews, so it is held to the
+// cycle's end. Not in the first two days of a cycle, though: the renewal day is
+// counted from 00:00 UTC, while Anthropic renews "shortly after your plan
+// payment is processed", so a refusal then may be a renewal that has not
+// landed yet, and holding for it would cost the whole new cycle. The back-off
+// above applies instead.
+const CREDIT_RENEWAL_GRACE_MS = 2 * 24 * 60 * 60_000;
 // An account whose OWN routing proxy cannot be reached is no use until the
 // proxy answers again, and asking costs up to the 30s connect budget per
 // request when the proxy is black-holed rather than refusing. Short, because
@@ -174,6 +214,18 @@ export const DEFAULT_SWITCH_THRESHOLD = 0.98;
 // Quota fields that survive a restart: utilization levels and their reset
 // windows, learned passively from upstream responses. Transient/derived state
 // (probing, requalify, rateLimitedUntil) is intentionally excluded.
+// The 'error' codes that are about the token, not the account: a token upstream
+// rejected never works again, so the rejection outlives a restart for as long
+// as the account still holds that token. A refusal about the account itself
+// (account-refusal.js) is not kept: upstream can lift it, and a restart asks again.
+const PERSISTED_ERROR_CODES = new Set(['credential_rejected', 'refresh_rejected']);
+
+// Which tokens an account holds, as a digest: the state file names the
+// rejected token without holding it.
+function tokenFingerprint(/** @type {Record<string, any>} */ account) {
+  return createHash('sha256').update(`${account.credential ?? ''}\0${account.refreshToken ?? ''}`).digest('hex').slice(0, 32);
+}
+
 const PERSISTED_QUOTA_FIELDS = [
   'unified5h', 'unified7d', 'unified7dSonnet', 'unified7dFable',
   'unified5hReset', 'unified7dReset', 'unified7dSonnetReset', 'unified7dFableReset',
@@ -189,9 +241,10 @@ const PERSISTED_QUOTA_FIELDS = [
   // until something next reads the usage endpoint — and the row that says so is the
   // only place an operator sees one at all.
   'resetCredits',
-  // Until when a Claude reset attempt on this account holds the whole Claude
-  // pool (claude-resets.js): a bare timestamp, so a restart minutes after a
-  // claim that may have landed does not spend a sibling's on top of it.
+  // Until when a Claude reset attempt holds the whole Claude pool
+  // (claude-resets.js): a bare timestamp, saved on every Claude account so a
+  // restart minutes after a claim that may have landed does not spend a
+  // sibling's on top of it, even when the claimed account was removed.
   'claudeResetHoldUntil',
   // Whether the last reading stated a 5-hour window at all (see
   // noteSessionWindow), on a Codex or a Claude subscription. A fact about the
@@ -810,7 +863,14 @@ function makeAccount(acct, index, listener = null) {
     // that is not an error resets it.
     credentialRejectedUntil: /** @type {number|null} */ (null),
     credentialRejections: 0,
+    // Upstream billing refused this account (see markBillingRejected).
+    // Ephemeral like the holds above: a restart forgets it, and the next
+    // request asks upstream again. `billingHold` says which kind it is ('credit'
+    // until the credit cycle renews, 'cooldown' for the back-off), and the count
+    // is of consecutive refusals, reset by a served completion.
     billingRejectedUntil: /** @type {number|null} */ (null),
+    billingHold: /** @type {'credit'|'cooldown'|null} */ (null),
+    billingRejections: 0,
     // Storm control (see admit/release): in-flight upstream requests and the
     // time this account last became the current one (starts a ramp window).
     inFlight: 0,
@@ -981,13 +1041,15 @@ export class AccountManager {
     // Hands out stamps no other reading can equal (see _activityStamp).
     this._busyStamp = 0;
     this.concurrencyLearner = new ConcurrencyLearner(adaptive);
-    // adaptiveDistribution.scoring, fixed at construction like the rest of the
-    // block: 'pressure' scores a placement by expiry pressure (_placementPressure).
-    this.scoring = this.burnRateLearner.opts.scoring === 'pressure' ? 'pressure' : 'burndown';
-    // Read only under "pressure" (see _fiveHourFactor).
-    this.pressureFiveHour = this.burnRateLearner.opts.pressureFiveHour === true;
-    // Likewise (see _withoutFiveHourSoft).
-    this.fiveHourSoftMargin = this.burnRateLearner.opts.fiveHourSoftMargin;
+    // Read off the adaptive settings by _applyAdaptiveSettings, here and on
+    // every reload (setAdaptive); declared here for their types.
+    /** @type {'burndown'|'pressure'} */
+    this.scoring = 'burndown';
+    /** @type {boolean} */
+    this.pressureFiveHour = false;
+    /** @type {number} */
+    this.fiveHourSoftMargin = 0;
+    this._applyAdaptiveSettings();
     // The stored quota series behind the fleet forecast (#550). Empty until the
     // server loads its file (index.js) or samples accumulate; the manager only
     // samples into it and reads it, the file I/O lives with the caller.
@@ -2061,29 +2123,66 @@ export class AccountManager {
     account.credentialRejections = 0;
   }
 
-  /** Temporarily exclude an account whose upstream billing refused a request.
-   * @param {number} index */
-  markBillingRejected(index) {
+  /**
+   * Exclude an account whose upstream billing refused a request. A key with a
+   * `credit` setting is held until its credit cycle renews (outside the grace
+   * period at the cycle's start, see CREDIT_RENEWAL_GRACE_MS); any other
+   * account backs off along BILLING_REJECTION_COOLDOWNS_MS. A refusal while a
+   * hold is live was sent before it (or pinned past it), so it neither
+   * lengthens the back-off nor logs again. Returns the hold's end.
+   * @param {number} index
+   * @param {number} [now]
+   * @returns {number|null}
+   */
+  markBillingRejected(index, now = Date.now()) {
     const account = this.accounts[index];
-    if (!account) return;
-    account.billingRejectedUntil = Date.now() + BILLING_REJECTION_COOLDOWN_MS;
-    console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": upstream billing refused usage; check billing or purchase credits. Retrying after five minutes.`);
+    if (!account) return null;
+    const live = account.billingRejectedUntil != null && account.billingRejectedUntil > now;
+    const name = safeLine(account.name, 64);
+    const cfg = account.creditConfig;
+    const cycle = cfg ? cycleBounds(cfg.anchorDay, now) : null;
+    if (cycle && now - cycle.start >= CREDIT_RENEWAL_GRACE_MS) {
+      const was = account.billingHold;
+      account.billingRejectedUntil = cycle.end;
+      account.billingHold = 'credit';
+      if (!live || was !== 'credit') {
+        console.error(`[TeamClaude] Account "${name}": upstream billing refused usage; its credit is spent until the cycle renews. Held until ${new Date(cycle.end).toISOString()} (re-enable the account to retry sooner).`);
+      }
+      return cycle.end;
+    }
+    if (!live) account.billingRejections = (account.billingRejections || 0) + 1;
+    const steps = BILLING_REJECTION_COOLDOWNS_MS;
+    const ms = steps[Math.min(Math.max(account.billingRejections, 1), steps.length) - 1];
+    account.billingRejectedUntil = Math.max(live ? (account.billingRejectedUntil ?? 0) : 0, now + ms);
+    account.billingHold = 'cooldown';
+    if (!live) {
+      const after = ms < 60 * 60_000 ? `${Math.round(ms / 60_000)} minutes` : `${Math.round(ms / (60 * 60_000))} hour${ms === 60 * 60_000 ? '' : 's'}`;
+      console.error(`[TeamClaude] Account "${name}": upstream billing refused usage; check billing or purchase credits. Retrying after ${after}.`);
+    }
+    return account.billingRejectedUntil;
   }
 
-  /** Allow an account to retry after billing has been repaired.
+  /** Allow an account to retry after billing has been repaired, and start
+   * the back-off over from its shortest step.
    * @param {number} index */
   clearBillingRejected(index) {
     const account = this.accounts[index];
-    if (account) account.billingRejectedUntil = null;
+    if (!account) return;
+    account.billingRejectedUntil = null;
+    account.billingHold = null;
+    account.billingRejections = 0;
   }
 
-  /** @param {number} index
+  /** Expiry is consumed lazily. The refusal count is kept: the next refusal
+   * after a hold lapses is the next one in a row.
+   * @param {number} index
    * @param {number} [now] */
   isBillingRejected(index, now = Date.now()) {
     const account = this.accounts[index];
     if (!account?.billingRejectedUntil) return false;
     if (account.billingRejectedUntil > now) return true;
     account.billingRejectedUntil = null;
+    account.billingHold = null;
     return false;
   }
 
@@ -4091,7 +4190,9 @@ export class AccountManager {
     if (!best) return null;
 
     this._nextProbeAt = now + this.probeIntervalMs;
-    this._setCurrent(best);
+    // Not when the current account is barred for this model only: a Fable
+    // probe must not carry the Opus/Sonnet traffic with it (#276).
+    if (!this._currentBarredOnlyFor(model, advisorModel, exclude)) this._setCurrent(best);
     this._beginRamp(best);
     if (best.status === 'throttled') {
       console.log(`[TeamClaude] All accounts unavailable — revalidating throttled "${best.name}" with a live request`);
@@ -4459,11 +4560,25 @@ export class AccountManager {
    * its cap. Null when every one is barred by something harder (a cap, a
    * rate-limit hold, a spent window, upstream's rejection, an error). The placement rules that
    * a pin does not ask (disabled, cordoned, routes) are not asked here either.
+   * Under `advisorEligibility: "prefer"` the advisor is a preference: when it
+   * bars every listed account, the list is read again by the main model alone.
    * @param {Record<string, any>[]} accounts
    * @param {string|null} [model]
    * @param {string|null} [advisorModel]
    */
   pinListChoice(accounts, model = null, advisorModel = null) {
+    const choice = this._pinListPass(accounts, model, advisorModel);
+    if (choice || !advisorModel || this.advisorEligibility !== 'prefer') return choice;
+    return this._pinListPass(accounts, model, null);
+  }
+
+  /**
+   * One reading of a pin's list for pinListChoice.
+   * @param {Record<string, any>[]} accounts
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   */
+  _pinListPass(accounts, model, advisorModel) {
     let past = null;
     for (const account of accounts) {
       const reason = this.unavailableReason(account, model, advisorModel, { named: true });
@@ -4841,13 +4956,23 @@ export class AccountManager {
    * and the fleet stays where it is. False for disabled / error / throttled /
    * 5h or shared weekly over threshold, which bar every request and must
    * rotate the fleet as before.
+   *
+   * The request's `exclude` does not decide it. A Fable 429 on the current
+   * account is how its Fable bucket is usually learned to be spent: server.js
+   * adds the account to the request's tried set and retries, so on that retry
+   * the current account is ALWAYS excluded. Reading the exclusion as "barred
+   * outright" moved the global cursor off an account with Opus/Sonnet quota
+   * left every time its Fable bucket ran out, and the other models followed.
+   * An exclusion for a reason that is not model-scoped (a transport error, a
+   * general 429) leaves the account either available for this model or
+   * unavailable for every model, so it still reads false and rotates.
    * @param {string|null} model
    * @param {string|null} [advisorModel]
-   * @param {Set<number>|null} [exclude]
+   * @param {Set<number>|null} [_exclude]  accepted for the callers' symmetry; see above
    */
-  _currentBarredOnlyFor(model, advisorModel = null, exclude = null) {
+  _currentBarredOnlyFor(model, advisorModel = null, _exclude = null) {
     const current = this.accounts[this.currentIndex];
-    return !!model && !!current && !exclude?.has(current.index)
+    return !!model && !!current
       && this._isAvailable(current, null) && !this._isAvailable(current, model, advisorModel);
   }
 
@@ -4945,30 +5070,38 @@ export class AccountManager {
   }
 
   /**
-   * The config key is provisional: #176 proposes a `routingStrategy` enum for
-   * the adjacent drain-concentration problem, and a value such as `"expiry"` is
-   * a plausible home for this behaviour. Enabling changes which accounts
-   * selection considers, so only a literal `true` turns it on and a hand-edited
-   * `"false"` reads as off. `tolerance` is not coerced, because an explicit 0 is
-   * a meaningful setting that clamps to 1, the strictest band.
+   * The `adaptiveDistribution` block, already validated (validateAdaptiveConfig).
+   * Applied on every config reload: both learners take the new settings and
+   * keep what they have learned, so a change of `scoring` or of a learner
+   * setting does not start the fleet's estimates over.
+   * @param {object} [adaptive]
+   */
+  setAdaptive(adaptive) {
+    this.burnRateLearner.configure(adaptive);
+    this.concurrencyLearner.configure(adaptive);
+    this._applyAdaptiveSettings();
+    // The status readout's rows were scored with the old settings.
+    this._adaptiveStatsCache = null;
+  }
+
+  /** The fields the manager reads off the adaptive settings directly. */
+  _applyAdaptiveSettings() {
+    // adaptiveDistribution.scoring: 'pressure' scores a placement by expiry
+    // pressure (_placementPressure).
+    this.scoring = this.burnRateLearner.opts.scoring === 'pressure' ? 'pressure' : 'burndown';
+    // Read only under "pressure" (see _fiveHourFactor).
+    this.pressureFiveHour = this.burnRateLearner.opts.pressureFiveHour === true;
+    // Likewise (see _withoutFiveHourSoft).
+    this.fiveHourSoftMargin = this.burnRateLearner.opts.fiveHourSoftMargin;
+  }
+
+  /**
+   * Apply the `expiryRouting` block (see resolveExpiryRouting), at
+   * construction and on every config reload.
    */
   setExpiryRouting(cfg) {
-    const c = cfg || {};
     const wasWatching = !!(this.expiryRouting?.enabled && this.expiryRouting?.preempt);
-    this.expiryRouting = {
-      enabled: c.enabled === true,
-      tolerance: typeof c.tolerance === 'number' && Number.isFinite(c.tolerance)
-        ? Math.max(1, c.tolerance)
-        : 1.5,
-      preempt: typeof c.preempt === 'boolean' ? c.preempt : true,
-      // The reclaim window (see _reclaimDestination). Read on every selection,
-      // so storing it is the whole of applying it. Anything but a positive
-      // finite number of hours is off.
-      reclaimHours: typeof c.reclaimHours === 'number' && Number.isFinite(c.reclaimHours) && c.reclaimHours > 0
-        ? c.reclaimHours
-        : 0,
-      reclaimAcrossOrganizations: c.reclaimAcrossOrganizations === true,
-    };
+    this.expiryRouting = resolveExpiryRouting(cfg);
     // Nothing survives the knob being off: every observation is dropped when
     // preemption stops and none is written while it is off, so no mechanism
     // state outlives a disabled interval. Turning it back on takes a first
@@ -6698,7 +6831,7 @@ export class AccountManager {
     if (soonestAccount && soonestTime <= Date.now()) {
       soonestAccount.status = 'active';
       soonestAccount.rateLimitedUntil = null;
-      this._setCurrent(soonestAccount);
+      if (!this._currentBarredOnlyFor(model, advisorModel, exclude)) this._setCurrent(soonestAccount);
       this._beginRamp(soonestAccount);
       console.log(`[TeamClaude] Account "${soonestAccount.name}" reset, switching to it`);
       return soonestAccount;
@@ -8102,7 +8235,9 @@ export class AccountManager {
       // The local credit ledger (api-credit.js), only on an account with a
       // credit setting: a fleet without one writes the file it always wrote.
       const credit = exportCreditState(a);
-      return { id: a.id, accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(credit ? { credit } : {}) };
+      const rejected = a.status === 'error' && a.errorReason && PERSISTED_ERROR_CODES.has(a.errorReason.code)
+        ? { ...a.errorReason, token: tokenFingerprint(a) } : null;
+      return { id: a.id, accountUuid: a.accountUuid, accountId: a.accountId, userId: a.userId, provider: providerOf(a), orgUuid: a.orgUuid, orgName: a.orgName, name: a.name, profile, quota, adaptive, outsideSpend, ...(credit ? { credit } : {}), ...(rejected ? { rejected } : {}) };
     });
   }
 
@@ -8148,9 +8283,31 @@ export class AccountManager {
       this.outsideSpend.restore(account.index, match.outsideSpend);
       this.concurrencyLearner.restore(account.index, match.adaptive?.concCap);
       restoreCreditState(account, match.credit);
+      this._restoreRejection(account, match.rejected);
       // We already know this account's weekly window, so it isn't "probing".
       if (account.quota.unified7dReset != null) account.probing = false;
     }
+  }
+
+  /**
+   * Put an account back in 'error' over a token rejected in a previous run,
+   * if it still holds that token; a new login since then clears it.
+   * @param {Record<string, any>} account
+   * @param {unknown} saved
+   */
+  _restoreRejection(account, saved) {
+    const r = /** @type {Record<string, any>|null} */ (saved && typeof saved === 'object' ? saved : null);
+    if (!r || !PERSISTED_ERROR_CODES.has(r.code) || r.token !== tokenFingerprint(account)) return;
+    account.status = 'error';
+    account.errorReason = {
+      code: r.code,
+      detail: typeof r.detail === 'string' ? safeLine(r.detail, 300) : '',
+      since: Number.isFinite(r.since) ? r.since : Date.now(),
+      remedy: loginCommandFor(account),
+      link: null,
+    };
+    // As after the rejection itself: the dead refresh token is not sent again.
+    if (r.code === 'refresh_rejected' && account.refreshToken) account._deadRefreshToken = account.refreshToken;
   }
 
   /**
@@ -8209,7 +8366,9 @@ export class AccountManager {
       advisorEligibility: this.advisorEligibility,
       advisorNarrowing: this._advisorNarrowing ? { ...this._advisorNarrowing } : null,
       routes: this.getRoutes(),
-      sessions: { ...sessions, distribute: this.distributeSessions, mode: this.distributionMode, draining: this.drainingCount() },
+      // `scoring` is adaptiveDistribution.scoring as the router holds it, in
+      // every mode, so a reload's effect on it can be read here.
+      sessions: { ...sessions, distribute: this.distributeSessions, mode: this.distributionMode, scoring: this.scoring, draining: this.drainingCount() },
       // Operator session pins, so a session held on one account is never a
       // mystery. Session ids are shortened unless sessionDetail is on, as the
       // rest of the session readout withholds them.
@@ -8336,6 +8495,7 @@ export class AccountManager {
         billingRejectedUntil: a.billingRejectedUntil && a.billingRejectedUntil > Date.now()
           ? new Date(a.billingRejectedUntil).toISOString()
           : null,
+        billingHold: a.billingRejectedUntil && a.billingRejectedUntil > Date.now() ? a.billingHold : null,
         credentialRejectedUntil: a.credentialRejectedUntil && a.credentialRejectedUntil > Date.now()
           ? new Date(a.credentialRejectedUntil).toISOString()
           : null,
@@ -8362,13 +8522,22 @@ export class AccountManager {
   /**
    * Apply a reloaded credit setting. A different admin key drops what the old
    * one read, its error and its backoff, so the new key is read at once and a
-   * reading from another organization is never shown under it.
+   * reading from another organization is never shown under it. A changed
+   * amount or renewal day, or a removed setting, lifts a hold to the cycle's
+   * end (markBillingRejected): it was worked out from the setting the operator
+   * has just corrected. Any other reload leaves it: a reload also follows
+   * edits that have nothing to do with this key, and the credit is still spent.
    * @param {number} accountIndex
    * @param {import('./api-credit.js').CreditConfig|null} credit
    */
   setCreditConfig(accountIndex, credit) {
     const account = this.accounts[accountIndex];
     if (!account) return;
+    const old = account.creditConfig;
+    if (account.billingHold === 'credit'
+        && (!credit || credit.anchorDay !== old?.anchorDay || credit.amountMinor !== old?.amountMinor)) {
+      this.clearBillingRejected(accountIndex);
+    }
     const before = account.creditConfig?.adminKey ?? null;
     account.creditConfig = credit;
     if (!account.creditState) account.creditState = emptyCreditState();
