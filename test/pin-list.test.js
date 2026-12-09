@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
@@ -13,6 +13,16 @@ import { createProxyRequestListener, createProxyServer, resolvePinList } from '.
 // headed by a subscription is covered at the end of this file. A pin that
 // names one account behaves exactly as before. The CONNECT side of the pin is
 // in mitm-pin.test.js.
+
+// The proxy takes its headers deadline from the environment ahead of its
+// default, so one inherited from the shell could cut off the loopback upstream.
+const HEADERS_TIMEOUT = ['TEAMCLAUDE_UPSTREAM_HEADERS_TIMEOUT_MS', 'TEAMROUTER_UPSTREAM_HEADERS_TIMEOUT_MS'];
+const savedTimeouts = HEADERS_TIMEOUT.map(name => process.env[name]);
+for (const name of HEADERS_TIMEOUT) delete process.env[name];
+after(() => HEADERS_TIMEOUT.forEach((name, i) => {
+  if (savedTimeouts[i] === undefined) delete process.env[name];
+  else process.env[name] = savedTimeouts[i];
+}));
 
 const LOW_CREDIT = {
   type: 'error',
@@ -83,7 +93,7 @@ async function withPin(accounts, pin, reply, run, amOptions = {}) {
     const proxy = http.createServer(createProxyRequestListener({ accountManager: am, upstream: url, config: { upstream: url }, forcedPin: pin }));
     const port = await listen(proxy);
     try {
-      await run({ am, seen, port, post: () => post(`http://127.0.0.1:${port}/v1/messages`) });
+      await run({ am, seen, port, post: (body) => post(`http://127.0.0.1:${port}/v1/messages`, body) });
     } finally {
       proxy.closeAllConnections();
       await new Promise(resolve => proxy.close(resolve));
@@ -415,6 +425,20 @@ test('a subscription list serves listed accounts that rotation leaves alone', as
     assert.deepEqual(await post(), served('Bearer tok-c'));
     assert.deepEqual(seen, ['Bearer tok-b', 'Bearer tok-c']);
   });
+});
+
+// Nor does a list ask the routes, for the request's model or for its advisor's.
+test('a subscription list serves a listed account the routes keep off the model', async () => {
+  const routes = [{ name: 'only-c', match: ['*opus*', '*fable*'], accounts: ['c'] }];
+  await withPin([sub('a'), sub('b'), sub('c')], 'b,c', quota(new Set()), async ({ am, seen, post }) => {
+    assert.deepEqual(await post(), served('Bearer tok-b'));
+    assert.deepEqual(seen, ['Bearer tok-b']);
+    const [, b, c] = am.accounts;
+    assert.equal(am.pinListChoice([b, c], 'claude-sonnet-4-6', 'claude-fable-5-1'), b);
+    const advisor = { type: 'advisor_20260301', name: 'advisor', model: 'claude-fable-5-1' };
+    assert.deepEqual(await post({ model: 'claude-sonnet-4-6', max_tokens: 1, tools: [advisor], messages: [] }), served('Bearer tok-b'));
+    assert.deepEqual(seen, ['Bearer tok-b', 'Bearer tok-b']);
+  }, { routes });
 });
 
 test('a one-name subscription pin still never moves on a quota rejection', async () => {
