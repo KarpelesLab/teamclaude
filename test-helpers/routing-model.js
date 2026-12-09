@@ -1378,6 +1378,10 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
     // (docs/routing.md#model-aware-routing), read again now that the refused
     // account is held.
     const adv = ctx.adv ? advisorRouting(fed, model, ctx.adv.advisor, row) : null;
+    // The failover's selection reads the cursor too (_restOnCurrent), outside
+    // this attempt's own exclusions: the refused account, and the advisor's
+    // capped accounts as they stand once the refused account is held.
+    if (preempting && cur != null && cur !== acc.id && !adv?.excluded.has(cur)) restOn(curObs, /** @type {Fed} */ (fed.get(cur)), model, fed, lapsed.get(cur), step);
     const alt = am.getActiveAccount(new Set([acc.index]), model, adv?.advisor ?? null, c, undefined, selection);
     if (!ctx.edge) check({ ...ctx, failover: true, kind, from: acc.id, d: alt?.id ?? '-', adv, view: undefined });
     // A walk that moves the cursor takes its first reading and arms probing
@@ -1671,7 +1675,11 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
       // The readings _pickActiveAccount takes before it decides.
       let curRolled = false;
       let pinRolled = false;
-      if (preempting && cur != null) curRolled = restOn(curObs, /** @type {Fed} */ (fed.get(cur)), model, fed, lapsed.get(cur), i);
+      // Selection reads the cursor only outside the accounts the attempt
+      // excludes (_restOnCurrent), as for a pin below; for a first attempt
+      // that is the request's advisor-capped accounts. The cursor can stay on
+      // one of them (_currentBarredOnlyFor) and go unread.
+      if (preempting && cur != null && !adv?.excluded.has(cur)) curRolled = restOn(curObs, /** @type {Fed} */ (fed.get(cur)), model, fed, lapsed.get(cur), i);
       const pinNow = conv?.pins.get(bucket);
       let pinUncertain = false;
       // The account the bucket's reading names, and whether its governing
