@@ -724,6 +724,76 @@ test('O17: under "strict" a 429 hop never goes to an account at its advisor cap'
   }
 });
 
+// Built by hand to catch a manager whose billing failover skips the cursor
+// reading: no matrix history refuses an advised request whose cursor sits at
+// that advisor's cap.
+test('O25: a billing failover reads a cursor its first attempt left at the advisor cap', t => {
+  hermetic(t);
+  const start = Date.UTC(2030, 2, 10, 12);
+  const acct = (/** @type {string} */ id, /** @type {number} */ r7d) => ({
+    id, priority: 0, org: 'org-1', maxUsage: /** @type {any} */ (null), endsAt: null, hidden7d: false, clockless7d: false, clocklessF: false,
+    u5h: 0.1, r5h: start + 4 * H, u7d: 0.1, r7d: start + r7d, F: /** @type {number|null} */ (null), FR: /** @type {number|null} */ (null),
+  });
+  // `a` holds the cursor at its Fable cap, so the advised request goes to `b`
+  // and leaves `a` unread. `b` refuses the next one on billing. With `b` held,
+  // the cap no longer keeps the failover off `a`, which reads it and serves.
+  // `a` then rolls, and once the hold is over that reading moves the next
+  // request to `b`.
+  const history = {
+    seed: 0, start, fableRoute: null,
+    accounts: [{ ...acct('a', 30 * H), maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H)],
+    steps: [
+      { at: start + MIN, op: 'usage', id: 'a', u7d: 0.1, f: 0.6 },
+      { at: start + 2 * MIN, op: 'request', c: 'c0', model: OPUS, advisor: FABLE },
+      { at: start + 3 * MIN, op: 'fault', kind: 'billing', c: 'c1', model: OPUS, advisor: FABLE },
+      { at: start + 4 * MIN, op: 'roll', id: 'a', fable: false },
+      { at: start + 20 * MIN, op: 'request', c: 'c2', model: OPUS },
+    ],
+  };
+  const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: 'strict' });
+  /** @type {any[]} */
+  let trace = [];
+  try { trace = run(t, row, history, []); } catch (e) {
+    if (e instanceof Broken) assert.fail(explain(t, e, row, history, []));
+    throw e;
+  }
+  assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', undefined], ['b', 'a'], ['b', undefined]], 'the scenario did not route as built');
+});
+
+// Built by hand to catch a manager that reads a cursor its exclusions keep it
+// off: with two accounts the billing hold lifts the cap, so the case above
+// cannot tell a premature reading from a correct one.
+test('O2: a cursor the cap keeps off both attempts of a billing failover is not read', t => {
+  hermetic(t);
+  const start = Date.UTC(2030, 2, 10, 12);
+  const acct = (/** @type {string} */ id, /** @type {number} */ r7d) => ({
+    id, priority: 0, org: 'org-1', maxUsage: /** @type {any} */ (null), endsAt: null, hidden7d: false, clockless7d: false, clocklessF: false,
+    u5h: 0.1, r5h: start + 4 * H, u7d: 0.1, r7d: start + r7d, F: /** @type {number|null} */ (null), FR: /** @type {number|null} */ (null),
+  });
+  // `a` holds the cursor at its Fable cap. `b` refuses the advised request on
+  // billing and `c` serves the failover, so the cap keeps `a` out of both
+  // attempts and it is never read. Its roll is then no reason to leave it,
+  // and the next plain request stays on `a`.
+  const history = {
+    seed: 0, start, fableRoute: null,
+    accounts: [{ ...acct('a', 30 * H), maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H), acct('c', 50 * H)],
+    steps: [
+      { at: start + MIN, op: 'usage', id: 'a', u7d: 0.1, f: 0.6 },
+      { at: start + 2 * MIN, op: 'fault', kind: 'billing', c: 'c1', model: OPUS, advisor: FABLE },
+      { at: start + 3 * MIN, op: 'roll', id: 'a', fable: false },
+      { at: start + 20 * MIN, op: 'request', c: 'c2', model: OPUS },
+    ],
+  };
+  const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: 'strict' });
+  /** @type {any[]} */
+  let trace = [];
+  try { trace = run(t, row, history, []); } catch (e) {
+    if (e instanceof Broken) assert.fail(explain(t, e, row, history, []));
+    throw e;
+  }
+  assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', 'c'], ['a', undefined]], 'the scenario did not route as built');
+});
+
 // The hold and removal tables' paths play under every row and are judged by
 // the same invariants as the matrix.
 const reachable = TRANSITIONS.filter(r => r.reachable === true);
