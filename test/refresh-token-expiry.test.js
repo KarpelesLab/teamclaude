@@ -18,7 +18,7 @@ import {
   REFRESH_TOKEN_WARN_DAYS, refreshTokenExpiryFromResponse, earlierRefreshTokenExpiry, withFamilyExpiry,
   expiryAfterReplacement, setRefreshTokenExpiry, refreshTokenExpiryView, accountRefreshTokenExpiry,
   refreshTokenExpiryWarning, createRefreshTokenExpiryWarner, localDate, knownRefreshTokenExpiry,
-  signInRefreshTokenExpiry, ASSUMED_SIGN_IN_LIFETIME_MS,
+  signInRefreshTokenExpiry, ASSUMED_SIGN_IN_LIFETIME_MS, loginExpiry,
 } from '../src/refresh-token-expiry.js';
 
 const NOW = 1_700_000_000_000;
@@ -378,6 +378,18 @@ test('an account already out as error keeps to its own line', () => {
   const account = { status: 'error', refreshTokenExpiresAt: NOW - DAY };
   assert.equal(accountRefreshTokenExpiry(account, NOW), null);
   assert.doesNotMatch(statusText(account), /Login\s+refresh token/);
+});
+
+test('the login date is the refresh token\'s, or a long-lived token\'s own, whatever state the account is in', () => {
+  assert.equal(loginExpiry({ refreshTokenExpiresAt: NOW + 6 * DAY }, NOW), NOW + 6 * DAY);
+  // Past the date, and out as error: the view gives way to the error line, the date stands.
+  assert.equal(loginExpiry({ status: 'error', refreshTokenExpiresAt: NOW - DAY }, NOW), NOW - DAY);
+  assert.equal(accountRefreshTokenExpiry({ status: 'error', refreshTokenExpiresAt: NOW - DAY }, NOW), null);
+  assert.equal(loginExpiry({ longLived: true, expiresAt: NOW + 200 * DAY, refreshTokenExpiresAt: NOW + DAY }, NOW), NOW + 200 * DAY);
+  // An access token's own expiry is not the login's: it is refreshed.
+  assert.equal(loginExpiry({ expiresAt: NOW + H }, NOW), null);
+  assert.equal(loginExpiry({ refreshTokenExpiresAt: 'soon' }, NOW), null);
+  assert.equal(loginExpiry(null, NOW), null);
 });
 
 test('status --json carries the date as a plain number, and no key without one', () => {
