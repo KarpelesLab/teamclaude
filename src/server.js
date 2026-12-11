@@ -11,6 +11,7 @@ import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
 import { sanitizeTools, toolPrefixesToStrip, stripToolBetas } from './tool-sanitize.js';
+import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor } from './model-fallback.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
@@ -2873,7 +2874,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
-      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), streamFailover: resolveStreamFailover(config), cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage };
+      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), streamFailover: resolveStreamFailover(config), modelFallback: { rules: resolveModelFallback(config), state: modelFallbackStateFor(accountManager) }, cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -3178,6 +3179,37 @@ function waitForRetry(ms, signal) {
     const timer = setTimeout(finish, ms);
     signal?.addEventListener('abort', finish, { once: true });
   });
+}
+
+/**
+ * Move a request to its family's fallback model when `modelFallback` says so
+ * (see model-fallback.js): returns the body naming that model, with ctx.model
+ * following it and ctx.fallbackFrom keeping the model the client asked for, or
+ * null when the request stays as it is. Once per request.
+ * @param {Record<string, any>} ctx
+ * @param {Buffer} body
+ * @param {Record<string, any>} accountManager
+ * @param {{ poolDry?: boolean }} [opts]
+ * @returns {Buffer|null}
+ */
+function takeModelFallback(ctx, body, accountManager, opts) {
+  const fallback = ctx.modelFallback;
+  if (!fallback?.rules.size || ctx.fallbackFrom) return null;
+  const hit = modelFallbackFor(accountManager, fallback.rules, fallback.state, ctx, opts);
+  if (!hit) return null;
+  const rewritten = rewriteModel(body, { [ctx.model]: hit.to });
+  // Not a JSON body naming the model: nothing to move.
+  if (rewritten === body) return null;
+  fallback.state.enter(ctx.pinKey, hit.family, hit.to);
+  ctx.fallbackFrom = ctx.model;
+  ctx.model = hit.to;
+  // An advisor of the family that just ran out no longer picks the account:
+  // required, it would send the request past the accounts whose other models
+  // the fallback is for, to whichever still has that family (a metered key).
+  // It stays in the body, and runs or fails on the account as upstream decides,
+  // as it does for a request whose advisor no account can serve.
+  if (modelFamily(ctx.advisorModel) === hit.family) ctx.advisorModel = null;
+  return rewritten;
 }
 
 // Before a hold or an inline wait retries the request, forget the failures that
@@ -4756,6 +4788,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // in, is not followed by one.
   if (ctx.pinnedAccount) ctx.pinnedIndex = ctx.pinnedAccount.index;
   pickFromSubscriptionList(ctx, accountManager);
+  // `modelFallback`, the arrival check: the accounts that may serve this
+  // model's family have none of its quota left, so the request goes out on the
+  // fallback model, and is selected for as a request on that model. Not on a
+  // hop or a credits re-check, which have their account already.
+  if (hop == null && !ctx.creditsRechecked) body = takeModelFallback(ctx, body, accountManager) ?? body;
   if (ctx.pinnedIndex != null && ctx.pinnedIndex < 0) return respondPinGone(res, ctx);
   advancePinPastBilling(ctx, accountManager);
   const pinned = ctx.pinnedIndex != null && !ctx.tried.has(accountManager.accounts[ctx.pinnedIndex])
@@ -5019,6 +5056,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
     }
 
+    // `modelFallback`: no account can serve this model, the redeemer and the
+    // reserve have had their turn, and another model is configured to stand in
+    // for its family. The request is selected again as one on that model; an
+    // account that refused the family a moment ago may be the one to take it.
+    // Before any wait or hold, which would otherwise run to the family's reset.
+    if (!ctx.creditsRechecked) {
+      const fallbackBody = takeModelFallback(ctx, body, accountManager, { poolDry: true });
+      if (fallbackBody) {
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        forgetRecoverableFailures(ctx);
+        return forwardRequest(req, res, fallbackBody, accountManager, upstream, 0, hooks, reqId, ctx, logDir, sx, route);
+      }
+    }
+
     // Measured once and used twice: the accounts the message counts and the
     // windows the retry-after is read from have to be the same accounts, or the
     // two halves of one sentence contradict each other.
@@ -5077,6 +5128,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
   // Track which account handles this request
   ctx.account = account.name;
+  // Served on its own model: a conversation that had fallen back is back.
+  if (!ctx.fallbackFrom && ctx.pinnedIndex == null && ctx.modelFallback?.rules.size) {
+    const family = modelFamily(ctx.model);
+    if (ctx.modelFallback.rules.has(family)) ctx.modelFallback.state.leave(ctx.pinKey, family);
+  }
   // Pin this conversation to the serving account for the model's weekly bucket
   // (for affinity) and keep it "active" in the running-sessions readout. Passive
   // when distribution is off.
@@ -5232,7 +5288,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // If the body changed length (sanitize, model rewrite, or field strip), update
   // Content-Length so the upstream doesn't receive a mismatched framing and
   // truncate or stall.
-  if (sendBody !== body) headers['content-length'] = String(sendBody.length);
+  // A model fallback rewrote `body` itself, so the client's own length is stale
+  // whatever this attempt changed.
+  if (sendBody !== body || ctx.fallbackFrom) headers['content-length'] = String(sendBody.length);
 
   // Streaming request log, opened lazily on the first terminal outcome (a
   // pure-429-then-retry attempt writes no file, matching prior behavior). The
@@ -6095,6 +6153,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       const pool = accountManager.poolQuotaReadings(account, ctx.model, ctx.advisorModel, ctx.provider);
       if (pool) poolQuotaHeaders(responseHeaders, pool);
     }
+
+    // The response's `model` is the fallback's; this says what was asked for.
+    if (ctx.fallbackFrom) responseHeaders['x-teamclaude-model-fallback'] = `${ctx.fallbackFrom}; to=${ctx.model}`;
 
     res.writeHead(upstreamRes.status, responseHeaders);
 
