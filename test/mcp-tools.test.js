@@ -152,6 +152,10 @@ test('get_status says when each login lapses, as an ISO time, and carries no tok
     { id: 'c', name: 'year', type: 'oauth', longLived: true, accessToken: 'at-year', expiresAt: now + 200 * DAY },
     { id: 'd', name: 'lapsed', type: 'oauth', accessToken: 'at-lapsed', refreshToken: 'rt-lapsed', expiresAt: now - H, refreshTokenExpiresAt: now - DAY },
     { id: 'e', name: 'key', type: 'apikey', apiKey: 'sk-key' },
+    // A third-party backend's key in an OAuth-typed row: no sign-in to lapse.
+    { id: 'f', name: 'backend', type: 'oauth', accessToken: 'sk-backend', upstream: 'https://backend.example/anthropic', modelMap: { 'claude-sonnet-4-6': 'backend-pro' } },
+    // A Codex login is a sign-in whatever upstream it is sent to.
+    { id: 'g', name: 'codex', type: 'oauth', provider: 'codex', accessToken: 'at-codex', refreshToken: 'rt-codex', expiresAt: now + H, upstream: 'https://relay.example/codex' },
   ];
   const { tools, am } = await fixture({ mode: 'read', fleet });
   // An account out as error still reports its date: status's Login row gives
@@ -164,11 +168,14 @@ test('get_status says when each login lapses, as an ISO time, and carries no tok
   assert.equal(byName.undated.loginExpiresAt, null);
   assert.equal(byName.year.loginExpiresAt, new Date(now + 200 * DAY).toISOString());
   assert.equal(byName.lapsed.loginExpiresAt, new Date(now - DAY).toISOString());
-  // An API key has no sign-in: no key, rather than a null that reads "unknown".
+  // An API key or a backend has no sign-in: no key, rather than a null that
+  // reads "unknown".
   assert.equal('loginExpiresAt' in byName.key, false);
+  assert.equal('loginExpiresAt' in byName.backend, false);
+  assert.equal(byName.codex.loginExpiresAt, null);
 
   const text = JSON.stringify(result);
-  for (const token of ['at-dated', 'rt-dated', 'at-undated', 'rt-undated', 'at-year', 'at-lapsed', 'rt-lapsed', 'sk-key']) {
+  for (const token of ['at-dated', 'rt-dated', 'at-undated', 'rt-undated', 'at-year', 'at-lapsed', 'rt-lapsed', 'sk-key', 'sk-backend', 'at-codex', 'rt-codex']) {
     assert.equal(text.includes(token), false, token);
   }
 });
