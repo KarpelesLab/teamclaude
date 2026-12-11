@@ -269,6 +269,30 @@ teamclaude route rm fable
 
 **Manual per-route switching (TUI).** Press **`s`** to switch accounts, then **`←`**/**`→`** (or **`Tab`**) to choose *what* you're switching: the global **default** account, or a specific **route**. Pick an account with `↑`/`↓` and **`Enter`** to pin that route to it; `Enter` again on the current pin clears it. Pins are a **runtime preference** — not saved to config — and routing **falls back** to normal best-available selection whenever the pinned account is throttled or over quota, so a pin never stalls requests.
 
+## Model fallback
+
+A family with a weekly bucket of its own (Fable) can run out while the same accounts still serve every other model. The request then gets the [synthetic 429](#the-two-kinds-of-429) or the [hold](quota.md#hold-on-exhaustion) until that family's reset, which can be days away, and Claude Code waits with it: its own `fallbackModel` does not cover a 429. `modelFallback` names a model to serve the family's requests on in the meantime:
+
+```json
+"modelFallback": { "fable": "claude-opus-5-5" }
+```
+
+Keys are families (`fable`, `opus`, `sonnet`, `haiku`). Off unless set. When no account can serve a request of that family, the proxy rewrites the request's `model` to the fallback and selects an account again, as for any request on that model. It does so after a [banked reset](quota.md) was offered to the redeemer and after the [`afterResets`](configuration.md#fields) reserve had its turn, and before any wait or hold. If the fallback model cannot be served either (the shared weekly or the 5-hour bucket is what bars the accounts), the request keeps its model and its ordinary wait. A [pinned](#pin-a-session-to-one-account) request is never moved.
+
+By default every account is spent on the family first, metered API keys included. To fall back sooner, give the rule a priority bound:
+
+```json
+"modelFallback": { "fable": { "to": "claude-opus-5-5", "maxPriority": 0 } }
+```
+
+The family is then served only by accounts whose `priority` is `maxPriority` or better (lower). Once none of those can serve it, a request falls back as it arrives, and the fallback model is selected across the whole pool as usual. The bound is read when a request arrives: a [failover hop](#one-failover-hop-on-a-rate-limit) taken after an upstream 429 may still land on an account past it.
+
+**Coming back.** Every change of model rebuilds a conversation's prompt cache, so a conversation that fell back does not return for a sliver of quota under the [switch threshold](quota.md#switch-threshold). It returns once an account that may serve the family has spent less than `returnBelow` of the family's bucket (default `0.5`, so in practice after a reset). Conversations that never fell back use whatever is left. When a window resets, the conversations on the fallback all return together and may spend it together.
+
+**What the client sees.** The response is the fallback model's, with its own `model`, and carries `x-teamclaude-model-fallback: <requested>; to=<served>`. The log says when a family starts being served on its fallback and when it is back. Usage is recorded and priced as the model that served.
+
+**What is not rewritten.** Only `model`. Earlier turns keep their thinking blocks: the API leaves out the ones the fallback model cannot read and reads them again when the conversation is back on the model that wrote them, so removing them would lose them for good. An [advisor](#model-aware-routing) of the family that ran out stays in the request, and stops deciding which account serves it, as when no account can serve a request's advisor.
+
 ## Session-aware routing
 
 TeamClaude always tracks running Claude Code traffic by the `x-claude-code-session-id` header, narrowed to the **conversation** within it (see below) — the TUI header and `teamclaude status` show how many are **active** (a request in flight right now, or seen in the last ~2 min) and **known** (seen in the last hour; a conversation is forgotten after an hour idle, the maximum prompt-cache extension window). A long streaming request keeps its conversation active and non-expirable for its whole duration, so a multi-minute completion still counts as load. A client session that fans out to subagents is several conversations and counts as several, which is what its load on the fleet actually is. This is passive: it observes, it doesn't change routing.

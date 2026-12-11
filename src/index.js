@@ -763,6 +763,8 @@ async function serverCommand() {
     // Read per request too (resolveStreamFailover), which normalises each
     // field as it reads it, so it is copied raw.
     config.streamFailover = diskConfig.streamFailover;
+    // So is the model fallback (resolveModelFallback).
+    config.modelFallback = diskConfig.modelFallback;
     // The fleet-wide message-thread declaration (see refusesThreadContinue) is
     // read per request off this object as well. When it changes, the accounts
     // on the global upstream get to report a refusal again, as they do when
