@@ -11,6 +11,7 @@ import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
 import { sanitizeTools, toolPrefixesToStrip, stripToolBetas } from './tool-sanitize.js';
+import { betaPrefixesFor, stripBetas } from './beta-sanitize.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
@@ -5225,6 +5226,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // `advisor-tool-…`) goes with it: the account never runs that tool, and a
   // backend that lacks the tool can refuse its beta as well.
   if (rewritesBody(account)) stripToolBetas(headers, toolPrefixesToStrip(account.stripRequestFields));
+  // So do the betas the account's upstream refuses: `oauth-…` on an API-key
+  // account, whose request no longer carries the client's OAuth token, and
+  // the account's own `beta.<prefix>` entries (beta-sanitize.js).
+  if (rewritesBody(account)) stripBetas(headers, betaPrefixesFor(account));
   // The model this attempt names upstream after the account's modelMap, read
   // now so a reload during the reply cannot change what it is priced at.
   ctx.sentModel = typeof ctx.model === 'string' && account.modelMap && Object.hasOwn(account.modelMap, ctx.model) && typeof account.modelMap[ctx.model] === 'string'
