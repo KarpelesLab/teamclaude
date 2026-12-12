@@ -777,3 +777,26 @@ function peerEntryName(entry) {
 function safeShown(raw) {
   return String(raw).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 80);
 }
+
+/**
+ * Only the fields edited by the operator are replaced. Preserve the TUI's
+ * route colour and weekly bucket, and the ramp's numeric tuning.
+ * @param {Config} config
+ * @param {any} body
+ */
+export function changeDashboardSetting(config, body) {
+  if (body?.setting === 'mcp' && ['off', 'read', 'full'].includes(body.value)) {
+    (config.proxy ??= {}).mcp = body.value;
+  } else if (body?.setting === 'pacing' && typeof body.value === 'boolean') {
+    config.stormRamp = { ...config.stormRamp, enabled: body.value };
+  } else if (body?.setting === 'removeRule' && typeof body.name === 'string' && body.name.trim()) {
+    removeRoute(config, body.name);
+  } else if (body?.setting === 'rule' && typeof body.name === 'string' && Array.isArray(body.accounts)) {
+    const name = body.name.trim();
+    const old = config.routes?.find((/** @type {any} */ r) => r.name === name);
+    const { unknownAccounts } = upsertRoute(config, { name, match: body.match, accounts: body.accounts, bucket: old?.bucket, color: old?.color });
+    if (unknownAccounts.length) throw new ConfigOpError('Use configured account names.');
+  } else {
+    throw new ConfigOpError('Invalid dashboard setting.');
+  }
+}

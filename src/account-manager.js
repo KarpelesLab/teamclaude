@@ -754,6 +754,7 @@ function makeAccount(acct, index, listener = null) {
     // Storm control (see admit/release): in-flight upstream requests and the
     // time this account last became the current one (starts a ramp window).
     inFlight: 0,
+    paced: 0,
     // Outside-spend attribution (see beginActivity/endActivity): how many
     // requests have been dispatched to this account, and how many are still
     // open. Unlike inFlight, a request stays open until its response has fully
@@ -1013,9 +1014,8 @@ export class AccountManager {
     // hit it at once and instantly throttle it — cascading down the fleet
     // (issue #84). admit() caps concurrent requests to a just-switched account
     // and ramps the cap up over a short window, so the first few reveal whether
-    // it's also near-exhausted before the whole herd commits. The settings are
-    // fixed here, and stormRampSettings is the one way in: a config reload does
-    // not re-read them.
+    // it's also near-exhausted before the whole herd commits. Reload uses the
+    // same validation as startup.
     this.ramp = stormRampSettings(ramp);
     // When every account reads as over-quota we would otherwise refuse locally
     // forever (a stale cached utilization is never re-validated because no
@@ -1447,7 +1447,12 @@ export class AccountManager {
       }
       const cap = this.ramp.enabled ? this._rampCap(account, now) : Infinity;
       if (account.inFlight < cap) { account.inFlight++; return true; }
-      await new Promise(r => setTimeout(r, this.ramp.pollMs));
+      account.paced++;
+      try {
+        await new Promise(r => setTimeout(r, this.ramp.pollMs));
+      } finally {
+        account.paced--;
+      }
     }
   }
 
@@ -7938,6 +7943,8 @@ export class AccountManager {
     return {
       currentAccount: this.accounts[this.currentIndex]?.name,
       currentAccounts,
+      requestsPerMinute: this.traffic.rpm(),
+      pacing: this.ramp.enabled,
       currentIndexes,
       defaultTargets,
       // Where a request no route claims lands right now — the same derivation
@@ -7991,6 +7998,7 @@ export class AccountManager {
         // Requests forwarded to this account in the last LOAD_WINDOW_MS: the
         // load mode's placement input, reported in every mode so an operator
         // can see the skew before switching to it.
+        paced: a.paced,
         recentRequests: this.sessionTracker.recentRequestsFor(a.index),
         // The attached TUI spreads these fields onto its own account objects
         // and sorts its rows by this one, so without it `teamclaude attach`

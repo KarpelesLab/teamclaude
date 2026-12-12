@@ -181,3 +181,13 @@ test('an entry keeps a prompt as one bounded line, and the client as the User-Ag
   assert.equal(clientAgent(undefined), null);
   assert.equal(clientAgent('  '), null);
 });
+
+test('activity masks key material and remembers only warning metadata', () => {
+  const log = new EventLog();
+  log.add({ kind: 'usage', type: 'request', status: 401, message: 'Bearer private-value', prompt: 'api_key=private-value', model: 'sk-private-value' });
+  log.add({ kind: 'usage', type: 'request', status: 200, message: 'OK' });
+  assert.doesNotMatch(JSON.stringify(log.since()), /private-value/);
+  assert.equal(log.lastWarning.status, 401);
+  assert.equal(log.lastWarning.prompt, undefined);
+  assert.equal(log.lastWarning.message, undefined);
+});

@@ -148,3 +148,22 @@ test('a dashboard sign-in is the server\'s own Claude flow, and Cancel ends it',
     assert.doesNotMatch(output(), /Could not open a browser|Opening browser/, 'nothing was opened on the host');
   });
 });
+
+test('dashboard changes apply live and invalid rules never reach disk', async () => {
+  await withServer(async ({ port, configPath }) => {
+    const change = body => post(port, '/teamclaude/dashboard-setting', body);
+    assert.equal((await change({ setting: 'mcp', value: 'read' })).status, 200);
+    assert.equal((await status(port)).dashboardSettings.mcp, 'read');
+    assert.equal((await change({ setting: 'pacing', value: false })).status, 200);
+    assert.equal((await status(port)).pacing, false);
+    const rule = { setting: 'rule', name: 'work', match: ['*opus*'], accounts: ['a@example.com'] };
+    assert.equal((await change(rule)).status, 200);
+    assert.equal((await status(port)).routes[0].name, 'work');
+    const before = await readFile(configPath, 'utf8');
+    assert.equal((await change({ ...rule, accounts: ['missing'] })).status, 400);
+    assert.equal((await change({ setting: 'mcp', value: 'yes' })).status, 400);
+    assert.equal(await readFile(configPath, 'utf8'), before);
+    assert.equal((await change({ setting: 'removeRule', name: 'work' })).status, 200);
+    assert.deepEqual((await status(port)).dashboardSettings.rules, []);
+  });
+});

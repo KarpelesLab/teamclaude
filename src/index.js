@@ -8,7 +8,7 @@ import net from 'node:net';
 import { createDefaultConfig, loadOrCreateConfig, loadConfig, loadConfigPersistingIds, saveConfig, atomicConfigUpdate, withConfigLock, getConfigPath, getCrashLogPath, getQuotaSeriesPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
-import { AccountManager, distributionMode, accountRouting } from './account-manager.js';
+import { stormRampSettings, AccountManager, distributionMode, accountRouting } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
 import { createProxyServer, reloadedHeaderFlags, resolveAccountPin } from './server.js';
 import { createDrainState, resolveDrainTimeoutSeconds } from './drain.js';
@@ -780,7 +780,8 @@ async function serverCommand() {
     if (config.proxy) config.proxy.logPrompts = diskConfig.proxy?.logPrompts;
     // Where Claude Code's bootstrap and feature calls go, the same way.
     if (config.proxy) config.proxy.controlPlane = diskConfig.proxy?.controlPlane;
-    // Pick up route table edits (teamclaude route …, TUI editor, or a hand edit).
+    config.stormRamp = diskConfig.stormRamp;
+    accountManager.ramp = stormRampSettings(config.stormRamp);
     config.routes = diskConfig.routes || [];
     accountManager.setRoutes(config.routes);
     // Pick up a distributeSessions change (hand edit or another writer) the same
@@ -1251,6 +1252,7 @@ async function serverCommand() {
       versionLabel,
       updateAvailable,
       startedAt: running.startedAt,
+      host: bindHost,
       uptimeSeconds: Math.round((Date.now() - serverStartedAt) / 1000),
       port,
       // Identity, not just liveness: a client (or a test) that finds a server on

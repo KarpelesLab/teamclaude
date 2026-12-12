@@ -876,6 +876,7 @@ export class SessionTracker {
     this._lastSweep = now;
     let known = 0;
     let active = 0;
+    const agents = new Set();
     const perAccount = {};
     const knownPerAccount = {};
     // { [index]: { [bucket]: activeCount } }. `perAccount` counts a session once
@@ -917,6 +918,7 @@ export class SessionTracker {
       }
       if (this._isActive(s, now)) {
         active += 1;
+        agents.add(s.sessionId || id);
         if (s.starved > starvedMax) starvedMax = s.starved;
         // Once per account, on every account this session is currently
         // spending, so the per-account counts can sum to more than `active`.
@@ -943,7 +945,7 @@ export class SessionTracker {
     }
     tokens.activeContext = activeContext;
     tokens.byBucket = byBucket;
-    const base = { known, active, perAccount, knownPerAccount, perAccountBucket, tokens, starvedMax };
+    const base = { known, active, agents: agents.size, perAccount, knownPerAccount, perAccountBucket, tokens, starvedMax };
     // Newest first: a per-session table is read top-down for what is happening
     // now, and the list is capped by the same TTLs as the map behind it.
     if (items) items.sort((a, b) => b.lastSeen - a.lastSeen);

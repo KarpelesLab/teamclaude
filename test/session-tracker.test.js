@@ -540,3 +540,14 @@ test('a conversation holds a bounded number of thread messages, newest kept', ()
   assert.equal(st.threadOwner('S', 'msg_0', clock.t), null);
   assert.equal(st.threadOwner('S', `msg_${MAX_THREAD_MESSAGES}`, clock.t)?.key, 'S/conv');
 });
+
+test('distinct active agents count a session once across its conversations without exposing details', () => {
+  const st = new SessionTracker();
+  st.beginRequest('one', undefined, { sessionId: 'editor' });
+  st.beginRequest('two', undefined, { sessionId: 'editor' });
+  st.beginRequest('terminal');
+  const stats = st.stats();
+  assert.equal(stats.active, 3);
+  assert.equal(stats.agents, 2);
+  assert.equal(stats.items, undefined);
+});

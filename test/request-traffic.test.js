@@ -205,3 +205,18 @@ test('/teamclaude/status carries traffic with the request just served', async ()
     upstream.close();
   }
 });
+
+test('the rolling minute expires old completions without losing failures or counting restored history', () => {
+  const clock = clockAt(START);
+  const traffic = new RequestTraffic(clock);
+  traffic.record(200);
+  clock.at += 59000;
+  traffic.record(429);
+  assert.equal(traffic.rpm(), 2);
+  clock.at += 1000;
+  assert.equal(traffic.rpm(), 1);
+  traffic.record(200);
+  assert.equal(traffic.rpm(), 2);
+  clock.at += 60000;
+  assert.equal(traffic.rpm(), 0);
+});

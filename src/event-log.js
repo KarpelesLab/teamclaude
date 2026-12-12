@@ -85,7 +85,11 @@ function count(value) {
  */
 function line(value, max) {
   if (value == null || value === '') return null;
-  return safeLine(String(value), max);
+  // Redact before truncation so the length limit never cuts a key in half.
+  const clean = String(value)
+    .replace(/\b(?:bearer\s+|(?:sk-|tc-(?!acct\/…)|ghp_|github_pat_))[\w.+/=-]+/gi, '[redacted]')
+    .replace(/\b(?:[\w-]*(?:api[_-]?key|token|password|secret)|authorization)["']?\s*[:=]\s*("[^"]*"|'[^']*'|[^\s&,;]+)/gi, '[redacted]');
+  return safeLine(clean, max);
 }
 
 export class EventLog {
@@ -98,6 +102,8 @@ export class EventLog {
     /** @type {LogEvent[]} */
     this.entries = [];
     this.lastId = 0;
+    /** @type {Pick<LogEvent, 'at'|'type'|'status'|'account'> | null} */
+    this.lastWarning = null;
     // Names this log. Ids restart at 1 with every process, so a reader that
     // held events from the last one cannot tell from ids alone whether it
     // missed the new one's first entries; a different generation says so.
@@ -127,6 +133,11 @@ export class EventLog {
     }
     for (const [key, max] of TEXT_FIELDS) {
       if (event[key] != null) entry[key] = line(event[key], max);
+    }
+    if ((entry.kind === 'usage' && (entry.status == null || entry.status >= 400)) ||
+        ['signin_failed', 'signin_timeout', 'credential_rejected', 'signed_out', 'exhausted', 'hold', 'rate_limited'].includes(entry.type)) {
+      const { at, type, status, account } = entry;
+      this.lastWarning = { at, type, status, account };
     }
     this.entries.push(entry);
     if (this.entries.length > this.capacity) this.entries.splice(0, this.entries.length - this.capacity);

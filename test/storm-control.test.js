@@ -52,9 +52,10 @@ test('admit is fail-open: aborts (returns false) if the client goes away while w
 
   let gone = false;
   const p = am.admit(0, () => gone); // waits: cap 1, inFlight 1
-  await sleep(20);
+  assert.equal(am.getStatus().accounts[0].paced, 1);
   gone = true;                        // client disconnects
   assert.equal(await p, false, 'aborted admit returns false, takes no slot');
+  assert.equal(am.getStatus().accounts[0].paced, 0);
   assert.equal(am.accounts[0].inFlight, 1, 'no slot leaked to the aborted request');
 });
 

@@ -23,6 +23,99 @@ import { logoDataUrl, logoMarkup } from './logo.js';
 import { ARCHIVO_WOFF2_BASE64 } from './dashboard-font.js';
 import { resolveSwitchThreshold, resolveFleetThreshold, resolveMaxUsage } from './model.js';
 
+/** @param {any} quota @param {string} key */
+function sharedUsage(quota, key) {
+  if (key !== 'tokens' && key !== 'requests') return quota[key];
+  var limit = quota[key + 'Limit'];
+  var left = quota[key + 'Remaining'];
+  return limit > 0 && left != null ? 1 - left / limit : null;
+}
+
+/** @param {any} account @param {any} status @param {string} key */
+function sharedLimitReached(account, status, key) {
+  var used = sharedUsage(account.quota || {}, key);
+  var threshold = resolveSwitchThreshold(account.switchThreshold, key, resolveFleetThreshold(status.switchThreshold, status.switchThresholds, key));
+  var cap = resolveMaxUsage(account.maxUsage, key);
+  return typeof used === 'number' && used >= Math.min(threshold, cap == null ? 1 : cap);
+}
+
+/**
+ * A reset is a bucket event. A return requires all blocking shared
+ * windows to clear, and a model-specific reset never restores a whole seat.
+ * @param {any} status
+ * @param {number} now
+ * @param {number} warning
+ */
+export function resetPlan(status, now, warning) {
+  var days = [0, 0, 0];
+  var unknown = 0;
+  var low = 0;
+  var enabled = 0;
+  var near = 0;
+  /** @type {any[]} */
+  var rows = [];
+  /** @type {{at:number, name:string, label:string}[]} */
+  var resets = [];
+  (status.accounts || []).forEach(function (/** @type {any} */ a) {
+    if (a.disabled) return;
+    enabled++;
+    var q = a.quota || {};
+    var state = accountState(a, status, now);
+    /** @type {number[]} */
+    var blocked = [];
+    var close = false;
+    var short = false;
+    /** @type {Record<string, string>} */
+    var labels = { unified5h: '5-hour', unified7d: q.planPeriod === 'monthly' ? 'Monthly' : '7-day', tokens: 'Tokens', requests: 'Requests' };
+    var budgets = ['tokens', 'requests'].filter(function (key) { return q[key + 'Limit'] > 0; });
+    var shared = q.unified5h != null || q.unified7d != null || q.unified5hReset || q.unified7dReset;
+    var keys = shared || (!budgets.length && a.type !== 'apikey') ? ['unified5h', 'unified7d'] : [];
+    // The proxy records a single reset time for both API-key dimensions.
+    var apiReset = parseTs(q.resetsAt);
+    if (budgets.length && apiReset > now) {
+      resets.push({ at: apiReset, name: a.name, label: budgets.map(function (k) { return labels[k]; }).join(' / ') });
+    }
+    keys = keys.concat(budgets);
+    if (!keys.length) keys.push('tokens', 'requests');
+    var meters = keys.map(function (key) {
+      var budget = key === 'tokens' || key === 'requests';
+      var m = quotaMeter(labels[key], sharedUsage(q, key), budget ? q.resetsAt : q[key + 'Reset']);
+      var at = parseTs(m.resetAt);
+      if (!budget && at > now) resets.push({ at: at, name: a.name, label: m.label });
+      if (m.used != null && !(at <= now)) {
+        if (m.used >= warning) { close = true; if (key === 'unified5h') short = true; }
+        if (sharedLimitReached(a, status, key)) blocked.push(at);
+      }
+      return m;
+    });
+    var models = scopedWeeklyRows(q);
+    models.forEach(function (m) {
+      var at = parseTs(m.resetAt);
+      if (at > now) resets.push({ at: at, name: a.name, label: m.label });
+    });
+    if (short) low++;
+    if (close) near++;
+    var back = 0;
+    if (state.limited && !a.cordoned && !needsSignIn(a) && a.status !== 'error') {
+      var latest = Math.max.apply(null, [state.backAt || 0].concat(blocked));
+      if (blocked.length && isFinite(latest) && state.backAt && !(a.endsAt && a.endsAt <= latest)) {
+        back = latest;
+        var day = Math.ceil((back - now) / 86400000) - 1;
+        if (day >= 0 && day < 3) days[day]++;
+      } else unknown++;
+    }
+    var label = needsSignIn(a) ? 'Sign in again' : a.cordoned ? 'Draining' :
+      parseTs(a.pausedUntil) > now ? 'Rate-limited · waiting' :
+      state.limited ? (meters.some(function (m) { return m.used === 1; }) ? 'Out of quota' : 'Limit reached') :
+      state.state === 'resting' ? accountStatusText(a) : close ? 'Near limit' :
+      a.sessions || state.state === 'routing' ? 'Active' : 'Standby';
+    rows.push({ account: a, meters: meters, models: models, label: label, short: short, back: back });
+  });
+  resets.sort(function (a, b) { return a.at - b.at; });
+  rows.sort(function (a, b) { return Number(b.short) - Number(a.short) || (a.back || Infinity) - (b.back || Infinity); });
+  return { days: days, unknown: unknown, low: low, near: near, enabled: enabled, rows: rows, resets: resets };
+}
+
 export function renderDashboardHtml() {
   return PAGE;
 }
@@ -2301,7 +2394,7 @@ export function servingOnExtraUsage(account) {
 /** @param {number} sec */
 export function fmtUntil(sec) {
   var s = Math.max(0, Math.round(sec));
-  if (s < 3600) return Math.max(1, Math.round(s / 60)) + 'm';
+  if (s < 3570) return Math.max(1, Math.round(s / 60)) + 'm';
   var m = Math.round(s / 60);
   if (s < 86400) return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
   var d = Math.round(s / 8640) / 10;
@@ -2370,12 +2463,9 @@ export function accountState(account, status, now) {
   var LIMITED = ['quota', 'exhausted', 'upstream-rejected', 'capped', 'advisor-quota', 'advisor-capped'];
   var q = a.quota || {};
   /** @param {string} bucket */
-  var spent = function (bucket) {
-    var limit = resolveSwitchThreshold(a.switchThreshold, bucket, resolveFleetThreshold(s.switchThreshold, s.switchThresholds, bucket));
-    var cap = resolveMaxUsage(a.maxUsage, bucket);
-    return typeof q[bucket] === 'number' && q[bucket] >= (cap != null && cap < limit ? cap : limit);
-  };
-  var gate = spent('unified7d') ? 'unified7dReset' : spent('unified5h') ? 'unified5hReset' : null;
+  var spent = function (bucket) { return sharedLimitReached(a, s, bucket); };
+  var gate = spent('unified7d') ? 'unified7dReset' : spent('unified5h') ? 'unified5hReset'
+    : spent('tokens') || spent('requests') ? 'resetsAt' : null;
   if (LIMITED.indexOf(why) < 0 && !COOLDOWN_UNTIL[why]) return { state: 'resting', backAt: null, limited: false };
   var limited = LIMITED.indexOf(why) >= 0 || gate != null;
   var reset = limited ? future(q[gate || 'unified5hReset']) : 0;
@@ -4591,7 +4681,7 @@ const SHARED_HELPERS = [
   codexResetsLeft, codexResetsSummary, canRedeemReset, redeemResetRequest, redeemResetOutcome, resetClickStep,
   codexResetExpiry, shortDate, resetsLeftText, resetCreditAlerts,
   meterTone, quotaMeter, exhaustedMeter, fableLabel, statesWindows, accountMeters, accountQuotaExhausted, poolSummary, accountGroup, groupLabel, providerTabs,
-  servingOnExtraUsage, fmtUntil, resolveSwitchThreshold, resolveFleetThreshold, resolveMaxUsage, accountState, overviewFleet, trafficScale, requestStrip,
+  servingOnExtraUsage, fmtUntil, resolveSwitchThreshold, resolveFleetThreshold, resolveMaxUsage, accountState, sharedUsage, sharedLimitReached, resetPlan, overviewFleet, trafficScale, requestStrip,
   homeClock, homeWhen, homeDayPart, homeSignedOut, homeGroups, homeHeadline, homeAlert, homeRunout, homePct, homeBroken, homeUsage, homeMoney, homeCost, homeAccountRow, homePoolRow, homeEvents,
   accountStatusText, accountInState, accountFilter, accountCard, isCurrentAccount, quotaCell, quotaRow, nextQuotaSort, quotaSection, parseTs, fmtAgo,
   mergeLogEvents, filterLogEvents, logEventFailed, logStatusChip, logSearchMatch, logTime, logRow, logEventClient, logEventTone, logReading, logCountText,
@@ -4940,6 +5030,7 @@ const PAGE = `<!doctype html>
   .cardnote { font-size: 12px; }
   #caller { font-size: 12px; margin: 8px 0; color: var(--dim); }
   .filters { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  .filters label, .filters select { min-width:0; max-width:100%; }
   .filters label { color: var(--dim); font-size: 12px; display: flex; align-items: center; gap: 6px; }
   select { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; color: var(--text); font: inherit; font-size: 12px; padding: 4px 8px; }
   .hint { color: var(--dim); font-size: 12px; margin-left: auto; }
@@ -5021,7 +5112,8 @@ const PAGE = `<!doctype html>
     .lghead { margin-bottom: 16px; }
     .lgtitle { font-size: 28px; }
     .lgbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 42px; gap: 10px; padding: 14px; }
-    .lgsearch { grid-column: 1 / -1; }
+    .lgsearch, #logDownload { grid-column: 1 / -1; }
+    #logPause { grid-column: 3; grid-row: 3; }
     .lgsel { min-width: 0; padding-left: 12px; gap: 6px; }
     .lgsel + .lgsel { grid-column: 2 / -1; }
     .lgsel.lgacct { grid-column: 1 / 3; }
@@ -5574,6 +5666,108 @@ const PAGE = `<!doctype html>
     .hmlower { grid-template-columns: 1fr; }
     .hmbars { gap: 3px; }
   }
+  /* The status strip and the quota table share one set of semantic colours. */
+  :root {
+    --bg:#0c1519; --side:#101d22; --panel:#142329; --panel2:#1a2e35;
+    --line:#294047; --line2:#45616a; --track:#263b42; --text:#edf7f7;
+    --dim:#c0d1d4; --faint:#9db4b9; --accent:#58dfc9; --accent-bg:#163b39;
+    --ok:#5bd8b6; --warn:#ffc267; --bad:#ff827d; --fill:var(--accent);
+    --is1:#25b9a2; --ik-cacheRead:#25b9a2; --ip-claude:#25b9a2;
+  }
+  :root[data-theme="light"] {
+    --bg:#f3f7f8; --side:#fff; --panel:#fff; --panel2:#f0f6f6; --line:#d8e4e6;
+    --line2:#afc5c9; --track:#e4eeef; --text:#112d34; --dim:#35545e; --faint:#506c76;
+    --accent:#006f65; --accent-bg:#dcf5ee; --ok:#00735a; --warn:#905000; --bad:#b6353a;
+    --fill:var(--accent); --is1:#098d7f; --ik-cacheRead:#098d7f; --ip-claude:#098d7f;
+  }
+  html { scroll-padding-top:124px; scrollbar-color:var(--line2) var(--bg); }
+  body { font-variant-numeric:tabular-nums; caret-color:var(--accent); }
+  ::selection { background:var(--accent); color:var(--panel); }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+  .side { padding:26px 14px; gap:34px }
+  .brand { padding:0 10px; font-size:19px }
+  #nav { gap:6px }
+  .navbtn { padding:13px 12px; border-radius:9px }
+  .navbtn.sel { color:var(--accent); background:var(--accent-bg); box-shadow:none }
+  .ptab.sel { color:var(--accent); box-shadow:inset 0 -3px var(--accent) }
+  #summary { display:none }
+  .wrap { max-width:1380px }
+  .content { padding-top:0 }
+  .pulse { position:sticky; top:0; z-index:6; background:var(--bg); padding:12px 0; margin-bottom:16px; font-size:13px; }
+  .pulseLine,.deskhead,.watchfilters,.resetLine,.healthLine,.pulseStats { display:flex; gap:12px; align-items:center; }
+  .pulseLine,.deskhead,.resetLine,.healthLine { justify-content:space-between }
+  .pulseLine { flex-wrap:wrap; gap:6px 16px; padding-bottom:9px; }
+  .pulse a,.desk a,.watch a { color:var(--accent); font-weight:600; text-underline-offset:3px }
+  #activeNames { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:190px }
+  .pulseStats,.healthLine { flex-wrap:wrap; gap:6px 16px; min-width:0 }
+  #health { color:var(--ok); font-weight:650 }
+  #health.down { color:var(--bad) }
+  #address { color:var(--dim); overflow-wrap:anywhere }
+  #attention { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding:7px 10px; background:var(--accent-bg); border-radius:6px; text-decoration:none; }
+  #attention.warn { color:var(--warn); background:color-mix(in srgb,var(--warn) 12%,var(--panel)) }
+  .home, :root[data-theme="light"] .home { gap:18px; --h-okbar:#139f91; --h-claude:#139f91; --h-codex:#558de3 }
+  .desk { display:grid; grid-template-columns:1fr 1fr; gap:18px }
+  .desk>section,.watch,.hmpanel,.acard,.card { min-width:0; background:var(--panel); border:1px solid var(--line); border-radius:12px; box-shadow:0 3px 7px #112d3405 }
+  .desk>section,.watch { padding:19px 21px; font-size:13px }
+  .deskhead { flex-wrap:wrap; margin-bottom:14px; gap:10px }
+  .deskhead h2 { font-size:17px; letter-spacing:-.015em; text-transform:none; font-weight:650; color:var(--text) }
+  #returnCount { color:var(--accent); font-size:22px; line-height:1 }
+  .dayLine { display:grid; grid-template-columns:78px 1fr 34px; gap:12px; align-items:center; min-height:32px; color:var(--dim) }
+  .dayLine b { text-align:right; color:var(--text); font-size:16px }
+  .trackUsed { height:7px; background:var(--track); border-radius:3px; overflow:hidden }
+  .trackUsed i { display:block; height:100%; background:#129e8b; border-radius:3px }
+  .dayLine .trackUsed { height:14px }
+  .trackUsed i.hot { background:#e69a30 }
+  .trackUsed i.spent { background:var(--bad) }
+  #returnHint,.watch small,.desk small,#resetList>p { color:var(--faint); font-size:12px; line-height:1.45 }
+  #returnHint { margin-top:8px }
+  .resetLine { min-height:34px; border-top:1px solid var(--line) }
+  .resetLine span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .resetLine b { white-space:nowrap; color:var(--accent) }
+  .watchfilters { gap:4px; flex-wrap:wrap }
+  .watchfilters button { background:transparent; color:var(--dim); border:0; padding:7px 10px; border-radius:6px; cursor:pointer }
+  .watchfilters button[aria-pressed=true],.watchfilters button:hover { color:var(--accent); background:var(--accent-bg) }
+  .seat { display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) minmax(0,1fr) minmax(0,1fr); gap:20px; align-items:center; padding:14px 0; border-top:1px solid var(--line); overflow-wrap:anywhere }
+  .seat .state { grid-column:4 }
+  .seat small { display:block; margin-top:4px }
+  .seat .trackUsed { margin-top:6px }
+  .seat b { font-size:14px }
+  .seat .caution { color:var(--warn) }
+  .seat .ready { color:var(--ok) }
+  .seat .modelCaps { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:14px; margin-top:-10px }
+  .modelCaps>div { flex:1; min-width:120px }
+  .home .hmstatus h1,.top h1 { font-size:26px; font-weight:650 }
+  .home .hmstatus h1 { max-width:none }
+  .home .hmanswers { order:5 }
+  .home>.hmpanel { order:4 }
+  .home .hmlower { gap:18px }
+  .dashboardForm { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding:14px 0; overflow-wrap:anywhere }
+  .dashboardForm input,.dashboardForm select { background:var(--panel); color:var(--text); border:1px solid var(--line2); padding:8px; border-radius:6px; max-width:100%; font:inherit }
+  .dashboardForm label { display:grid; gap:4px; font-size:13px; max-width:100% }
+  .dashboardForm .btn { align-self:end }
+  .dashboardForm p { flex-basis:100%; margin:0; color:var(--dim); font-size:13px }
+  .controlList { padding:4px 18px; margin-bottom:16px; overflow-wrap:anywhere }
+  .controlList .setting { flex-wrap:wrap; gap:8px }
+  .insbar { top:96px }
+  @media(max-width:1100px) { .seat { gap:12px } .desk>section,.watch { padding:16px } }
+  @media(max-width:959px) {
+    .pulse { top:var(--topbar-h); z-index:4; margin-bottom:6px }
+    .insbar { position:static }
+    html { scroll-padding-top:200px }
+  }
+  @media(max-width:760px) {
+    .content { padding-top:0 }
+    .desk { grid-template-columns:1fr; gap:12px }
+    .pulse { font-size:12px; padding:8px 0 }
+    .healthLine,.pulseStats { gap:4px 10px }
+    .seat { grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px 18px }
+    .seat .modelCaps { margin-top:0 }
+    .seat .state { grid-area:1/2 }
+    .watchfilters button { padding:8px 6px; font-size:12px }
+    .home .hmstatus h1 { font-size:22px }
+    .dashboardForm input { min-width:0 }
+    .deskhead h2 { font-size:16px }
+  }
 </style>
 <script>
 (function () {
@@ -5619,6 +5813,13 @@ const PAGE = `<!doctype html>
   <div id="scrim"></div>
   <main class="content" id="main">
   <div class="wrap">
+    <div class="pulse">
+      <div class="pulseLine">
+        <div class="healthLine"><b id="health">Connecting</b><span id="address"></span></div>
+        <div class="pulseStats"><a id="activeNames" href="#sessions"></a><a id="liveAgents" href="#sessions"></a><b id="liveRate"></b><a id="liveQueue" href="#routing"></a></div>
+      </div>
+      <a id="attention" href="#problems" role="status"></a>
+    </div>
     <div class="top" id="pageTop">
       <h1 id="pageTitle">Home</h1>
       <p class="sub" id="summary"></p>
@@ -5640,6 +5841,27 @@ const PAGE = `<!doctype html>
         <p><b id="hmAlertTitle"></b> <span id="hmAlertText"></span></p>
         <button id="hmAlertBtn" class="hmbtn" type="button"></button>
       </div>
+      <div class="desk">
+        <section class="returns" aria-labelledby="returnTitle">
+          <div class="deskhead"><h2 id="returnTitle">Accounts back in 72 hours</h2><b id="returnCount"></b></div>
+          <div id="returnBars"></div>
+          <p id="returnHint"></p>
+        </section>
+        <section class="upcoming">
+          <div class="deskhead"><h2>Next resets</h2><a href="#quota">All limits ↗</a></div>
+          <div id="resetList"></div>
+        </section>
+      </div>
+      <section class="watch">
+        <div class="deskhead"><h2>Account health</h2>
+          <div class="watchfilters" role="group" aria-label="Show accounts">
+            <button id="allSeats" type="button">All</button>
+            <button id="lowSeats" type="button">Low on 5-hour quota</button>
+            <button id="backSeats" type="button">Back within 72h</button>
+          </div>
+        </div>
+        <div id="watchRows"></div>
+      </section>
       <section id="hmAnswers" class="hmanswers" aria-label="The pool at a glance"></section>
       <section class="hmpanel" aria-labelledby="hmWeekTitle">
         <div class="hmphead"><div>
@@ -5674,6 +5896,7 @@ const PAGE = `<!doctype html>
     </section>
 
     <section id="page-sessions" style="display:none">
+      <div id="topConsumers" class="card controlList"></div>
       <p class="sub" id="sessionsEmpty" style="display:none"></p>
       <div id="sessionsWrap" style="display:none">
         <div class="card" style="padding:0">
@@ -5682,7 +5905,7 @@ const PAGE = `<!doctype html>
             <label>Client <select id="fClient"></select></label>
             <span class="hint" id="sessionCount"></span>
           </div>
-          <div style="padding:4px 6px"><table id="sessions"></table></div>
+          <div style="padding:4px 6px;overflow-x:auto" tabindex="0" role="region" aria-label="Session assignments"><table id="sessions"></table></div>
         </div>
       </div>
     </section>
@@ -5781,6 +6004,7 @@ const PAGE = `<!doctype html>
           <label class="lgsel"><span>Kind</span><select id="logKind"></select></label>
           <label class="lgsel"><span>Provider</span><select id="logProvider"></select></label>
           <label class="lgsel lgacct"><span>Account</span><select id="logAccount"></select></label>
+          <button id="logDownload" class="btn" type="button">Download JSON</button>
           <button id="logPause" class="lgicon" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="logPauseIcon" d=""/></svg></button>
         </div>
         <div class="lgscroll" tabindex="0" role="region" aria-label="Events, newest first"><div id="logs" role="list"></div></div>
@@ -5795,6 +6019,20 @@ const PAGE = `<!doctype html>
 
     <section id="page-routing" style="display:none">
       <div class="card" id="modeCard"></div>
+      <div id="ruleControls" class="card controlList" style="display:none">
+        <div class="setting"><b id="paceCurrent"></b><button class="btn" id="paceSave">Toggle pacing</button></div>
+        <h2>Model rules</h2>
+        <div id="ruleList"></div>
+        <div class="dashboardForm">
+          <label>Rule name<input id="ruleName" placeholder="Writing"></label>
+          <label>Model patterns<input id="ruleMatch" placeholder="*sonnet*, *opus*"></label>
+          <label>Accounts<input id="ruleAccounts" placeholder="Blank for all accounts"></label>
+          <button class="btn" id="ruleSave">Save rule</button>
+          <p>Separate names with commas. Saving an existing name replaces its rule. The first match wins.</p>
+        </div>
+      </div>
+      <h2>Rotation history</h2>
+      <div class="card controlList" id="rotationList"></div>
       <div id="routesWrap" style="display:none">
         <h2>Routes</h2>
         <div class="card" style="padding:4px 6px"><table id="routes"></table></div>
@@ -5802,6 +6040,19 @@ const PAGE = `<!doctype html>
     </section>
 
     <section id="page-settings" style="display:none">
+      <div class="card controlList">
+        <div class="dashboardForm">
+          <label>Warn at % used<input id="warnAt" type="number" min="1" max="100"></label>
+          <button class="btn" id="warnSave">Save warning level</button>
+          <button class="btn" id="notifyToggle"></button>
+          <p>Alerts apply to this browser while the dashboard is open. They do not change rotation.</p>
+        </div>
+        <div class="dashboardForm" id="operatorControls" style="display:none">
+          <label>MCP endpoint<select id="mcpMode"><option value="">Choose mode</option><option value="off">Off</option><option value="read">Read only</option><option value="full">Full control</option></select></label>
+          <button class="btn" id="mcpSave">Apply</button><span id="mcpCurrent"></span>
+          <p id="storagePaths"></p>
+        </div>
+      </div>
       <div class="card">
         <div class="setting" id="nameRow" style="display:none">
           <div><b>Instance name</b><span class="tag">What the Instance picker calls this machine. Empty uses the host name. Saved to the config file.</span></div>
@@ -5931,24 +6182,24 @@ const PAGE = `<!doctype html>
     { key: 'quota', label: 'Limits' },
     { key: 'accounts', label: 'Sign-ins' },
     { key: 'sessions', label: 'Sessions' },
-    { key: 'clients', label: 'Clients' },
     { key: 'insights', label: 'Insights' },
     { key: 'openrouter', label: 'OpenRouter' },
     { key: 'logs', label: 'Events' },
     { key: 'problems', label: 'Problems' },
     { key: 'settings', label: 'Setup' },
+    { key: 'clients', label: 'Clients' },
     { key: 'routing', label: 'Routing' },
   ];
   // A group's key is also a fragment (#activity), for the groups whose key is
   // not already an old page's; #accounts, #logs and #settings keep meaning
   // the page of that name.
   var GROUPS = [
-    { key: 'home', label: 'Home', pages: ['overview'], icon: 'M4 11l8-7 8 7v9h-5v-6H9v6H4z' },
-    { key: 'accounts', label: 'Accounts', hint: 'Limits and sign-ins', pages: ['quota', 'accounts'], icon: 'M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z' },
-    { key: 'activity', label: 'Activity', hint: 'Sessions and clients', pages: ['sessions', 'clients'], icon: 'M4 6h16M4 12h16M4 18h10' },
-    { key: 'spend', label: 'Spend', hint: 'Usage and OpenRouter', pages: ['insights', 'openrouter'], icon: 'M4 20V10M10 20V4M16 20v-7M22 20H2' },
-    { key: 'logs', label: 'Logs', hint: 'Events and problems', pages: ['logs', 'problems'], icon: 'M6 3h12v18H6zM9 8h6M9 12h6M9 16h4' },
-    { key: 'settings', label: 'Settings', hint: 'Setup and routing', pages: ['settings', 'routing'], icon: 'M4 7h10M18 7h2M4 17h4M12 17h8M14 5v4M8 15v4' },
+    { key: 'home', label: 'Overview', pages: ['overview'], icon: 'M4 11l8-7 8 7v9h-5v-6H9v6H4z' },
+    { key: 'accounts', label: 'Accounts', pages: ['quota', 'accounts', 'sessions'], icon: 'M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z' },
+    { key: 'spend', label: 'Usage & Cost', pages: ['insights', 'openrouter'], icon: 'M4 20V10M10 20V4M16 20v-7M22 20H2' },
+    { key: 'routing', label: 'Routing', pages: ['routing'], icon: 'M4 6h16M4 12h16M4 18h10' },
+    { key: 'logs', label: 'Diagnostics', pages: ['logs', 'problems'], icon: 'M6 3h12v18H6zM9 8h6M9 12h6M9 16h4' },
+    { key: 'settings', label: 'Settings', pages: ['settings', 'clients'], icon: 'M4 7h10M18 7h2M4 17h4M12 17h8M14 5v4M8 15v4' },
   ];
   var currentPage = 'overview';
   // The linked instance this page shows (peers.js), or '' for the machine it
@@ -6035,7 +6286,7 @@ ${SHARED_HELPERS}
   function fmtClock(ts) {
     var d = new Date(ts);
     var time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    if (ts - Date.now() >= 86400000) {
+    if (d.toDateString() !== new Date().toDateString()) {
       return d.toLocaleDateString([], { weekday: 'short' }) + ' ' + time;
     }
     return time;
@@ -6614,6 +6865,13 @@ ${SHARED_HELPERS}
     // Signed out upstream: the one thing that brings it back is a sign-in,
     // so it comes first. The tokens go to whichever account the browser
     // signs in as, which the panel says.
+    var probe = probeEntryFor(s, a);
+    if (canRefreshQuota(a, probe) && callerCan(s.caller, '/teamclaude/probe')) {
+      var testAccount = button('btn', 'Test account', function () { doRefreshQuota(a, key, testAccount); });
+      testAccount.title = 'Read quota from the provider to test the connection';
+      testAccount.disabled = refreshQuotaButtonState(probe, Date.now()).disabled;
+      act.appendChild(testAccount);
+    }
     var again = needsSignIn(a);
     if (again && canSignIn) {
       act.appendChild(button('btn ' + again, 'Sign in again', function () { startSignIn(again, a.email || a.name); }));
@@ -6913,8 +7171,7 @@ ${SHARED_HELPERS}
       .finally(function () { btn.disabled = false; });
   }
 
-  // A key is shown in this panel only: the status endpoint never returns keys.
-  // A new one opens it on create; Show details reads a key back on request.
+  // Only Copy and Test receive the full key. Preview fields stay masked.
   var issuedName = null;
   // Set while a first key's panel is open on a page that holds no key: see doClientKey.
   var holdPoll = false;
@@ -6927,29 +7184,38 @@ ${SHARED_HELPERS}
     if (holdPoll) { holdPoll = false; poll(); } else if (lastStatus) render(lastStatus);
   }
 
-  function copyField(field, btn) {
-    var done = function () { btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1500); };
-    // The async clipboard needs a secure context, which a dashboard opened at
-    // a plain-http LAN address is not; selecting the text still leaves it one
-    // keystroke away.
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(field.value).then(done, function () { field.focus(); field.select(); });
-      return;
-    }
-    field.focus();
-    field.select();
-    try { if (document.execCommand('copy')) done(); } catch (e) { /* the text stays selected */ }
-  }
-
-  function snippet(box, label, text, rows) {
+  function snippet(box, label, text, rows, preview) {
     box.appendChild(el('div', 'lbl', label));
     var line = el('div', 'line');
     var field = rows ? el('textarea') : el('input');
     field.readOnly = true;
-    field.value = text;
+    field.value = preview || text;
     if (rows) field.rows = rows;
     line.appendChild(field);
-    var copy = button('btn', 'Copy', function () { copyField(field, copy); });
+    var copy = button('btn', 'Copy', function () {
+      if (!navigator.clipboard || !window.isSecureContext) {
+        // On HTTP, write only to the copy event. A selected input would
+        // put the secret on screen and leave it in the DOM.
+        var copied = false;
+        function transfer(e) {
+          if (!e.clipboardData) return;
+          e.preventDefault();
+          e.clipboardData.setData('text/plain', text);
+          copied = true;
+        }
+        document.addEventListener('copy', transfer);
+        try { document.execCommand('copy'); } finally { document.removeEventListener('copy', transfer); }
+        if (copied) {
+          copy.textContent = 'Copied';
+          setTimeout(function () { copy.textContent = 'Copy'; }, 1500);
+        } else note('error', 'Copy requires HTTPS or localhost in this browser.');
+        return;
+      }
+      navigator.clipboard.writeText(text).then(function () {
+        copy.textContent = 'Copied';
+        setTimeout(function () { copy.textContent = 'Copy'; }, 1500);
+      }, function () { note('error', 'Allow clipboard access to copy.'); });
+    });
     line.appendChild(copy);
     box.appendChild(line);
   }
@@ -6960,13 +7226,15 @@ ${SHARED_HELPERS}
     box.textContent = '';
     var head = el('div', 'line');
     head.appendChild(el('b', '', 'Key for ' + name));
-    head.appendChild(el('span', 'hint', existing ? 'Anyone who can see this screen can use the key.' : 'Copy it now, or come back with Show details.'));
+    head.appendChild(el('span', 'hint', existing ? 'Copy includes the full key.' : 'Copy it now, or come back with Show details.'));
     box.appendChild(head);
     var origin = peer ? peerUrl : typeof location !== 'undefined' ? location.origin : '';
     var setup = clientKeySetup(origin, key, grokLocal);
-    snippet(box, 'Key', key, 0);
-    snippet(box, 'Claude Code: run in the shell that starts claude', setup.claude, 2);
-    snippet(box, 'Codex CLI: add to ~/.codex/config.toml', setup.codex, 7);
+    var mask = '••••' + (key.length > 4 ? key.slice(-4) : '');
+    var preview = clientKeySetup(origin, mask, grokLocal);
+    snippet(box, 'Key', key, 0, mask);
+    snippet(box, 'Claude Code: run in the shell that starts claude', setup.claude, 2, preview.claude);
+    snippet(box, 'Codex CLI: add to ~/.codex/config.toml', setup.codex, 7, preview.codex);
     // Grok Build cannot send the key (clientKeySetup), so it gets the
     // proxy's own loopback address, or a line saying why it has none.
     if (setup.grok) {
@@ -7406,13 +7674,13 @@ ${SHARED_HELPERS}
         if (!j.ok) {
           box.appendChild(el('div', 'st error', PEER_LINK_FAILED.key + (j.error ? ': ' + j.error : '')));
         } else {
-          box.appendChild(el('div', 'lbl', 'Anyone who can see this screen, or has the link, can use the key. On the other machine, under Link another machine, paste the link or enter the address and key.'));
+          box.appendChild(el('div', 'lbl', 'Copy includes the full key. Keep the link private. On the other machine, under Link another machine, paste the link or enter the address and key.'));
           var opts = linkSelfOptions(linkSelf, pageOrigin());
           var link = opts.length ? instanceLink(opts[0], j.key) : '';
-          if (link) snippet(box, 'Link (the address below and the key): paste it under Its link on the other machine', link, 0);
+          if (link) snippet(box, 'Link (the address below and the key): paste it under Its link on the other machine', link, 0, instanceLink(opts[0], 'masked'));
           var addrSet = !!(linkSelf && linkSelf.address && linkSelf.address === opts[0]);
           if (opts.length) snippet(box, addrSet ? 'Address (set under Instance address above)' : 'Address (a best guess: use one the other machine can reach, or set Instance address above)', opts[0], 0);
-          snippet(box, 'Proxy key', j.key, 0);
+          snippet(box, 'Proxy key', j.key, 0, '••••' + (j.key.length > 4 ? j.key.slice(-4) : ''));
         }
         box.style.display = '';
         ownKeyOpen = true;
@@ -7836,6 +8104,9 @@ ${SHARED_HELPERS}
   ];
 
   function renderSessions(sessions) {
+    var consumers = byId('topConsumers');
+    consumers.textContent = '';
+    consumers.style.display = 'none';
     var wrap = document.getElementById('sessionsWrap');
     var empty = document.getElementById('sessionsEmpty');
     // Absent unless proxy.sessionDetail is on — the aggregate counts in the
@@ -7851,6 +8122,27 @@ ${SHARED_HELPERS}
     empty.style.display = 'none';
 
     var all = sessionRows(sessions);
+    all.forEach(function (row, i) {
+      var pins = sessions.items[i].pins || {};
+      row.accounts = Object.keys(pins).map(function (family) {
+        var idx = pins[family];
+        var account = typeof idx === 'number' && (lastStatus.accounts || [])[idx];
+        return account ? account.name + ' · ' + providerLabel(account.provider) + (account.type === 'apikey' ? ' API key' : '') : String(idx);
+      }).join(', ');
+    });
+    ['session', 'project'].forEach(function (key) {
+      var totals = Object.create(null);
+      all.forEach(function (r) {
+        if (r[key]) totals[r[key]] = (totals[r[key]] || 0) + r.total;
+      });
+      var first = Object.keys(totals).sort(function (a, b) { return totals[b] - totals[a]; })[0];
+      if (!first || !totals[first]) return;
+      consumers.style.display = '';
+      var row = el('div', 'setting');
+      row.appendChild(el('b', '', 'Top ' + key + ' · ' + first));
+      row.appendChild(el('span', '', fmtNum(totals[first]) + ' tokens across known conversations'));
+      consumers.appendChild(row);
+    });
     var projectSel = document.getElementById('fProject');
     var clientSel = document.getElementById('fClient');
     fillFilter(projectSel, uniqSorted(all.map(function (r) { return r.project; })), sessionFilters.project);
@@ -8191,10 +8483,11 @@ ${SHARED_HELPERS}
   // Accounts for its request strips, Home for its recent events. A 403 there
   // leaves them without it rather than asking for another key.
   function drawsRequestStrips(key) {
-    return key === 'accounts' || key === 'overview';
+    return key === 'accounts' || key === 'overview' || key === 'routing';
   }
 
   function renderLogEvents() {
+    if (currentPage === 'routing') renderRotations();
     if (currentPage === 'logs') { if (logFrozen) renderLogFoot(); else renderLogs(); }
     else if (currentPage === 'accounts' && lastStatus) renderAccountsPage(lastStatus);
     else if (currentPage === 'overview') renderHomeEvents();
@@ -8251,14 +8544,18 @@ ${SHARED_HELPERS}
   var hmIns = { data: null, at: 0, inFlight: false };
   var HOME_INSIGHTS_MS = 60 * 1000;
 
-  function renderHome(s) {
+  function renderHome(s, plan) {
     var now = Date.now();
+    if (!plan) plan = resetPlan(s, now, warningPercent / 100);
+    renderReturns(plan);
     var groups = homeGroups(s, now);
     var buckets = s.traffic && Array.isArray(s.traffic.buckets) ? s.traffic.buckets : null;
     var bucketMs = (s.traffic && s.traffic.bucketMs) || 10 * 60 * 1000;
     var sc = trafficScale(buckets);
     var span = homeSpan(buckets ? buckets.length * bucketMs : 0);
-    document.getElementById('hmHeadline').textContent = homeHeadline(s, groups, sc.rate, now);
+    var headline = homeHeadline(s, groups, sc.rate, now);
+    byId('hmHeadline').textContent = plan.resets.length ? 'Next reset in ' + fmtUntil((plan.resets[0].at - now) / 1000)
+      : plan.near ? 'Quota overview' : headline;
     renderHomeMeta();
     renderHomeAlert(homeAlert(s, callerCan(s.caller, '/teamclaude/login/start')));
     renderHomeAnswers(s, groups, sc, span, now);
@@ -10030,8 +10327,225 @@ ${SHARED_HELPERS}
 
   }
 
+  var seatFilter = 'all';
+  var warningKey = 'teamrouter-warning-' + peer;
+  var warningPercent = Number(localStorage.getItem(warningKey)) || 80;
+  var notifyKey = warningKey + '-notify';
+  var notified = '';
+  function byId(id) { return document.getElementById(id); }
+
+  function track(fraction, tone) {
+    var bar = el('div', 'trackUsed');
+    var fill = el('i', tone);
+    fill.style.width = (100 * fraction) + '%';
+    bar.appendChild(fill);
+    return bar;
+  }
+
+  function usedMeter(m) {
+    var cell = el('div');
+    cell.appendChild(el('span', '', m.label + ' · ' + (m.used == null ? 'Unknown' : pctText(m.used) + ' used')));
+    if (m.used != null) cell.appendChild(track(m.used, m.used >= 1 ? 'spent' : m.used >= warningPercent / 100 ? 'hot' : ''));
+    var reset = resetText(m.resetAt);
+    if (reset) cell.appendChild(el('small', '', reset));
+    return cell;
+  }
+
+  function renderReturns(plan) {
+    var total = plan.days.reduce(function (a, b) { return a + b; }, 0);
+    byId('returnCount').textContent = String(total);
+    var bars = byId('returnBars');
+    bars.textContent = '';
+    plan.days.forEach(function (n, i) {
+      var row = el('div', 'dayLine');
+      row.appendChild(el('span', '', ['Next 24h', '24–48h', '48–72h'][i]));
+      row.appendChild(track(n / Math.max(1, total), ''));
+      row.appendChild(el('b', '', String(n)));
+      bars.appendChild(row);
+    });
+    byId('returnHint').textContent = 'Estimated from shared limits. ' + (plan.unknown ? plan.unknown + ' without a confirmed return time.' : 'Each account counts once.');
+    var list = byId('resetList');
+    list.textContent = '';
+    if (!plan.resets.length) list.appendChild(el('p', '', 'No upcoming reset reported. Check Limits for quota readings.'));
+    plan.resets.slice(0, 4).forEach(function (r) {
+      var line = el('div', 'resetLine');
+      var label = el('span', '', r.name + ' · ' + r.label);
+      label.title = label.textContent;
+      line.appendChild(label);
+      line.appendChild(el('b', '', fmtUntil((r.at - Date.now()) / 1000) + ' · ' + fmtClock(r.at)));
+      list.appendChild(line);
+    });
+    byId('lowSeats').textContent = 'Low on 5-hour · ' + plan.low;
+    byId('lowSeats').title = 'At least ' + warningPercent + '% used';
+    byId('allSeats').textContent = 'All · ' + plan.enabled;
+    byId('backSeats').textContent = 'Back in 72h · ' + total;
+    ['all', 'low', 'back'].forEach(function (key) { byId(key + 'Seats').setAttribute('aria-pressed', String(seatFilter === key)); });
+    var box = byId('watchRows');
+    box.textContent = '';
+    var rows = plan.rows.filter(function (r) { return seatFilter === 'low' ? r.short : seatFilter === 'back' ? r.back && r.back <= Date.now() + 72 * 3600000 : true; });
+    if (!rows.length) box.appendChild(el('small', '', plan.enabled ? 'No accounts match this filter.' : 'No enabled accounts. Add or enable one under Accounts.'));
+    rows.forEach(function (r) {
+      var a = r.account;
+      var row = el('div', 'seat');
+      var who = el('div');
+      who.appendChild(el('b', '', a.name));
+      who.appendChild(el('small', '', providerLabel(a.provider) + (a.type === 'apikey' ? ' · API key' : '') + (a.orgName ? ' · ' + a.orgName : '')));
+      row.appendChild(who);
+      r.meters.slice(0, 2).forEach(function (m) { row.appendChild(usedMeter(m)); });
+      var state = el('div', 'state');
+      state.appendChild(el('b', r.label === 'Active' ? 'ready' : r.label === 'Standby' ? '' : 'caution', r.label));
+      var why = r.back ? 'Back ' + fmtClock(r.back) : a.unavailable ? accountStatusText(a) : a.pausedUntil ? 'Resumes ' + fmtClock(parseTs(a.pausedUntil)) : '';
+      if (a.paced) why += ' · ' + a.paced + ' paced';
+      if (why) state.appendChild(el('small', '', why));
+      row.appendChild(state);
+      if (r.models.length || r.meters.length > 2) {
+        var caps = el('div', 'modelCaps');
+        r.meters.slice(2).forEach(function (m) { caps.appendChild(usedMeter(m)); });
+        r.models.forEach(function (m) { caps.appendChild(usedMeter(quotaMeter(m.label + ' weekly', m.utilization, m.resetAt))); });
+        row.appendChild(caps);
+      }
+      box.appendChild(row);
+    });
+  }
+
+  function renderPulse(s, plan) {
+    var server = s.server || {};
+    byId('health').textContent = '● Running';
+    byId('health').className = '';
+    byId('address').textContent = [server.host && server.port ? server.host + ':' + server.port : '', server.version ? 'v' + server.version : '',
+      server.uptimeSeconds != null ? 'Up ' + fmtIn(server.uptimeSeconds) : ''].filter(Boolean).join(' · ');
+    var sessions = s.sessions || {};
+    var names = Object.keys(s.currentAccounts || {}).map(function (provider) {
+      return providerLabel(provider) + ' · ' + (s.currentAccounts[provider] || 'none');
+    }).join(' / ');
+    byId('activeNames').textContent = names || s.currentAccount || '';
+    byId('activeNames').title = names + ' · Open session assignments';
+    byId('liveAgents').textContent = sessions.agents != null ? sessions.agents + ' sessions' : (sessions.active || 0) + ' conversations';
+    byId('liveRate').textContent = (s.requestsPerMinute == null ? '—' : s.requestsPerMinute) + ' req/min';
+    byId('liveQueue').textContent = (s.accounts || []).reduce(function (n, a) { return n + (a.paced || 0); }, 0) + ' paced';
+    var alert = byId('attention');
+    var issues = problems(s);
+    var warning = plan.near ? (plan.near === plan.enabled ? 'All accounts' : plan.near + ' of ' + plan.enabled + ' accounts') + ' near limit · ' + plan.low + ' low on 5-hour quota' : '';
+    var last = s.lastWarning;
+    alert.className = issues.length || warning || last ? 'warn' : '';
+    alert.href = issues.length ? '#problems' : warning ? '#overview' : last ? '#logs' : '#quota';
+    var recent = last ? 'Last warning · ' + logTime(last.at) + ' · ' + last.type + (last.status ? ' HTTP ' + last.status : '') + (last.account ? ' · ' + last.account : '') : '';
+    alert.textContent = [issues.length ? issues[0].text : warning, recent].filter(Boolean).join(' / ') || 'No current alerts';
+    alert.title = alert.textContent;
+    if (warning && warning !== notified && localStorage.getItem(notifyKey) === 'on' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      try { new Notification('TeamRouter quota', { body: warning }); } catch (e) { /* the in-page alert stays visible */ }
+    }
+    notified = warning;
+  }
+
+  function saveDashboardSetting(body, btn) {
+    btn.disabled = true;
+    fetch(at('/teamclaude/dashboard-setting'), { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': localStorage.getItem(KEY) || '' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) { note('error', j.error || 'Setting refused'); return; }
+        note('ok', 'Saved and applied.');
+        poll();
+      }).catch(function () { note('error', 'Could not confirm the change. Check the proxy connection.'); })
+      .finally(function () { btn.disabled = false; });
+  }
+
+  function renderControls(s) {
+    var settings = s.dashboardSettings;
+    byId('operatorControls').style.display = byId('ruleControls').style.display = settings ? '' : 'none';
+    if (!settings) return;
+    byId('storagePaths').textContent = 'Config · ' + settings.configPath + '   /   State · ' + settings.statePath;
+    byId('mcpCurrent').textContent = 'Current mode · ' + settings.mcp;
+    byId('paceCurrent').textContent = 'Pacing · ' + (s.pacing ? 'on' : 'off');
+    var rules = byId('ruleList');
+    var revision = JSON.stringify(settings.rules);
+    if (revision === rules.datasetRevision) return;
+    rules.datasetRevision = revision;
+    rules.textContent = '';
+    (settings.rules || []).forEach(function (r) {
+      var row = el('div', 'setting');
+      row.appendChild(el('span', '', r.name + ' · ' + [].concat(r.match).join(', ') + ' → ' + ((r.accounts || []).join(', ') || 'All accounts')));
+      row.appendChild(button('btn', 'Edit', function () {
+        byId('ruleName').value = r.name;
+        byId('ruleMatch').value = [].concat(r.match).join(', ');
+        byId('ruleAccounts').value = (r.accounts || []).join(', ');
+        byId('ruleName').focus();
+      }));
+      var remove = button('btn', 'Remove rule', function () {
+        if (confirm('Remove model rule ' + r.name + '?')) saveDashboardSetting({ setting: 'removeRule', name: r.name }, remove);
+      });
+      row.appendChild(remove);
+      rules.appendChild(row);
+    });
+  }
+
+  function renderRotations() {
+    var box = byId('rotationList');
+    box.textContent = '';
+    var rows = logState.events.filter(function (e) { return e.kind === 'rotation' || e.type === 'switch'; }).slice(-30).reverse();
+    if (!rows.length) box.appendChild(el('p', 'sub', logError || 'No rotations in the loaded log.'));
+    rows.forEach(function (e) {
+      var line = el('div', 'setting');
+      line.appendChild(el('b', '', logTime(e.at) + ' · ' + (e.account || 'Pool')));
+      line.appendChild(el('span', '', [e.message, e.reason].filter(Boolean).join(' · ')));
+      box.appendChild(line);
+    });
+  }
+
+  ['all', 'low', 'back'].forEach(function (key) {
+    byId(key + 'Seats').addEventListener('click', function () {
+      seatFilter = key;
+      if (lastStatus) renderReturns(resetPlan(lastStatus, Date.now(), warningPercent / 100));
+    });
+  });
+  byId('warnAt').value = String(warningPercent);
+  byId('warnSave').addEventListener('click', function () {
+    var n = Number(byId('warnAt').value);
+    if (!Number.isInteger(n) || n < 1 || n > 100) { note('error', 'Enter a whole percentage from 1 to 100.'); return; }
+    warningPercent = n;
+    localStorage.setItem(warningKey, String(n));
+    if (lastStatus) render(lastStatus);
+    note('ok', 'Warning level saved in this browser.');
+  });
+  function notifyLabel() { byId('notifyToggle').textContent = localStorage.getItem(notifyKey) === 'on' ? 'Disable notifications' : 'Enable notifications'; }
+  notifyLabel();
+  byId('notifyToggle').addEventListener('click', function () {
+    if (localStorage.getItem(notifyKey) === 'on') { localStorage.removeItem(notifyKey); notifyLabel(); return; }
+    if (typeof Notification === 'undefined') { note('error', 'This browser needs notification support and a secure connection.'); return; }
+    Notification.requestPermission().then(function (permission) {
+      if (permission === 'granted') { localStorage.setItem(notifyKey, 'on'); notified = ''; notifyLabel(); }
+      else note('error', 'Notifications are blocked in this browser.');
+    });
+  });
+  byId('mcpSave').addEventListener('click', function () {
+    var mode = byId('mcpMode').value;
+    if (!mode || (mode === 'full' && !confirm('Allow MCP agents to switch accounts and change proxy settings?'))) return;
+    saveDashboardSetting({ setting: 'mcp', value: mode }, this);
+  });
+  byId('paceSave').addEventListener('click', function () {
+    if (lastStatus) saveDashboardSetting({ setting: 'pacing', value: !lastStatus.pacing }, this);
+  });
+  byId('ruleSave').addEventListener('click', function () {
+    function values(id) { return byId(id).value.split(',').map(function (v) { return v.trim(); }).filter(Boolean); }
+    saveDashboardSetting({ setting: 'rule', name: byId('ruleName').value, match: values('ruleMatch'), accounts: values('ruleAccounts') }, this);
+  });
+  byId('logDownload').addEventListener('click', function () {
+    var events = filterLogEvents((logFrozen || logState).events, logFilters).map(function (e) {
+      return { at: e.at, kind: e.kind, type: e.type, provider: e.provider, account: e.account, model: e.model, status: e.status, ms: e.ms };
+    });
+    var url = URL.createObjectURL(new Blob([JSON.stringify(events, null, 2)], { type: 'application/json' }));
+    var link = el('a');
+    link.href = url;
+    link.download = 'teamrouter-events.json';
+    link.click();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  });
+
   function render(s) {
     lastStatus = s;
+    var plan = resetPlan(s, Date.now(), warningPercent / 100);
+    if (hmReachable) renderPulse(s, plan);
+    renderControls(s);
     // The poll owns the threshold field except while it is being typed into:
     // rewriting it every POLL_MS would delete the operator's half-entered
     // number under the cursor. It also means a change made from the CLI, the
@@ -10134,7 +10648,7 @@ ${SHARED_HELPERS}
     probeBtn.disabled = !!probe.running;
     // Home is drawn only while open: its week grid is the largest thing the
     // page builds, and showPage draws it on the way in.
-    if (currentPage === 'overview') renderHome(s);
+    if (currentPage === 'overview') renderHome(s, plan);
     renderQuota(s);
     renderAccountsPage(s);
     renderProblems(s);
@@ -10786,6 +11300,19 @@ ${SHARED_HELPERS}
     if (peer) document.getElementById('instanceText').textContent = 'Showing ' + peer + (peerUrl ? ' (' + peerUrl + ')' : '') + ', reached through ' + (self && self.name ? self.name : 'this machine') + '.';
   }
 
+  function statusUnavailable(message) {
+    var err = byId('err');
+    err.style.display = 'block';
+    err.textContent = message;
+    hmReachable = false;
+    byId('health').textContent = 'Unreachable';
+    byId('health').className = 'down';
+    byId('attention').textContent = lastStatus ? 'Connection lost. Showing the last known status.' : 'Waiting for the first status report.';
+    byId('attention').className = 'warn';
+    renderHomeMeta();
+    if (byId('keybox').style.display !== 'block') byId('app').style.display = '';
+  }
+
   // Showing a linked instance, this machine is asked first: that read is what
   // proves the key the page holds, and it lists the instances to pick from, so
   // the picker (and the way back) is there even while the one shown is down.
@@ -10808,12 +11335,7 @@ ${SHARED_HELPERS}
         });
       })
       .catch(function (e) {
-        var err = document.getElementById('err');
-        err.style.display = 'block';
-        err.textContent = 'Cannot reach the proxy: ' + e.message;
-        hmReachable = false;
-        renderHomeMeta();
-        if (document.getElementById('keybox').style.display !== 'block') document.getElementById('app').style.display = '';
+        statusUnavailable('Cannot reach the proxy: ' + e.message);
         return false;
       });
   }
@@ -10897,14 +11419,7 @@ ${SHARED_HELPERS}
         if (currentPage === 'openrouter') pollOpenRouter(false);
       })
       .catch(function (e) {
-        var err = document.getElementById('err');
-        err.style.display = 'block';
-        err.textContent = peer ? e.message : 'Cannot reach the proxy: ' + e.message;
-        hmReachable = false;
-        renderHomeMeta();
-        // The banner lives inside #app, which stays hidden until a first
-        // status lands; without this a first poll that fails is a blank page.
-        if (document.getElementById('keybox').style.display !== 'block') document.getElementById('app').style.display = '';
+        statusUnavailable(peer ? e.message : 'Cannot reach the proxy: ' + e.message);
       });
   }
 
@@ -10987,12 +11502,13 @@ ${SHARED_HELPERS}
   // test harness that boots this script). A group's own key opens the tab last
   // open in it.
   function showPage(key) {
-    var page = pageByKey(key);
+    var page = pageByKey(key === 'activity' ? 'sessions' : key);
     if (!page) {
       var named = GROUPS.filter(function (g) { return g.key === key; })[0];
       page = pageByKey(named ? groupTab[named.key] || named.pages[0] : 'overview');
     }
     var group = groupOf(page.key);
+    if (currentPage !== page.key && typeof window !== 'undefined' && window.scrollTo) window.scrollTo(0, 0);
     currentPage = page.key;
     groupTab[group.key] = page.key;
     PAGES.forEach(function (p) {
@@ -11016,6 +11532,7 @@ ${SHARED_HELPERS}
       try { history.replaceState(null, '', '#' + page.key); } catch (e) { /* a sandboxed frame: the page still switches */ }
     }
     if (lastStatus) renderProblems(lastStatus);
+    if (page.key === 'routing') renderRotations();
     if (page.key === 'logs') { renderLogs(); pollLogs(); }
     if (drawsRequestStrips(currentPage) && lastStatus && !logsRefused) pollLogs();
     if (page.key === 'overview' && lastStatus) { renderHome(lastStatus); pollHomeInsights(); }

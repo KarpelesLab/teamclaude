@@ -25,6 +25,8 @@ export class RequestTraffic {
   /** @param {{ now?: () => number }} [opts] */
   constructor({ now = Date.now } = {}) {
     this.now = now;
+    // A bounded rolling minute, independent of the event log's capacity.
+    this.seconds = Array.from({ length: 60 }, () => ({ at: -1, count: 0 }));
     /** @type {TrafficBucket[]} */
     this.slots = Array.from({ length: TRAFFIC_BUCKETS }, () => ({ at: -1, ok: 0, failed: 0 }));
   }
@@ -34,7 +36,12 @@ export class RequestTraffic {
    * @param {unknown} status  the final HTTP status, or null when none was sent
    */
   record(status) {
-    const n = Math.floor(this.now() / TRAFFIC_BUCKET_MS);
+    const now = this.now();
+    const second = Math.floor(now / 1000);
+    const recent = this.seconds[second % 60];
+    if (recent.at !== second) { recent.at = second; recent.count = 0; }
+    recent.count++;
+    const n = Math.floor(now / TRAFFIC_BUCKET_MS);
     const at = n * TRAFFIC_BUCKET_MS;
     const slot = this.slots[n % TRAFFIC_BUCKETS];
     if (slot.at !== at) {
@@ -44,6 +51,12 @@ export class RequestTraffic {
     }
     if (typeof status === 'number' && status > 0 && status < 400) slot.ok++;
     else slot.failed++;
+  }
+
+  /** Completed requests in the current second and previous 59 seconds. */
+  rpm() {
+    const now = Math.floor(this.now() / 1000);
+    return this.seconds.reduce((sum, s) => sum + (s.at > now - 60 && s.at <= now ? s.count : 0), 0);
   }
 
   /**

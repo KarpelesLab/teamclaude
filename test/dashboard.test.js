@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveAccountTarget, callerView } from '../src/server.js';
 import {
-  renderDashboardHtml, dashboardCsp, inlineScripts, scopedWeeklyRows, accountTokens,
+  renderDashboardHtml, resetPlan, dashboardCsp, inlineScripts, scopedWeeklyRows, accountTokens,
   accountBadges, thresholdBadgeText,
   sessionRows, filterSessionRows, sortRows, uniqSorted,
   switchRequest, switchOutcome, accountControlRequest, accountControlOutcome, routeRows, problems, STARVED_MIN, STARVED_LIST_MAX,
@@ -2587,7 +2587,7 @@ test('the Logs page fetches the event log only while it is open, and from where 
   const page = bootPage();
   await page.answer(200, { accounts: [] });
   assert.equal(page.requests.length, 0, 'the quota page asks for nothing but status');
-  page.click('Logs');
+  page.click('Diagnostics');
   const first = page.requests.shift();
   assert.equal(first.url, '/teamclaude/logs?after=0');
   first.resolve({ status: 200, ok: true, json: async () => ({
@@ -2606,19 +2606,19 @@ test('the Logs page fetches the event log only while it is open, and from where 
   assert.equal(page.requests.length, 0);
   assert.equal(page.byId('logCount').textContent, '2 events loaded, 1 shown');
   // The next status poll brings the log along, asking only for what is newer.
-  page.click('Logs');
+  page.click('Diagnostics');
   assert.equal(page.requests.shift().url, '/teamclaude/logs?after=2');
 });
 
 test('the Logs page reads a restarted server\'s log again from its start', async () => {
   const page = bootPage();
   await page.answer(200, { accounts: [] });
-  page.click('Logs');
+  page.click('Diagnostics');
   const at = new Date().toISOString();
   const ev = (/** @type {number} */ id, /** @type {string} */ message) => ({ id, at, kind: 'control', type: 'switch', provider: null, account: null, message });
   page.requests.shift().resolve({ status: 200, ok: true, json: async () => ({ generation: 'old', lastId: 2, capacity: 2000, events: [ev(1, 'old one'), ev(2, 'old two')] }) });
   await new Promise(r => setImmediate(r));
-  page.click('Logs');
+  page.click('Diagnostics');
   const resumed = page.requests.shift();
   assert.equal(resumed.url, '/teamclaude/logs?after=2');
   resumed.resolve({ status: 200, ok: true, json: async () => ({ generation: 'new', lastId: 3, capacity: 2000, events: [ev(3, 'new three')] }) });
@@ -2645,7 +2645,7 @@ const LOG_EVENTS = () => {
 async function openLogs() {
   const page = bootPage();
   await page.answer(200, { accounts: [] });
-  page.click('Logs');
+  page.click('Diagnostics');
   await page.answerTo('/teamclaude/logs?after=0', 200, { generation: 'g', lastId: 5, events: LOG_EVENTS() });
   return page;
 }
@@ -2667,7 +2667,7 @@ test('the Logs search and the Errors view narrow the stream, and stay through th
   search.fire('input');
   assert.equal(page.byId('logCount').textContent, '5 events loaded, 3 shown', 'the 529, the request with no status and the failed sign-in');
   assert.equal(page.requests.length, 0, 'narrowing is a re-render, not a re-fetch');
-  page.click('Logs');
+  page.click('Diagnostics');
   await page.answerTo('/teamclaude/logs?after=5', 200, { generation: 'g', lastId: 6, events: [
     { id: 6, at: new Date().toISOString(), kind: 'usage', type: 'request', provider: 'anthropic', account: 'work', message: 'POST /v1/messages', status: 200 },
   ] });
@@ -2696,7 +2696,7 @@ test('a paused Logs page keeps reading but leaves the table as it was until Resu
   assert.equal(page.byId('logPause').className, 'lgicon on');
   assert.equal(page.byId('logLive').className, 'paused');
   assert.match(page.byId('logLive').textContent, /^Reading paused · Last successful update: /);
-  page.click('Logs');
+  page.click('Diagnostics');
   const built = page.built.length;
   await page.answerTo('/teamclaude/logs?after=5', 200, { generation: 'g', lastId: 7, events: [
     { id: 6, at: new Date().toISOString(), kind: 'usage', type: 'request', provider: 'anthropic', account: 'work', message: 'POST /v1/messages', status: 200 },
@@ -2705,7 +2705,7 @@ test('a paused Logs page keeps reading but leaves the table as it was until Resu
   assert.equal(page.built.slice(built).filter(e => /^lgrow/.test(e.className)).length, 0, 'no row drawn while paused');
   assert.equal(page.byId('logCount').textContent, '7 events loaded, 5 shown');
   assert.match(page.byId('logLive').textContent, /^Reading paused · 2 new waiting · Last successful update: /);
-  page.click('Logs');
+  page.click('Diagnostics');
   assert.equal(page.requests.shift().url, '/teamclaude/logs?after=7', 'polling went on from the newest event read');
   page.byId('logPause').fire('click');
   assert.equal(page.byId('logPause').title, 'Pause');
@@ -2717,7 +2717,7 @@ test('a paused Logs page keeps reading but leaves the table as it was until Resu
 
 test('a log read that fails says so in the Logs footer', async () => {
   const page = await openLogs();
-  page.click('Logs');
+  page.click('Diagnostics');
   await page.answerTo('/teamclaude/logs?after=5', 500, {});
   assert.match(page.byId('logLive').textContent, /^Reading live · cannot read the log: status 500 · Last successful update: /);
   assert.equal(page.byId('logLive').className, 'err');
@@ -2925,8 +2925,8 @@ test('a stored dark choice survives a reload', () => {
 // The sidebar has six groups; the eleven old pages are tabs inside them and
 // keep their fragments, so a bookmark from before still opens the same page.
 const OLD_PAGES = {
-  overview: 'Home', quota: 'Accounts', accounts: 'Accounts', sessions: 'Activity', clients: 'Activity',
-  insights: 'Spend', openrouter: 'Spend', logs: 'Logs', problems: 'Logs', settings: 'Settings', routing: 'Settings',
+  overview: 'Overview', quota: 'Accounts', accounts: 'Accounts', sessions: 'Accounts', clients: 'Settings',
+  insights: 'Usage & Cost', openrouter: 'Usage & Cost', logs: 'Diagnostics', problems: 'Diagnostics', settings: 'Settings', routing: 'Routing',
 };
 const shownPages = page => Object.keys(OLD_PAGES).filter(k => page.byId('page-' + k).style.display === '');
 
@@ -2936,7 +2936,7 @@ test('every old page fragment opens that page, inside its group', () => {
     assert.deepEqual(shownPages(page), [key], `#${key}`);
     assert.equal(page.byId('pageTitle').textContent, group, `#${key} is in ${group}`);
     assert.equal(page.byId('menuLabel').textContent, group, 'the phone top bar names it too');
-    assert.equal(page.byId('pageTabs').style.display, key === 'overview' ? 'none' : '', 'Home has no tabs');
+    assert.equal(page.byId('pageTabs').style.display, ['overview', 'routing'].includes(key) ? 'none' : '', 'single pages have no tabs');
   }
   // A group's own key opens its first tab; anything else opens Home.
   assert.deepEqual(shownPages(bootPage({ hash: '#activity' })), ['sessions']);
@@ -2948,14 +2948,14 @@ test('every old page fragment opens that page, inside its group', () => {
 
 test('every group is in the sidebar, and its button goes back to the tab last open in it', () => {
   const page = bootPage({ hash: '#overview' });
-  for (const group of ['Home', 'Accounts', 'Activity', 'Spend', 'Logs', 'Settings']) {
+  for (const group of ['Overview', 'Accounts', 'Routing', 'Usage & Cost', 'Diagnostics', 'Settings']) {
     assert.equal(page.built.filter(e => /^navbtn/.test(e.className) && e.textContent === group).length, 1, `one sidebar button for ${group}`);
   }
   page.click('Accounts');
   assert.deepEqual(shownPages(page), ['quota'], 'first visit: the first tab');
   page.click('Sign-ins');
   assert.deepEqual(shownPages(page), ['accounts']);
-  page.click('Home');
+  page.click('Overview');
   page.click('Accounts');
   assert.deepEqual(shownPages(page), ['accounts'], 'back to the tab left open');
 });
@@ -3000,7 +3000,7 @@ test('the phone drawer opens from the top bar, makes the page behind it inert, a
   assert.ok(!isOpen(), 'a tap beside it closes it');
 
   open();
-  page.click('Spend');
+  page.click('Usage & Cost');
   assert.ok(!isOpen(), 'picking a page closes it');
   assert.deepEqual(shownPages(page), ['insights']);
   assert.equal(page.document.activeElement, page.byId('menuBtn'));
@@ -3594,7 +3594,7 @@ test('creating the proxy\'s first key from a key-less page keeps the key on scre
   assert.equal(page.requests.length, 0, 'no status poll while the new key is on screen');
   assert.equal(page.byId('ckIssued').style.display, '');
   assert.notEqual(page.byId('keybox').style.display, 'block');
-  assert.ok(page.findLast(e => e.value === 'tc-new'), 'the key is shown');
+  assert.ok(!page.findLast(e => String(e.value).includes('tc-new')), 'no field exposes the key');
   assert.ok(page.findLast(e => /Copy the key before you press Done/.test(e.textContent)), 'the page says what happens next');
 
   page.click('Done');
@@ -3628,9 +3628,9 @@ test('Show details reads a key back into the setup panel, and Hide details close
   await page.answer(200, { ok: true, name: 'laptop', key: 'tc-old' });
 
   assert.equal(page.byId('ckIssued').style.display, '');
-  assert.ok(page.findLast(e => e.value === 'tc-old'), 'the key is shown');
-  assert.ok(page.findLast(e => typeof e.value === 'string' && e.value.includes('ANTHROPIC_API_KEY=tc-old')), 'with the Claude Code setup');
-  assert.ok(page.findLast(e => /Anyone who can see this screen/.test(e.textContent)));
+  assert.ok(!page.findLast(e => String(e.value).includes('tc-old')), 'no field exposes the key');
+  assert.ok(page.findLast(e => typeof e.value === 'string' && e.value.includes('ANTHROPIC_API_KEY=')), 'with the Claude Code setup');
+  assert.ok(page.findLast(e => /Copy includes the full key/.test(e.textContent)));
   assert.equal(page.byId('ckStatus').style.display, 'none', 'no status line repeats the panel');
 
   page.click('Hide details');
@@ -4119,11 +4119,11 @@ test('Show key reads this machine\'s key and offers it with an address to copy',
     assert.equal(page.requests[0].url, '/teamclaude/peer-links/key');
     await page.answer(200, { ok: true, key: 'tc-hub' });
     assert.equal(page.byId('ownKeyBox').style.display, '');
-    assert.ok(page.findLast(e => e.value === 'tc-hub'), 'the key');
+    assert.ok(!page.findLast(e => String(e.value).includes('tc-hub')), 'no field exposes the key');
     assert.ok(page.findLast(e => e.value === 'http://100.64.0.1:3456'), 'and where to reach this machine');
     const link = page.findLast(e => String(e.value).startsWith('teamrouter://link?'));
     assert.ok(link, 'and the link that carries both');
-    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.1:3456', apiKey: 'tc-hub' });
+    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.1:3456', apiKey: 'masked' });
     assert.equal(page.byId('ownKeyShow').textContent, 'Hide key');
     page.byId('ownKeyShow').fire('click');
     assert.equal(page.byId('ownKeyBox').style.display, 'none');
@@ -4226,7 +4226,7 @@ test('the Instance address row saves what is typed, and the link handed out then
     page.byId('ownKeyShow').fire('click');
     await page.answer(200, { ok: true, key: 'tc-hub' });
     const link = page.findLast(e => String(e.value).startsWith('teamrouter://link?'));
-    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'tc-hub' });
+    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'masked' });
     assert.ok(page.findLast(e => e.textContent === 'Address (set under Instance address above)'), 'and says it is no guess');
   }, { origin: 'http://localhost:3456', storedKey: 'tc-operator' });
 });
@@ -4251,7 +4251,7 @@ test('a Show key answered before the reads that follow a save already carries th
     page.byId('ownKeyShow').fire('click');
     await page.answerTo('/teamclaude/peer-links/key', 200, { ok: true, key: 'tc-hub' });
     const link = page.findLast(e => String(e.value).startsWith('teamrouter://link?'));
-    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'tc-hub' });
+    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'masked' });
     assert.ok(page.requests.some(r => r.url === '/teamclaude/status'), 'the status read is still pending');
   }, { origin: 'http://localhost:3456', storedKey: 'tc-operator' });
 });
@@ -4272,7 +4272,7 @@ test('an address set by a reload or another browser reaches the link without a p
     page.byId('ownKeyShow').fire('click');
     await page.answerTo('/teamclaude/peer-links/key', 200, { ok: true, key: 'tc-hub' });
     const link = page.findLast(e => String(e.value).startsWith('teamrouter://link?'));
-    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'tc-hub' });
+    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'masked' });
   }, { origin: 'http://localhost:3456', storedKey: 'tc-operator' });
 });
 
@@ -4291,7 +4291,7 @@ test('a status asked before a save cannot put the old address back', async () =>
     page.byId('ownKeyShow').fire('click');
     await page.answerTo('/teamclaude/peer-links/key', 200, { ok: true, key: 'tc-hub' });
     const link = page.findLast(e => String(e.value).startsWith('teamrouter://link?'));
-    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'tc-hub' });
+    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'masked' });
   }, { origin: 'http://localhost:3456', storedKey: 'tc-operator' });
 });
 
@@ -4325,7 +4325,7 @@ test('a re-render from the status held before a save cannot put the old address 
     page.byId('ownKeyShow').fire('click');
     await page.answerTo('/teamclaude/peer-links/key', 200, { ok: true, key: 'tc-hub' });
     const link = page.findLast(e => String(e.value).startsWith('teamrouter://link?'));
-    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'tc-hub' });
+    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://100.64.0.9:3456', apiKey: 'masked' });
   }, { origin: 'http://localhost:3456', storedKey: 'tc-operator' });
 });
 
@@ -4342,7 +4342,7 @@ test('an address cleared elsewhere that was also the only guess is read back fro
     await page.answerTo('/teamclaude/peer-links/key', 200, { ok: true, key: 'tc-hub' });
     const link = page.findLast(e => String(e.value).startsWith('teamrouter://link?'));
     assert.ok(link, 'Show key still offers a link');
-    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://172.30.0.2:3456', apiKey: 'tc-hub' });
+    assert.deepEqual(parseInstanceLink(link.value), { url: 'http://172.30.0.2:3456', apiKey: 'masked' });
   }, { origin: 'http://localhost:3456', storedKey: 'tc-operator' });
 });
 
@@ -4938,7 +4938,7 @@ test('Home is the landing page: it reads status, then this proxy\'s event log an
   await page.answer(200, OV_STATUS());
   assert.equal(page.byId('page-overview').style.display, '');
   assert.equal(page.byId('page-quota').style.display, 'none');
-  assert.equal(page.byId('hmHeadline').textContent, 'Nothing needs you right now.');
+  assert.match(page.byId('hmHeadline').textContent, /^Next reset in /);
   assert.match(page.byId('hmMeta').textContent, /^Live · updated .+ · 2 accounts$/);
   assert.equal(page.byId('hmAlert').style.display, 'none', 'nothing needs the owner');
   assert.deepEqual(page.requests.map(r => r.url), ['/teamclaude/logs?after=0', '/teamclaude/insights?range=7d']);
@@ -4983,9 +4983,13 @@ test('a failed status read marks Home as not reachable', async () => {
   page.poll();
   await page.answerTo('/teamclaude/status', 500, { error: 'boom' });
   assert.equal(page.byId('hmMeta').textContent, 'Not reachable');
+  assert.equal(page.byId('health').textContent, 'Unreachable');
+  assert.match(page.byId('attention').textContent, /last known status/);
   page.poll();
   await page.answerTo('/teamclaude/status', 200, OV_STATUS());
   assert.match(page.byId('hmMeta').textContent, /^Live/);
+  assert.match(page.byId('health').textContent, /Running/);
+  assert.doesNotMatch(page.byId('attention').textContent, /last known status/);
 });
 
 test('Home says when the traffic window is empty', async () => {
@@ -5168,7 +5172,7 @@ test('a successful log read after a refusal brings the Accounts strips back', as
   await page.answer(200, AC_STATUS());
   await page.answerTo('/teamclaude/logs?after=0', 403, { error: 'refused' });
   assert.equal(page.byId('acNote').style.display, '');
-  page.click('Logs');
+  page.click('Diagnostics');
   await page.answerTo('/teamclaude/logs?after=0', 200, { generation: 'g', lastId: 1, events: [{ id: 1, kind: 'usage', account: 'a', provider: 'anthropic', status: 200 }] });
   page.click('Accounts');
   await page.answerTo('/teamclaude/logs?after=1', 200, { generation: 'g', lastId: 1, events: [] });
@@ -5251,4 +5255,66 @@ test('a failed key removal on the OpenRouter page is reported beside the Remove 
   page.byId('orRemove').fire('click');
   await page.answerTo('/teamclaude/openrouter-key', 500, { ok: false, error: 'the config file is read-only' });
   assert.equal(page.byId('orFootStatus').textContent, 'The key was not removed: the config file is read-only');
+});
+
+test('returns count only the last blocking shared reset, once per account', () => {
+  const now = Date.now();
+  const hour = 3600000;
+  const at = h => now + h * hour;
+  const account = (name, quota, other = {}) => ({ name, quota, unavailable: 'quota', ...other });
+  const plan = resetPlan({ accounts: [
+    account('both', { unified5h: 1, unified5hReset: at(2), unified7d: 1, unified7dReset: at(42) }),
+    account('short', { unified5h: 0.98, unified5hReset: at(3) }),
+    account('boundary', { unified7d: 1, unified7dReset: at(72) }),
+    account('later', { unified7d: 1, unified7dReset: at(73) }),
+    account('unknown', { unified5h: 1, unified7d: 1, unified7dReset: at(2) }),
+    account('disabled', { unified5h: 1, unified5hReset: at(1) }, { disabled: true }),
+    account('login', { unified5h: 1, unified5hReset: at(1) }, { status: 'error', unavailable: 'error' }),
+    account('model', { unified7dFable: 1, unified7dFableReset: at(0.5) }, { unavailable: null }),
+    account('low', { unified5h: 0.8, unified5hReset: at(4) }, { unavailable: null }),
+  ] }, now, 0.8);
+  assert.deepEqual(plan.days, [1, 1, 1]);
+  assert.equal(plan.low, 5);
+  assert.equal(plan.unknown, 1);
+  assert.equal(plan.resets[0].label, 'Fable');
+  assert.equal(plan.rows.find(r => r.account.name === 'both').back, at(42));
+  assert.equal(plan.rows.find(r => r.account.name === 'low').label, 'Near limit');
+});
+
+test('the overview exposes the low filter and a session pin resolves to its provider', async () => {
+  const page = bootPage({ hash: '#overview' });
+  const s = OV_STATUS();
+  s.sessions = { agents: 1, items: [{ session: 'work', active: true, pins: { opus: 0 } }] };
+  await page.answer(200, { ...s, requestsPerMinute: 7 });
+  assert.equal(page.byId('liveRate').textContent, '7 req/min');
+  assert.equal(page.byId('returnCount').textContent, '1');
+  assert.equal(page.byId('lowSeats').textContent, 'Low on 5-hour · 1');
+  assert.ok(page.findLast(e => e.textContent === 'a · Claude'));
+  const start = page.built.length;
+  page.byId('lowSeats').fire('click');
+  assert.ok(page.built.slice(start).some(e => e.textContent === 'b'));
+  assert.ok(!page.built.slice(start).some(e => e.textContent === 'a'));
+});
+
+test('API budgets share one reset and never trigger a five-hour warning', async () => {
+  const now = Date.now();
+  const resetsAt = new Date(now + 60000).toISOString();
+  for (const quota of [
+    { tokensLimit: 100, tokensRemaining: 0 },
+    { requestsLimit: 50, requestsRemaining: 0 },
+    { tokensLimit: 100, tokensRemaining: 0, requestsLimit: 50, requestsRemaining: 0 },
+  ]) {
+    const s = { accounts: [{ type: 'apikey', name: 'work', unavailable: 'quota', quota: { ...quota, resetsAt } }] };
+    const plan = resetPlan(s, now, 0.8);
+    assert.equal(plan.low, 0);
+    assert.deepEqual(plan.days, [1, 0, 0]);
+    assert.equal(plan.resets.length, 1);
+    assert.equal(plan.resets[0].at, now + 60000);
+    assert.equal(plan.rows[0].label, 'Out of quota');
+    assert.deepEqual(plan.rows[0].meters.map(m => m.label), [quota.tokensLimit && 'Tokens', quota.requestsLimit && 'Requests'].filter(Boolean));
+  }
+  const page = bootPage({ hash: '#overview' });
+  await page.answer(200, { accounts: [{ name: 'work', type: 'apikey', unavailable: 'quota', quota: { tokensLimit: 10, tokensRemaining: 0, resetsAt } }] });
+  assert.equal(page.byId('returnCount').textContent, '1');
+  assert.ok(page.findLast(e => e.textContent === 'Tokens · 100% used'));
 });

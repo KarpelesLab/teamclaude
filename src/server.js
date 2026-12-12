@@ -33,9 +33,9 @@ import { responsesEventUsage, isResponsesBody, normalizeResponsesUsage } from '.
 import { classificationPath } from './classification-path.js';
 import { serveManagementMcp } from './mcp-tools.js';
 import { codexSpentWindows, isAccountWideCodexWindow } from './codex-quota.js';
-import { atomicConfigUpdate, getConfigPath } from './config.js';
+import { atomicConfigUpdate, getConfigPath, getStatePath } from './config.js';
 import { readUpdateView, readUpdater, updateFiles, writeUpdateRequest } from './host-update.js';
-import { ConfigOpError, addClientKey, addPeer, clientKeyNames, peerAddress, removePeer, revokeClientKey, setInstanceAddress, setInstanceName, setOpenRouterKey, setOutsideSpendHidePercent, setProbeSeconds, showClientKey, setThreshold, thresholdRatio } from './config-ops.js';
+import { changeDashboardSetting, ConfigOpError, addClientKey, addPeer, clientKeyNames, peerAddress, removePeer, revokeClientKey, setInstanceAddress, setInstanceName, setOpenRouterKey, setOutsideSpendHidePercent, setProbeSeconds, showClientKey, setThreshold, thresholdRatio } from './config-ops.js';
 import { outsideSpendHidePercent } from './outside-spend.js';
 import { WebSignInError } from './web-login.js';
 import { configuredLogin, createDashboardLogin, loginHostAllowed, passwordLoginAvailable, setDashboardLogin } from './dashboard-login.js';
@@ -779,6 +779,7 @@ function hasConfiguredKey(proxyConfig) {
 // See the check in createProxyServer for why a tenant may not reach these.
 const CONNECT_CLIENT_KEY_REFUSAL = 'a client key cannot change the client settings of the machine the proxy runs on';
 const CLIENT_KEY_REFUSED_PATHS = new Map([
+  ['/teamclaude/dashboard-setting', 'a client key cannot change settings'],
   ['/teamclaude/threshold', 'a client key cannot change settings'],
   ['/teamclaude/probe-interval', 'a client key cannot change settings'],
   ['/teamclaude/instance-name', 'a client key cannot change settings'],
@@ -1488,13 +1489,20 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           // out (outside-spend.js). A display setting, so a client key reads it too.
           outsideSpendHidePercent: outsideSpendHidePercent(config),
           traffic: accountManager.traffic?.read(),
+          lastWarning: accountManager.events?.lastWarning,
           // The dashboard's instance picker. Names and addresses only, never
           // the keys, and only for the operator, who is the one who may use them.
           // `instance` is what the picker calls this machine and what the
           // Settings page's Instance name row shows: `custom` when
           // instanceName set it, and the host name it falls back to.
           // `dashboardLogin` is the password sign-in's username, or null.
-          ...(req.tcClient ? {} : { peers: peerDirectory.list(config), instance: instanceView(config), dashboardLogin: configuredLogin(config.proxy)?.username ?? null }) }, null, 2));
+          ...(req.tcClient ? {} : {
+            dashboardSettings: {
+              configPath: getConfigPath(), statePath: getStatePath(),
+              mcp: ['read', 'full'].includes(config.proxy?.mcp) ? config.proxy.mcp : 'off',
+              rules: (Array.isArray(config.routes) ? config.routes : []).map((/** @type {Record<string, any>} */ { name, accounts, match }) => ({ name, accounts, match })),
+            },
+            peers: peerDirectory.list(config), instance: instanceView(config), dashboardLogin: configuredLogin(config.proxy)?.username ?? null }) }, null, 2));
         return;
       }
 
@@ -2090,6 +2098,28 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           + (eligible ? '' : ` — ${reason}, so its requests will fail until that changes`));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, sessionId, account: name, seen, eligible, ...(reason ? { reason } : {}) }));
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/teamclaude/dashboard-setting') {
+        res.setHeader('Content-Type', 'application/json');
+        if (!hooks.reload) {
+          res.writeHead(501).end(JSON.stringify({ error: 'Reload unavailable' }));
+          return;
+        }
+        let body;
+        try { body = JSON.parse(await readControlBody(req)); }
+        catch { res.writeHead(400).end(JSON.stringify({ error: 'Invalid request' })); return; }
+        try {
+          await atomicConfigUpdate((/** @type {Record<string, any>} */ c) => changeDashboardSetting(c, body));
+        } catch (err) {
+          const bad = err instanceof ConfigOpError;
+          res.writeHead(bad ? 400 : 500).end(JSON.stringify({ error: bad ? err.message : 'Could not save setting' }));
+          return;
+        }
+        try { await hooks.reload(); }
+        catch { res.writeHead(500).end(JSON.stringify({ error: 'Saved, but reload failed. Reload the config to apply.' })); return; }
+        res.end(JSON.stringify({ ok: true }));
         return;
       }
 
