@@ -144,6 +144,29 @@ served through a jump host the others cannot use, or one seat whose traffic
 must exit a particular network. See [accounts.md](accounts.md#per-account-routing-routing)
 for the CLI reference.
 
+### Per-account sticky residential routing (pay-as-you-go example)
+
+Because `accounts[].routing` already supports HTTP `CONNECT` and `socks5h://` URLs with
+embedded username flags, any pay-as-you-go residential gateway (for example
+[Proxy302](https://proxy302.com/enterprise/?ref=teamclaude)) works out of the box per seat
+with zero code changes and without proxying accounts that do not need it:
+
+```bash
+# HTTP CONNECT (port 2222) or SOCKS5h remote DNS (port 3333), pinned to a 30-minute US sticky session
+teamclaude routing waffles@waffle.com \
+  "socks5h://USER-zone-custom-country-us-session-seat01-sessTime-30:PASS@proxy.proxy302.com:3333"
+```
+
+Or in `config.json` (end-to-end TLS stays between TeamClaude and `api.anthropic.com`):
+
+```json
+{
+  "name": "seat-us-01",
+  "type": "oauth",
+  "routing": "http://USER-zone-custom-country-us-session-seat01-sessTime-30:PASS@proxy.proxy302.com:2222"
+}
+```
+
 ## sx.org proxy mode
 
 Off by default. Some transient `429`s key on the proxy's **outbound IP**, not the account, so rotating accounts doesn't help. To work around them, TeamClaude can route upstream requests through a residential proxy from [sx.org](https://sx.org), giving a different egress IP.
