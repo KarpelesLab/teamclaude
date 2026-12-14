@@ -672,9 +672,9 @@ test('the cursor stays on the paid account while nothing else can serve', () => 
   assert.equal(am.getStatus().currentAccounts.anthropic, 'L');
 });
 
-// Entering the fallback, and leaving it once headroom is back, are each logged
-// once per model scope, on a line that names the scope. A request nothing can
-// serve ends its episode without a line.
+// One account's fallback episode logs its entry and its exit once each, on a
+// line that names the model scope; a scope holds a separate episode for each
+// preferred account. A request nothing can serve ends its episode silently.
 const scopeLines = (/** @type {string[]} */ lines) => lines.filter(l => l.includes(`"${OPUS}"`));
 
 function logged(fn) {
