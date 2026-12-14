@@ -279,10 +279,22 @@ function expiringTokenNoun(account) {
  */
 export function accountRefreshTokenExpiry(account, now = Date.now()) {
   if (!account || account.status === 'error') return null;
-  if (isLongLived(account)) {
-    return refreshTokenExpiryView(account.expiresAt, now, { noun: expiringTokenNoun(account), warnDays: LONG_LIVED_WARN_DAYS });
-  }
-  return refreshTokenExpiryView(account.refreshTokenExpiresAt, now);
+  const opts = isLongLived(account) ? { noun: expiringTokenNoun(account), warnDays: LONG_LIVED_WARN_DAYS } : {};
+  return refreshTokenExpiryView(loginExpiry(account, now), now, opts);
+}
+
+/**
+ * When an account's login lapses and a new sign-in is due (epoch ms), or null
+ * when no date is known: its refresh token's date, or a long-lived account's
+ * token's own. The date status's Login row counts down to, read whatever state
+ * the account is in, for a payload that reports it as a fact.
+ * @param {Record<string, any>|null|undefined} account
+ * @param {number} [now]
+ * @returns {number|null}
+ */
+export function loginExpiry(account, now = Date.now()) {
+  if (!account) return null;
+  return knownRefreshTokenExpiry(isLongLived(account) ? account.expiresAt : account.refreshTokenExpiresAt, now);
 }
 
 /**
