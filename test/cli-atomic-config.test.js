@@ -28,10 +28,11 @@ import { closedPort } from '../test-helpers/spawn-server.js';
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const racePreload = new URL('../test-helpers/config-race.js', import.meta.url).href;
 
-// Two different refusing ports: the server ignores an account routing that
-// names its own listener (see closedPort).
+// Each test that routes accounts looks up a second refusing port of its own:
+// the server ignores an account routing that names its own listener (see
+// closedPort). Looked up here, it would stop every test in the file from
+// registering when only one candidate refuses.
 const listenerPort = await closedPort();
-const routingPort = await closedPort({ exclude: [listenerPort] });
 
 const baseConfig = (port) => ({
   proxy: { port, apiKey: 'tc-test' },
@@ -252,7 +253,7 @@ const routeNowhere = (/** @type {number} */ port) => (/** @type {any} */ config)
 // Each listed account's status has to be the routing port's refusal. A lookup
 // that went anywhere else, such as direct to the real host after the routing
 // was dropped as a loop, leaves some other status.
-const assertRoutedNowhere = (/** @type {{ stdout: string }} */ res, /** @type {string[]} */ names) => {
+const assertRoutedNowhere = (/** @type {{ stdout: string }} */ res, /** @type {number} */ routingPort, /** @type {string[]} */ names) => {
   const listed = [...res.stdout.matchAll(/^ {2}\[\d+\] (\S+) \((.*)\)$/gm)];
   assert.deepEqual(listed.map(m => m[1]), names, 'it listed every account');
   const refused = `(account routing proxy http://127.0.0.1:${routingPort}: connect ECONNREFUSED 127.0.0.1:${routingPort})`;
@@ -262,6 +263,7 @@ const assertRoutedNowhere = (/** @type {{ stdout: string }} */ res, /** @type {s
 };
 
 test('accounts on a file without ids keeps what another writer saved before its locked read', async () => {
+  const routingPort = await closedPort({ exclude: [listenerPort] });
   const nowhere = routeNowhere(routingPort);
   const { saved, res } = await runAcrossRace(['accounts'], config => {
     config.accounts.push({
@@ -274,7 +276,7 @@ test('accounts on a file without ids keeps what another writer saved before its 
     for (const account of config.accounts) delete account.id;
   });
   assert.deepEqual(saved.accounts.map(a => a.id), ['a-id', 'b-id', 'c-id'], 'the ids on disk are the ones the server wrote');
-  assertRoutedNowhere(res, ['a@example.com', 'b@example.com', 'c@example.com']);
+  assertRoutedNowhere(res, routingPort, ['a@example.com', 'b@example.com', 'c@example.com']);
   // What it lists is that same read, so the ids it pairs by are those ids.
   assert.match(res.stdout, /^ {2}\[3\] c@example\.com /m);
 });
@@ -283,6 +285,7 @@ test('accounts on a file without ids keeps what another writer saved before its 
 // on disk after one run, each row its own, and a second run finds nothing to
 // write and leaves the file byte for byte.
 test('accounts writes the ids a file lacks, once', async () => {
+  const routingPort = await closedPort({ exclude: [listenerPort] });
   const nowhere = routeNowhere(routingPort);
   const { configPath } = await stageRace(undefined, config => {
     nowhere(config);
@@ -290,14 +293,14 @@ test('accounts writes the ids a file lacks, once', async () => {
   });
   const first = await runCli({ configPath }, ['accounts']);
   assert.equal(first.code, 0, first.stderr);
-  assertRoutedNowhere(first, ['a@example.com', 'b@example.com']);
+  assertRoutedNowhere(first, routingPort, ['a@example.com', 'b@example.com']);
   const written = await readFile(configPath, 'utf8');
   const ids = JSON.parse(written).accounts.map((/** @type {any} */ a) => a.id);
   assert.ok(ids.every((/** @type {unknown} */ id) => typeof id === 'string' && id !== ''), `every row has an id: ${JSON.stringify(ids)}`);
   assert.equal(new Set(ids).size, ids.length, 'and no two rows share one');
   const second = await runCli({ configPath }, ['accounts']);
   assert.equal(second.code, 0, second.stderr);
-  assertRoutedNowhere(second, ['a@example.com', 'b@example.com']);
+  assertRoutedNowhere(second, routingPort, ['a@example.com', 'b@example.com']);
   assert.equal(await readFile(configPath, 'utf8'), written, 'a file that carries every id is not rewritten');
 });
 
@@ -317,12 +320,13 @@ test('accounts on a first run creates the config, with no accounts', async () =>
 // made. Locking on every run would make `accounts` wait out another process's
 // hold on the lock (2 s) and print the warning, for a read.
 test('accounts on a file that carries every id takes no config lock', async () => {
+  const routingPort = await closedPort({ exclude: [listenerPort] });
   const nowhere = routeNowhere(routingPort);
   const staged = await stageRace(nowhere, nowhere);
   const before = await readFile(staged.configPath, 'utf8');
   const res = await runCli(staged, ['accounts']);
   assert.equal(res.code, 0, res.stderr);
-  assertRoutedNowhere(res, ['a@example.com', 'b@example.com']);
+  assertRoutedNowhere(res, routingPort, ['a@example.com', 'b@example.com']);
   assert.equal(existsSync(staged.racePath), true, 'the command attempted to take the config lock');
   assert.equal(await readFile(staged.configPath, 'utf8'), before);
 });
