@@ -127,5 +127,16 @@
     "checkUrl": "https://api.ipify.org",
     "ttlSeconds": 30,
     "holdSeconds": 120
+  },
+  "localAI": {
+    "enabled": false,
+    "version": "latest",
+    "models": {
+      "qwen": "Qwen/Qwen3-8B-GGUF:Q4_K_M",
+      "flux": { "source": "black-forest-labs/FLUX.1-schnell", "options": { "kind": "image" } }
+    },
+    "imageModel": "flux",
+    "idleShutdownMinutes": 30,
+    "autoStart": true
   }
 }

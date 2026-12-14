@@ -150,11 +150,18 @@ function headersTimeoutError(ms) {
 // attempt — including a post-429 retry — goes through that account's proxy.
 /** @param {Record<string, any>} [opts] */
 export function upstreamFetch(url, opts = {}, sx = null, useProxy = false) {
-  const { headersTimeoutMs, defaultHeadersTimeoutMs, queueTimeoutMs, routing, ...fetchOpts } = opts;
+  const { headersTimeoutMs, defaultHeadersTimeoutMs, queueTimeoutMs, routing, direct, ...fetchOpts } = opts;
   const timeoutMs = resolveHeadersTimeout(headersTimeoutMs, defaultHeadersTimeoutMs);
   // The admission wait is a per-call option of the node:http paths only; the
   // global-fetch escape hatch is not gated (it has no socket pool to protect).
   const nodeOpts = queueTimeoutMs == null ? fetchOpts : { ...fetchOpts, queueTimeoutMs };
+  // `direct`: a process on this machine (the local-AI instance), reached on
+  // loopback and never through sx, an account's routing proxy or the fleet's
+  // upstream proxy, any of which would carry its key off the machine.
+  if (direct) {
+    const u = new URL(url);
+    return nodeRequest(u, nodeOpts, timeoutMs, { transport: u.protocol === 'http:' ? http : https, agent: u.protocol === 'http:' ? httpAgent : httpsAgent });
+  }
   if (routing) return pooledFetch(url, { ...nodeOpts, routing }, timeoutMs);
   if (sx && useProxy && sx.isProvisioned()) return proxiedFetch(url, nodeOpts, sx, timeoutMs);
   // The global-fetch escape hatch cannot speak CONNECT (that is why the tunnel

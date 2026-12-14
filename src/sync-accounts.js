@@ -45,6 +45,7 @@ function mirrorRowOntoEntry(cfgAcct, diskAcct) {
   if (diskAcct.allowExtraUsage === true) cfgAcct.allowExtraUsage = true; else delete cfgAcct.allowExtraUsage;
   if (diskAcct.preferExtraUsage === true) cfgAcct.preferExtraUsage = true; else delete cfgAcct.preferExtraUsage;
   if (diskAcct.afterResets === true) cfgAcct.afterResets = true; else delete cfgAcct.afterResets;
+  if (diskAcct.localAI === true) cfgAcct.localAI = true; else delete cfgAcct.localAI;
   // Both polarities are mirrored, unlike the flags above: `false` is the
   // side of this key that does something, so a stale mirror of either value
   // would win the save stencil's spread and undo the disk edit.
@@ -248,6 +249,8 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // Read per request by selection (_excludeReserve), so marking or unmarking
     // a last-resort account on disk binds from the next request.
     mgr.afterResets = diskAcct.afterResets === true;
+    // Read per request by selection and by the forwarding path, the same way.
+    mgr.localAI = diskAcct.localAI === true;
     // Third-party-backend bindings are read per request off this object
     // (`account.upstream || upstream`, `account.modelMap` in server.js), so a
     // disk edit must land here to take effect on reload. `|| null` mirrors the

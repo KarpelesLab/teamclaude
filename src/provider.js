@@ -211,6 +211,10 @@ export function applyAuthHeaders(headers, account) {
   }
 }
 
+/** Where a local-AI account lives, for the questions asked of its upstream
+ * before a request is sent (is it Anthropic? is it loopback?). */
+export const LOCAL_AI_UPSTREAM = 'http://127.0.0.1';
+
 /**
  * Upstream base URL for an account: its own override first, then the
  * provider's default, then the configured Anthropic upstream.
@@ -221,6 +225,10 @@ export function applyAuthHeaders(headers, account) {
  * traffic to an Anthropic host.
  */
 export function upstreamFor(account, configuredUpstream) {
+  // A local-AI account is served by the managed oxinfer instance on loopback;
+  // the request path puts its real address in (server.js forwardRequest), so
+  // this only answers where it lives: never the fleet upstream.
+  if (account?.localAI) return LOCAL_AI_UPSTREAM;
   if (account?.upstream) return account.upstream;
   const provider = providerOf(account);
   if (provider !== DEFAULT_PROVIDER) return PROVIDERS[provider].upstream;
@@ -262,6 +270,7 @@ export function defaultHeadersTimeoutFor(account) {
  * @param {any} account
  */
 export function isLocalUpstream(account) {
+  if (account?.localAI) return true;
   if (!account?.upstream) return false;
   let hostname;
   try { hostname = new URL(account.upstream).hostname; }
