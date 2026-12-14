@@ -723,16 +723,20 @@ test('a free-quota episode ends on the request that finds headroom, which moves 
   setQuota(am.accounts[2], { unified7d: 1.0 });
   am._nextProbeAt = Date.now() + 60 * 60_000;
   assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's1')).name, 'F');
+  // Read before status, since a status read re-seats a parked cursor.
+  assert.equal(am.currentIndexFor('anthropic'), 1);
   quietly(() => am.removeAccount(2));
+  assert.equal(am.currentIndexFor('anthropic'), 1);
   setQuota(am.accounts[0], { unified7d: 0.5 });
   const { result, lines } = logged(() => am.getActiveAccount(null, OPUS, null, 's2'));
   assert.equal(result.name, 'G');
   assert.equal(scopeLines(lines).length, 1, lines.join('\n'));
+  assert.equal(am.currentIndexFor('anthropic'), 0);
   assert.equal(quietly(() => am.getStatus()).currentAccount, 'G');
 });
 
-// A preferred episode is kept while its account is held, and ends like any
-// other once that account can serve normally again.
+// A preferred paid episode on P while an API key could serve, so only the
+// preference keeps the request off K.
 function preferredEpisode(t) {
   frozen(t);
   const am = new AccountManager([
