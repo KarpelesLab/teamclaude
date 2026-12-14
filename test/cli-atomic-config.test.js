@@ -91,6 +91,9 @@ function runCli({ configPath, racePath }, cliArgs) {
       // The child inherits the shell: keep the reload notification off any proxy.
       HTTPS_PROXY: '', https_proxy: '', ALL_PROXY: '', all_proxy: '',
       HTTP_PROXY: '', http_proxy: '', NO_PROXY: '*', no_proxy: '*',
+      // `accounts` looks up every profile at once, and a pool limit inherited
+      // from the shell can refuse a lookup before it reaches its routing.
+      TEAMCLAUDE_UPSTREAM_MAX_SOCKETS: '', TEAMCLAUDE_UPSTREAM_MAX_QUEUE: '', TEAMCLAUDE_UPSTREAM_QUEUE_TIMEOUT_MS: '',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
