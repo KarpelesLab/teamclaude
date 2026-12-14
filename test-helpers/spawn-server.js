@@ -217,6 +217,10 @@ function spawnChild(configPath, extraEnv, args, port) {
   // The child must not inherit a proxy from the shell: see test/README.md.
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1', ...extraEnv };
   for (const key of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(key)) delete env[key];
+  // Nor a bind address: status is polled on 127.0.0.1, and a child bound
+  // elsewhere leaves that port to a neighbor, which would get the polls.
+  delete env.TEAMCLAUDE_HOST;
+  delete env.TEAMROUTER_HOST;
   const child = spawn(process.execPath, [cliPath, 'server', '--headless', ...args], {
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
