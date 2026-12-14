@@ -178,6 +178,12 @@ test('the soonest-reset fallback asks the route of the request model', t => {
   assert.equal(am.accounts[1].rampStartedAt ?? null, null);
   assert.equal(am.getActiveAccount(null, 'claude-opus-5')?.name, 'reset');
   assert.ok(revivedByFallback(logs, 'reset'));
+  // Opus matches no route, so a fallback that refused every routed request
+  // would pass the lines above: a route that allows `reset` must revive it.
+  am.setRoutes([{ ...fableOnBusy[0], accounts: ['reset'] }]);
+  logs.length = 0;
+  assert.equal(am.getActiveAccount(null, 'claude-fable-5-1')?.name, 'reset');
+  assert.ok(revivedByFallback(logs, 'reset'));
 });
 
 // The request-model pass that follows revives the same account either way, so
