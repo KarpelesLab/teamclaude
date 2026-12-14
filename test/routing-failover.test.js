@@ -179,9 +179,9 @@ test('isTransientUpstreamError: a routing failure fails over even though its cau
 
 test('a routed account with a dead proxy fails over to the next account and is held out of rotation', T, async () => {
   setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: false }, {}));
+  const dead = await closedPort();
   const upstream = startUpstream();
   const upstreamPort = await listen(upstream.srv);
-  const dead = await closedPort();
 
   const am = new AccountManager([
     { name: 'routed', type: 'apikey', apiKey: 'sk-routed', priority: 0, routing: `socks5://alice:s3cret@127.0.0.1:${dead}` },
@@ -259,9 +259,9 @@ test('a proxy that accepts the connection and never answers is a routing failure
 
 test('the only account\'s dead proxy is answered with the reason and a short retry-after, never a reset', T, async () => {
   setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: false }, {}));
+  const dead = await closedPort();
   const upstream = startUpstream();
   const upstreamPort = await listen(upstream.srv);
-  const dead = await closedPort();
   const am = new AccountManager([
     { name: 'routed', type: 'apikey', apiKey: 'sk-routed', routing: `socks5://127.0.0.1:${dead}` },
   ], 0.98);
@@ -289,11 +289,11 @@ test('the only account\'s dead proxy is answered with the reason and a short ret
 
 test('the cooldown is per account, short, lifted by a working response, and dropped when the routing changes', T, async () => {
   setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: false }, {}));
+  const dead = await closedPort();
   const upstream = startUpstream();
   const upstreamPort = await listen(upstream.srv);
   const socks = startSocks5();
   const socksPort = await listen(socks.srv);
-  const dead = await closedPort();
 
   const am = new AccountManager([
     { name: 'routed', type: 'apikey', apiKey: 'sk-routed', routing: `socks5://127.0.0.1:${dead}` },

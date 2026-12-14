@@ -28,6 +28,11 @@ import { closedPort } from '../test-helpers/spawn-server.js';
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const racePreload = new URL('../test-helpers/config-race.js', import.meta.url).href;
 
+// Two different refusing ports: the server ignores an account routing that
+// names its own listener (see closedPort).
+const listenerPort = await closedPort();
+const routingPort = await closedPort({ exclude: [listenerPort] });
+
 const baseConfig = (port) => ({
   proxy: { port, apiKey: 'tc-test' },
   upstream: 'https://api.anthropic.com',
@@ -62,7 +67,7 @@ function rotatedConfig(port) {
  * and `diskEdit` what the file held differently before it.
  */
 async function stageRace(serverEdit = () => {}, diskEdit = () => {}) {
-  const port = await closedPort();
+  const port = listenerPort;
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-cli-atomic-'));
   const configPath = join(dir, 'config.json');
   const racePath = join(dir, 'server-save.json');
@@ -244,8 +249,14 @@ const routeNowhere = (/** @type {number} */ port) => (/** @type {any} */ config)
   for (const account of config.accounts) account.routing = `http://127.0.0.1:${port}`;
 };
 
+// A routing that names the config's own listener is dropped as a loop, and the
+// lookup it was there to stop then goes direct to the real host.
+const assertRoutedNowhere = (/** @type {{ stdout: string }} */ res) => {
+  assert.doesNotMatch(res.stdout, /ignoring routing/, 'every profile lookup went through the closed routing port');
+};
+
 test('accounts on a file without ids keeps what another writer saved before its locked read', async () => {
-  const nowhere = routeNowhere(await closedPort());
+  const nowhere = routeNowhere(routingPort);
   const { saved, res } = await runAcrossRace(['accounts'], config => {
     config.accounts.push({
       id: 'c-id', name: 'c@example.com', type: 'oauth', accountUuid: 'uc', orgUuid: 'oc',
@@ -257,6 +268,7 @@ test('accounts on a file without ids keeps what another writer saved before its 
     for (const account of config.accounts) delete account.id;
   });
   assert.deepEqual(saved.accounts.map(a => a.id), ['a-id', 'b-id', 'c-id'], 'the ids on disk are the ones the server wrote');
+  assertRoutedNowhere(res);
   // What it lists is that same read, so the ids it pairs by are those ids.
   assert.match(res.stdout, /^ {2}\[3\] c@example\.com /m);
 });
@@ -265,13 +277,14 @@ test('accounts on a file without ids keeps what another writer saved before its 
 // on disk after one run, each row its own, and a second run finds nothing to
 // write and leaves the file byte for byte.
 test('accounts writes the ids a file lacks, once', async () => {
-  const nowhere = routeNowhere(await closedPort());
+  const nowhere = routeNowhere(routingPort);
   const { configPath } = await stageRace(undefined, config => {
     nowhere(config);
     for (const account of config.accounts) delete account.id;
   });
   const first = await runCli({ configPath }, ['accounts']);
   assert.equal(first.code, 0, first.stderr);
+  assertRoutedNowhere(first);
   const written = await readFile(configPath, 'utf8');
   const ids = JSON.parse(written).accounts.map((/** @type {any} */ a) => a.id);
   assert.ok(ids.every((/** @type {unknown} */ id) => typeof id === 'string' && id !== ''), `every row has an id: ${JSON.stringify(ids)}`);
@@ -297,12 +310,13 @@ test('accounts on a first run creates the config, with no accounts', async () =>
 // made. Locking on every run would make `accounts` wait out another process's
 // hold on the lock (2 s) and print the warning, for a read.
 test('accounts on a file that carries every id takes no config lock', async () => {
-  const nowhere = routeNowhere(await closedPort());
+  const nowhere = routeNowhere(routingPort);
   const staged = await stageRace(nowhere, nowhere);
   const before = await readFile(staged.configPath, 'utf8');
   const res = await runCli(staged, ['accounts']);
   assert.equal(res.code, 0, res.stderr);
   assert.match(res.stdout, /a@example\.com/, 'it listed the accounts');
+  assertRoutedNowhere(res);
   assert.equal(existsSync(staged.racePath), true, 'the command attempted to take the config lock');
   assert.equal(await readFile(staged.configPath, 'utf8'), before);
 });

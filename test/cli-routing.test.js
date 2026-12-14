@@ -21,11 +21,15 @@ import { closedPort } from '../test-helpers/spawn-server.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
+// The config's own port, which nothing listens on. The refusing ports the tests
+// use must differ from it: the CLI treats a proxy at this address as a loop.
+const LISTENER_PORT = 3;
+
 async function writeConfig(accounts, { upstream = 'https://api.anthropic.com', upstreamProxy = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-routing-'));
   const path = join(dir, 'config.json');
   const config = {
-    proxy: { port: 3, apiKey: 'tc-test' },
+    proxy: { port: LISTENER_PORT, apiKey: 'tc-test' },
     upstream,
     upstreamProxy,
     accounts,
@@ -266,7 +270,7 @@ test('routing <name> <url> tests the proxy first, and saves one that answers', a
 });
 
 test('routing <name> <url> refuses a proxy that does not answer, and changes nothing', async () => {
-  const dead = await closedPort();
+  const dead = await closedPort({ exclude: [LISTENER_PORT] });
   const configPath = await writeConfig([
     { name: 'a@example.com', type: 'apikey', apiKey: 'k1', routing: 'socks5://working.example.com:1080' },
   ]);
@@ -284,12 +288,12 @@ test('routing <name> <url> refuses a proxy that does not answer, and changes not
 });
 
 test('routing <name> --check tests the stored routing on request, and only on request', async () => {
+  const dead = await closedPort({ exclude: [LISTENER_PORT] });
   const origin = startOrigin();
   const originPort = await listen(origin);
   const connects = [];
   const socks = startSocks5(connects);
   const socksPort = await listen(socks);
-  const dead = await closedPort();
   try {
     const configPath = await writeConfig([
       { name: 'up@example.com', type: 'apikey', apiKey: 'k1', routing: `socks5://127.0.0.1:${socksPort}` },
@@ -334,7 +338,7 @@ test('--routing=URL is read, and a --routing with no URL is refused rather than 
 });
 
 test('login --api --routing refuses a proxy that does not answer, before it asks for the key', async () => {
-  const dead = await closedPort();
+  const dead = await closedPort({ exclude: [LISTENER_PORT] });
   const configPath = await writeConfig([]);
   const res = await runCli(configPath, ['login', '--api', '--name', 'r@example.com', '--routing', `socks5://127.0.0.1:${dead}`], { stdin: 'sk-ant-test\n' });
   assert.equal(res.code, 1);
@@ -381,7 +385,7 @@ test('import --name <unrouted account> borrows nothing', async () => {
     // profile lookup fails here instead of reaching the real host.
     const configPath = await writeConfig([
       { name: 'routed@example.com', type: 'oauth', accessToken: 'a', refreshToken: 'b', routing: `socks5h://127.0.0.1:${socksPort}` },
-    ], { upstreamProxy: `http://127.0.0.1:${await closedPort()}` });
+    ], { upstreamProxy: `http://127.0.0.1:${await closedPort({ exclude: [LISTENER_PORT] })}` });
     // A different name: a new entry, which must not inherit a neighbour's proxy.
     const json = JSON.stringify({ accessToken: 'new-token', refreshToken: 'new-refresh', expiresAt: Date.now() + 3600_000 });
     const res = await runCli(configPath, ['import', '--json', json, '--name', 'other@example.com']);
@@ -406,7 +410,7 @@ test('--routing none signs in without a proxy and clears the one the entry had',
   try {
     const configPath = await writeConfig([
       { name: 'routed@example.com', type: 'oauth', accessToken: 'old-token', refreshToken: 'old-refresh', routing: `socks5h://127.0.0.1:${socksPort}` },
-    ], { upstreamProxy: `http://127.0.0.1:${await closedPort()}` });
+    ], { upstreamProxy: `http://127.0.0.1:${await closedPort({ exclude: [LISTENER_PORT] })}` });
     const json = JSON.stringify({ accessToken: 'new-token', refreshToken: 'new-refresh', expiresAt: Date.now() + 3600_000 });
     const res = await runCli(configPath, ['import', '--json', json, '--name', 'routed@example.com', '--routing', 'none']);
     assert.equal(res.code, 0, res.stderr + res.stdout);

@@ -38,19 +38,21 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const REFUSING_PORT_CANDIDATES = [2, 3, 4, 5, 6, 8];
 
 /**
- * Whether a TCP connect to `host:port` is refused. An address family the host
- * lacks counts as refused: nothing can answer there either.
+ * Resolves to 'refused' when a TCP connect to `host:port` is refused, and
+ * otherwise to the error code, 'accepted' or 'timed out'. An address family
+ * the host lacks counts as refused: nothing can answer there either.
  * @param {string} host
  * @param {number} port
- * @returns {Promise<boolean>}
+ * @returns {Promise<string>}
  */
-function refuses(host, port) {
+function probe(host, port) {
   return new Promise(resolve => {
     const socket = net.connect({ host, port });
-    socket.setTimeout(2_000, () => { socket.destroy(); resolve(false); });
-    socket.once('connect', () => { socket.destroy(); resolve(false); });
+    socket.setTimeout(2_000, () => { socket.destroy(); resolve('timed out'); });
+    socket.once('connect', () => { socket.destroy(); resolve('accepted'); });
     socket.once('error', (/** @type {NodeJS.ErrnoException} */ err) => {
-      resolve(['ECONNREFUSED', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'ENETUNREACH'].includes(err.code ?? ''));
+      const code = err.code ?? String(err);
+      resolve(['ECONNREFUSED', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'ENETUNREACH'].includes(code) ? 'refused' : code);
     });
   });
 }
@@ -62,14 +64,27 @@ function refuses(host, port) {
  * A port bound and given back is free for the next listen(0) on the machine,
  * and under parallel files that is often another test's stub, which then gets
  * the requests meant for nothing. The candidates above cannot be handed out
- * that way; the first one that refuses on both loopback addresses is used.
+ * that way; the first one that refuses on both loopback addresses is used, so
+ * calls return the same port while no candidate's listener changes. A test
+ * that needs a second refusing port, or has a config whose own listener port
+ * is a candidate, passes the ports it already uses as `exclude`: the server
+ * drops a routing or upstream proxy that names its own listener, and the
+ * request it was meant to stop then goes direct.
+ *
+ * It can throw, so call it before opening anything the test has to close.
+ * @param {{ exclude?: number[] }} [opts]
  * @returns {Promise<number>}
  */
-export async function closedPort() {
+export async function closedPort({ exclude = [] } = {}) {
+  const outcomes = [];
   for (const port of REFUSING_PORT_CANDIDATES) {
-    if (await refuses('127.0.0.1', port) && await refuses('::1', port)) return port;
+    if (exclude.includes(port)) continue;
+    const v4 = await probe('127.0.0.1', port);
+    const v6 = v4 === 'refused' ? await probe('::1', port) : 'not probed';
+    if (v4 === 'refused' && v6 === 'refused') return port;
+    outcomes.push(`${port} (127.0.0.1 ${v4}, ::1 ${v6})`);
   }
-  throw new Error(`every candidate port accepts connections: ${REFUSING_PORT_CANDIDATES.join(', ')}`);
+  throw new Error(`no candidate port refuses connections on both loopback addresses: ${outcomes.join('; ') || 'all excluded'}`);
 }
 
 /**
