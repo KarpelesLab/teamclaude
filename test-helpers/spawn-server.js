@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 // The real server as a subprocess, on a port that is verifiably its own.
 //
 // Tests that drive `src/index.js server --headless` used to each pick a port
-// with closedPort(), write it into a throwaway config and poll
+// by binding and releasing one, write it into a throwaway config and poll
 // /teamclaude/status until something answered. `node --test` runs files in
 // parallel, so between the probe closing and the child's listen() another test
 // (or anything else on the machine) could take the port. Two outcomes, both
@@ -31,14 +31,54 @@ const MAX_ATTEMPTS = 10;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// Below every OS's ephemeral range, so no listen(0) on the machine can hand one
+// out, and none is on fetch()'s blocked-port list: fetch rejects a blocked port
+// (port 1, say) as a "bad port" without dialing, which would let a test of a
+// down server pass without any connection being refused.
+const REFUSING_PORT_CANDIDATES = [2, 3, 4, 5, 6, 8];
+
 /**
- * A port nothing is listening on: bind one, learn its number, give it back.
+ * Whether a TCP connect to `host:port` is refused. An address family the host
+ * lacks counts as refused: nothing can answer there either.
+ * @param {string} host
+ * @param {number} port
+ * @returns {Promise<boolean>}
+ */
+function refuses(host, port) {
+  return new Promise(resolve => {
+    const socket = net.connect({ host, port });
+    socket.setTimeout(2_000, () => { socket.destroy(); resolve(false); });
+    socket.once('connect', () => { socket.destroy(); resolve(false); });
+    socket.once('error', (/** @type {NodeJS.ErrnoException} */ err) => {
+      resolve(['ECONNREFUSED', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'ENETUNREACH'].includes(err.code ?? ''));
+    });
+  });
+}
+
+/**
+ * A loopback port that refuses connections, for a dead upstream or a server
+ * that is not running.
  *
- * Fine for a DEAD upstream (a stand-in for a backend that refuses). Not fine
- * on its own for the proxy's own port — see spawnServer for why.
+ * A port bound and given back is free for the next listen(0) on the machine,
+ * and under parallel files that is often another test's stub, which then gets
+ * the requests meant for nothing. The candidates above cannot be handed out
+ * that way; the first one that refuses on both loopback addresses is used.
  * @returns {Promise<number>}
  */
-export function closedPort() {
+export async function closedPort() {
+  for (const port of REFUSING_PORT_CANDIDATES) {
+    if (await refuses('127.0.0.1', port) && await refuses('::1', port)) return port;
+  }
+  throw new Error(`every candidate port accepts connections: ${REFUSING_PORT_CANDIDATES.join(', ')}`);
+}
+
+/**
+ * A free port for the proxy to listen on: bind one, learn its number, give it
+ * back. Someone else can take it before the child listens; spawnServer checks
+ * the pid that answers and retries.
+ * @returns {Promise<number>}
+ */
+function freePort() {
   return new Promise(resolve => {
     const probe = net.createServer();
     probe.listen(0, '127.0.0.1', () => {
@@ -121,22 +161,22 @@ export async function spawnServer({ config: buildConfig, dir, env = {}, args = [
   const failures = [];
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const port = await closedPort();
+    const port = await freePort();
     const config = buildConfig(port);
     config.proxy = { ...(config.proxy || {}), port };
     await writeFile(configPath, JSON.stringify(config));
 
     signal?.throwIfAborted();
-    const { child, exited, output } = spawnChild(configPath, env, args);
+    const { child, exited, bound, output } = spawnChild(configPath, env, args, port);
     let done = false;
     exited.then(() => { done = true; });
     const onAbort = () => { void stop(child, exited); };
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    // Readiness is a status reply carrying the child's OWN pid. A 200 from a
-    // server with a different pid is the wrong-server case: keep polling — the
-    // child cannot come up on a taken port, so it will exit and end the wait.
-    const status = await waitForStatus(port, s => s?.server?.pid === child.pid, { stopWhen: () => done });
+    // Status is asked only once the child says it holds the port. Before that
+    // the port may be a neighbor's, and a stub there would count the polls as
+    // requests. Readiness is then a status reply carrying the child's OWN pid.
+    const status = await bound && await waitForStatus(port, s => s?.server?.pid === child.pid, { stopWhen: () => done });
     signal?.removeEventListener('abort', onAbort);
     // An abort that came as the child's ready reply arrived has begun stopping
     // it: reject rather than hand back a child on its way out.
@@ -158,7 +198,7 @@ export async function spawnServer({ config: buildConfig, dir, env = {}, args = [
   throw new Error(`server lost the port race ${MAX_ATTEMPTS} times\n${failures.join('\n')}`);
 }
 
-function spawnChild(configPath, extraEnv, args) {
+function spawnChild(configPath, extraEnv, args, port) {
   // The child must not inherit a proxy from the shell: see test/README.md.
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1', ...extraEnv };
   for (const key of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(key)) delete env[key];
@@ -167,10 +207,22 @@ function spawnChild(configPath, extraEnv, args) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
+  let stdout = '';
+  // The headless banner's Bind line, printed once listen() has succeeded. Only
+  // a whole stdout line that starts with it counts: an account name can carry
+  // the same text into a warning printed before the bind.
+  const listening = new RegExp(`^  Bind: +\\S+:${port}(?: |$)`, 'm');
+  /** @type {(bound: boolean) => void} */
+  let markBound = () => {};
+  const bound = new Promise(resolve => { markBound = resolve; });
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
-  child.stdout.on('data', c => { output += c; });
-  child.stderr.on('data', c => { output += c; });
+  child.stdout.on('data', (/** @type {string} */ c) => {
+    output += c;
+    stdout += c;
+    if (listening.test(stdout.slice(0, stdout.lastIndexOf('\n') + 1))) markBound(true);
+  });
+  child.stderr.on('data', (/** @type {string} */ c) => { output += c; });
   // Attached at spawn, not at stop(): Node does not replay 'exit' to late
   // listeners, so a child that died before stop() ran (startup port race,
   // mid-test crash) would otherwise hang the await. 'close' rather than 'exit'
@@ -181,7 +233,8 @@ function spawnChild(configPath, extraEnv, args) {
     child.once('close', (code, signal) => resolve({ code, signal }));
     child.once('error', err => resolve({ code: null, signal: null, error: err }));
   });
-  return { child, exited, output: () => output };
+  exited.then(() => markBound(false));
+  return { child, exited, bound, output: () => output };
 }
 
 // SIGTERM, escalate to SIGKILL after a few seconds, await exit. Safe on a

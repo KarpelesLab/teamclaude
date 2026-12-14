@@ -66,12 +66,17 @@ port a probe just released can be taken before the child's `listen()` — and
 if what took it was another test's in-process `createProxyServer`, its
 `/teamclaude/status` answers 200, the poll is satisfied, and the test drives
 the wrong server (a `POST /teamclaude/reload` there is a 501). `spawnServer()`
-treats a status reply as readiness only when its `server.pid` is the child's
-own, and respawns on a fresh port when the child lost the race. `closedPort()`
-from the same module is still right for a *dead* upstream, where a port nothing
-listens on is the point. Given `signal: t.signal`, `spawnServer()` stops a child
-that never comes up and rejects once the test has ended (see "Clean up in
-`finally`" below).
+asks for status only once the child prints that it is listening, so a
+neighbor that took the port never sees the polls. `spawnServer()` treats a
+reply as readiness only when its `server.pid` is the child's own, and respawns
+on a fresh port when the child lost the race. For a *dead* upstream, use
+`closedPort()` from the same module: it returns a low port that `listen(0)`
+never hands out and that refuses connections, so no other test's server can be
+listening there, and `fetch()` dials it rather than rejecting a blocked port.
+A port bound and released instead is soon some neighbor's stub, which then
+answers requests meant to be refused. Given `signal: t.signal`,
+`spawnServer()` stops a child that never comes up and rejects once the test
+has ended (see "Clean up in `finally`" below).
 
 The helper lives outside `test/` because node's default test glob is
 `**/test/**/*.js`: anything under this directory is run as a test file.
