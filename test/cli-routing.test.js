@@ -376,21 +376,29 @@ test('import --name <routed account> leaves through the routing that account alr
   }
 });
 
+// The import's profile lookup was refused at the fleet proxy's closed port. A
+// lookup that bypassed the proxy would fail some other way, or not at all.
+function assertRefusedAtFleet(/** @type {{ stdout: string, stderr: string }} */ res, /** @type {number} */ fleet) {
+  assert.match(res.stdout + res.stderr, new RegExp(`without profile detection — connect ECONNREFUSED 127\\.0\\.0\\.1:${fleet}$`, 'm'));
+}
+
 test('import --name <unrouted account> borrows nothing', async () => {
+  // The fleet path is pointed at a port nothing listens on, so the unrouted
+  // profile lookup fails there instead of reaching the real host.
+  const fleet = await closedPort({ exclude: [LISTENER_PORT] });
   const connects = [];
   const socks = startSocks5(connects, { refuse: true });
   const socksPort = await listen(socks);
   try {
-    // The fleet path is pointed at a port nothing listens on, so the unrouted
-    // profile lookup fails here instead of reaching the real host.
     const configPath = await writeConfig([
       { name: 'routed@example.com', type: 'oauth', accessToken: 'a', refreshToken: 'b', routing: `socks5h://127.0.0.1:${socksPort}` },
-    ], { upstreamProxy: `http://127.0.0.1:${await closedPort({ exclude: [LISTENER_PORT] })}` });
+    ], { upstreamProxy: `http://127.0.0.1:${fleet}` });
     // A different name: a new entry, which must not inherit a neighbour's proxy.
     const json = JSON.stringify({ accessToken: 'new-token', refreshToken: 'new-refresh', expiresAt: Date.now() + 3600_000 });
     const res = await runCli(configPath, ['import', '--json', json, '--name', 'other@example.com']);
     assert.equal(res.code, 0, res.stderr + res.stdout);
     assert.doesNotMatch(res.stdout, /Using the routing stored/);
+    assertRefusedAtFleet(res, fleet);
     assert.deepEqual(connects, [], 'the routed account\'s proxy saw nothing of it');
     const other = (await readAccounts(configPath)).find(a => a.name === 'other@example.com');
     assert.ok(other, 'the new entry was added');
@@ -404,17 +412,19 @@ test('--routing none signs in without a proxy and clears the one the entry had',
   // The way out when a stored proxy is dead and the account needs a new
   // sign-in. Read before the URL parse, which takes a bare word for a proxy
   // HOST: `none` would otherwise become http://none:8080.
+  const fleet = await closedPort({ exclude: [LISTENER_PORT] });
   const connects = [];
   const socks = startSocks5(connects, { refuse: true });
   const socksPort = await listen(socks);
   try {
     const configPath = await writeConfig([
       { name: 'routed@example.com', type: 'oauth', accessToken: 'old-token', refreshToken: 'old-refresh', routing: `socks5h://127.0.0.1:${socksPort}` },
-    ], { upstreamProxy: `http://127.0.0.1:${await closedPort({ exclude: [LISTENER_PORT] })}` });
+    ], { upstreamProxy: `http://127.0.0.1:${fleet}` });
     const json = JSON.stringify({ accessToken: 'new-token', refreshToken: 'new-refresh', expiresAt: Date.now() + 3600_000 });
     const res = await runCli(configPath, ['import', '--json', json, '--name', 'routed@example.com', '--routing', 'none']);
     assert.equal(res.code, 0, res.stderr + res.stdout);
     assert.doesNotMatch(res.stdout, /Using the routing stored/);
+    assertRefusedAtFleet(res, fleet);
     assert.deepEqual(connects, [], 'the stored proxy was not used');
     const [acct] = await readAccounts(configPath);
     assert.equal(acct.accessToken, 'new-token');

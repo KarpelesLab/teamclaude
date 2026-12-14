@@ -249,10 +249,16 @@ const routeNowhere = (/** @type {number} */ port) => (/** @type {any} */ config)
   for (const account of config.accounts) account.routing = `http://127.0.0.1:${port}`;
 };
 
-// A routing that names the config's own listener is dropped as a loop, and the
-// lookup it was there to stop then goes direct to the real host.
-const assertRoutedNowhere = (/** @type {{ stdout: string }} */ res) => {
-  assert.doesNotMatch(res.stdout, /ignoring routing/, 'every profile lookup went through the closed routing port');
+// Each listed account's status has to be the routing port's refusal. A lookup
+// that went anywhere else, such as direct to the real host after the routing
+// was dropped as a loop, leaves some other status.
+const assertRoutedNowhere = (/** @type {{ stdout: string }} */ res, /** @type {string[]} */ names) => {
+  const listed = [...res.stdout.matchAll(/^ {2}\[\d+\] (\S+) \((.*)\)$/gm)];
+  assert.deepEqual(listed.map(m => m[1]), names, 'it listed every account');
+  const refused = `(account routing proxy http://127.0.0.1:${routingPort}: connect ECONNREFUSED 127.0.0.1:${routingPort})`;
+  for (const [, name, status] of listed) {
+    assert.ok(status.endsWith(refused), `${name}'s profile lookup was refused at the routing port: ${status}`);
+  }
 };
 
 test('accounts on a file without ids keeps what another writer saved before its locked read', async () => {
@@ -268,7 +274,7 @@ test('accounts on a file without ids keeps what another writer saved before its 
     for (const account of config.accounts) delete account.id;
   });
   assert.deepEqual(saved.accounts.map(a => a.id), ['a-id', 'b-id', 'c-id'], 'the ids on disk are the ones the server wrote');
-  assertRoutedNowhere(res);
+  assertRoutedNowhere(res, ['a@example.com', 'b@example.com', 'c@example.com']);
   // What it lists is that same read, so the ids it pairs by are those ids.
   assert.match(res.stdout, /^ {2}\[3\] c@example\.com /m);
 });
@@ -284,13 +290,14 @@ test('accounts writes the ids a file lacks, once', async () => {
   });
   const first = await runCli({ configPath }, ['accounts']);
   assert.equal(first.code, 0, first.stderr);
-  assertRoutedNowhere(first);
+  assertRoutedNowhere(first, ['a@example.com', 'b@example.com']);
   const written = await readFile(configPath, 'utf8');
   const ids = JSON.parse(written).accounts.map((/** @type {any} */ a) => a.id);
   assert.ok(ids.every((/** @type {unknown} */ id) => typeof id === 'string' && id !== ''), `every row has an id: ${JSON.stringify(ids)}`);
   assert.equal(new Set(ids).size, ids.length, 'and no two rows share one');
   const second = await runCli({ configPath }, ['accounts']);
   assert.equal(second.code, 0, second.stderr);
+  assertRoutedNowhere(second, ['a@example.com', 'b@example.com']);
   assert.equal(await readFile(configPath, 'utf8'), written, 'a file that carries every id is not rewritten');
 });
 
@@ -315,8 +322,7 @@ test('accounts on a file that carries every id takes no config lock', async () =
   const before = await readFile(staged.configPath, 'utf8');
   const res = await runCli(staged, ['accounts']);
   assert.equal(res.code, 0, res.stderr);
-  assert.match(res.stdout, /a@example\.com/, 'it listed the accounts');
-  assertRoutedNowhere(res);
+  assertRoutedNowhere(res, ['a@example.com', 'b@example.com']);
   assert.equal(existsSync(staged.racePath), true, 'the command attempted to take the config lock');
   assert.equal(await readFile(staged.configPath, 'utf8'), before);
 });
