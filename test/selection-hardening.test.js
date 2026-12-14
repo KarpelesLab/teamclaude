@@ -195,8 +195,8 @@ test('the soonest-reset fallback revives an account the advisor model\'s route a
 for (const [advisor, revived] of [[null, 'early'], ['claude-sonnet-4-6', 'late']]) {
   test(`the soonest-reset fallback revives the earliest reset ${advisor ? 'the advisor model\'s route allows' : 'for a request with no advisor'}`, t => {
     const logs = [];
-    const sonnetOnLate = { name: 'sonnet', match: ['*sonnet*'], accounts: ['late'] };
-    const am = fallbackFleet(t, [oauth('busy'), oauth('late'), oauth('early')], { routes: [sonnetOnLate] }, logs);
+    const sonnetOnLater = { name: 'sonnet', match: ['*sonnet*'], accounts: ['later', 'late'] };
+    const am = fallbackFleet(t, [oauth('busy'), oauth('later'), oauth('late'), oauth('early')], { routes: [sonnetOnLater] }, logs);
     assert.equal(am.getActiveAccount(null, 'claude-opus-5', advisor)?.name, revived);
     if (advisor) assert.ok(!advisorGivenUp(logs, advisor));
   });

@@ -672,8 +672,9 @@ test('the cursor stays on the paid account while nothing else can serve', () => 
   assert.equal(am.getStatus().currentAccounts.anthropic, 'L');
 });
 
-// Entering the fallback and leaving it are each logged once per model scope,
-// on a line that names the scope.
+// Entering the fallback, and leaving it once headroom is back, are each logged
+// once per model scope, on a line that names the scope. A request nothing can
+// serve ends its episode without a line.
 const scopeLines = (/** @type {string[]} */ lines) => lines.filter(l => l.includes(`"${OPUS}"`));
 
 function logged(fn) {
@@ -817,6 +818,7 @@ test('the cursor leaves an opted-in account in its own provider\'s entry, not in
   assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's2', 'anthropic')).name, 'R');
   // Read before status, since a status read re-seats a parked cursor.
   assert.equal(am.currentIndexFor('anthropic'), 2);
+  assert.equal(am.providerCursors.get('anthropic'), 2);
   assert.equal(am.currentIndex, 0);
   const status = am.getStatus();
   assert.equal(status.currentAccounts.anthropic, 'R');
