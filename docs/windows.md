@@ -30,7 +30,7 @@ The installer does not change your `PATH`.
 
 **Open TeamClaude** starts the proxy in the background and opens the dashboard in your browser at `http://127.0.0.1:3456/teamclaude/dashboard`. The proxy has no window of its own.
 
-1. On the **Accounts** page, click **Sign in to Claude**, **Sign in to Codex** or **Sign in to Grok**, and sign in. Repeat for each of your accounts. See [Signing in from the dashboard](accounts.md#signing-in-from-the-dashboard).
+1. On the **Accounts** page, click **Sign in**, pick Claude, Codex or Grok, and sign in. Repeat for each of your accounts. See [Signing in from the dashboard](accounts.md#signing-in-from-the-dashboard).
 2. On the **Clients** page, use the **Connect your tools** card to point Claude Code, Codex or Grok Build at the proxy. **Connect all** connects every tool it finds. You can do the same from a terminal with `teamclaude connect`.
 3. Start your tools as usual. Their requests now go through TeamClaude.
 

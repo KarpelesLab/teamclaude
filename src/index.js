@@ -32,8 +32,11 @@ import { loginGrok, startGrokLogin } from './grok-auth.js';
 import { isRemoteSession, openBrowser, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
 import { signInEvent, thresholdEvent } from './event-log.js';
 import { WebSignIns } from './web-login.js';
+import { ProviderSignIns } from './provider-signin.js';
+import { AcpAgents, readAcpSettings } from './acp-agents.js';
+import { runProvidersCommand, runAcpCommand } from './providers-cli.js';
 import { createAccountRemover, serialQueue } from './account-removal.js';
-import { providerOf, DEFAULT_PROVIDER, canServeProvider } from './provider.js';
+import { providerOf, DEFAULT_PROVIDER, canServeProvider, PROVIDERS } from './provider.js';
 import { syncAccountsFromDisk } from './sync-accounts.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
 import { ensureAccountIds, accountIdsComplete } from './account-id.js';
@@ -374,6 +377,12 @@ switch (command) {
   case 'callback':
     await callbackCommand();
     process.exit(0);
+    break;
+  case 'providers':
+    process.exit(runProvidersCommand(args.slice(1), { out: (line) => console.log(line), err: (line) => console.error(line) }));
+    break;
+  case 'acp':
+    process.exit(await acpCommand());
     break;
   case 'version':
   case '--version':
@@ -1163,6 +1172,30 @@ async function serverCommand() {
       () => signInProvider(provider, { signal, onPrompt, via: 'dashboard' })),
   });
 
+  // The sign-in popup's other two kinds (provider-signin.js): a pasted API
+  // key saved as a backend account, and the coding agents registered here.
+  // Both are logged to the console and to the dashboard's Logs page; neither
+  // line carries a key.
+  const logProviderEvent = (/** @type {{ type: string, message: string }} */ event) => {
+    console.log(`[TeamClaude] ${event.message}`);
+    accountManager.events.add({ kind: 'control', type: event.type, message: event.message });
+  };
+  const acpAgents = new AcpAgents({
+    config: () => readAcpSettings(getConfigPath()),
+    update: atomicConfigUpdate,
+    version: currentVersion() || '0',
+    log: logProviderEvent,
+  });
+  hooks.acpAgents = acpAgents;
+  hooks.providerSignIns = new ProviderSignIns({
+    // Into the config, the file and the running pool at once, under the
+    // per-kind cap, so the new backend serves without a restart.
+    admit: admitNewAccount,
+    acp: acpAgents,
+    selfPort: () => config.proxy?.port ?? null,
+    log: logProviderEvent,
+  });
+
   // The dashboard's Account sync card (/teamclaude/account-sync): the
   // callback.net sign-in `teamclaude callback login` runs, from a browser,
   // and the switch to a store one of your own instances keeps instead
@@ -1476,6 +1509,8 @@ async function serverCommand() {
     credentialSync.stop();
     syncCluster.stop();
     eventLoopMonitor.stop();
+    // A coding agent started for a check is a child of this process; none may outlive it.
+    await acpAgents.stopAll();
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);
     if (quotaSeriesInterval) clearInterval(quotaSeriesInterval);
     await persistQuotaState();
@@ -2572,10 +2607,12 @@ async function accountsCommand() {
     });
   }
 
-  // Fetch profiles in parallel for all OAuth accounts
+  // Fetch profiles in parallel, for Claude logins only. The profile endpoint
+  // is Anthropic's: a backend's key (a bearer account with its own `upstream`)
+  // or a Codex or Grok token must never be sent there.
   const profiles = await Promise.all(
     config.accounts.map(a =>
-      a.type === 'oauth' && a.accessToken ? fetchProfile(a.accessToken, accountRouting(a, localListener(config))) : null
+      hasClaudeProfile(a) ? fetchProfile(a.accessToken, accountRouting(a, localListener(config))) : null
     )
   );
 
@@ -2655,6 +2692,15 @@ async function accountsCommand() {
       continue;
     }
 
+    // No Claude profile to ask for: name what the account is instead of
+    // reporting a profile that was never requested as unknown.
+    if (!hasClaudeProfile(a) && (a.upstream || providerOf(a) !== DEFAULT_PROVIDER)) {
+      const kind = a.upstream ? `backend, ${backendHostLabel(a.upstream)}` : PROVIDERS[providerOf(a)].label;
+      console.log(`  [${i + 1}] ${a.name} (${kind})`);
+      if (routeTag) console.log(`       Route: ${routeTag}`);
+      continue;
+    }
+
     // OAuth account
     const hasProfile = p && !p.error;
     const tier = hasProfile ? (p.hasClaudeMax ? 'Max' : p.hasClaudePro ? 'Pro' : 'subscription') : null;
@@ -2678,6 +2724,26 @@ async function accountsCommand() {
       }
     }
   }
+}
+
+/**
+ * Whether an account is a Claude login, the only kind Anthropic's profile
+ * endpoint knows. A backend key stored as a bearer account, and a Codex or
+ * Grok login, are `oauth` entries too, and their credential belongs to another
+ * service.
+ * @param {Record<string, any>} a
+ */
+function hasClaudeProfile(a) {
+  return a.type === 'oauth' && !!a.accessToken && !a.upstream && providerOf(a) === DEFAULT_PROVIDER;
+}
+
+/**
+ * The host of a backend's address, for a row in `accounts`. Never the whole
+ * address: a hand-written one can carry a user name and password.
+ * @param {any} upstream
+ */
+function backendHostLabel(upstream) {
+  try { return new URL(String(upstream)).host; } catch { return 'unreadable address'; }
 }
 
 // ── accounts export / import ────────────────────────────────
@@ -3948,6 +4014,55 @@ async function routingCommand() {
 
 // ── help ────────────────────────────────────────────────────
 
+/**
+ * `teamclaude acp ...` (providers-cli.js): the registered coding agents, from
+ * a terminal. A running server reads the agent keys from the file on each
+ * request, so nothing here needs to tell it to reload.
+ * @returns {Promise<number>} the exit code
+ */
+async function acpCommand() {
+  const settings = () => readAcpSettings(getConfigPath());
+  const agents = new AcpAgents({
+    config: settings,
+    update: atomicConfigUpdate,
+    version: currentVersion() || '0',
+    // The same line the server logs, so a registration made here is on record too.
+    log: (event) => console.error(`[TeamClaude] ${event.message}`),
+  });
+  // An agent runs in a process group of its own, so a signal that ends this
+  // command does not reach it: without this it would be left running. Each
+  // signal stops the agents first and then exits the way the signal would
+  // have. A second signal while that happens changes nothing.
+  /** @type {Promise<void>|null} */
+  let stopping = null;
+  /** @type {[NodeJS.Signals, () => void][]} */
+  const handlers = /** @type {[NodeJS.Signals, number][]} */ ([['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]])
+    .map(([signal, code]) => [signal, () => { stopping ??= agents.stopAll().catch(() => {}).finally(() => process.exit(code)); }]);
+  for (const [signal, handler] of handlers) process.on(signal, handler);
+  try {
+    const code = await runAcpCommand(args.slice(1), {
+      agents,
+      config: settings,
+      update: atomicConfigUpdate,
+      interactive: !!process.stdin.isTTY,
+      io: {
+        out: (line) => console.log(line),
+        err: (line) => console.error(line),
+        ask: (question) => new Promise((resolve) => {
+          const rl = createInterface({ input: process.stdin, output: process.stderr });
+          rl.question(question, (answer) => { rl.close(); resolve(answer); });
+        }),
+      },
+    });
+    // A stopped check also ends the command above. Wait for the handler, so
+    // the exit code is the signal's and not that of a check that failed.
+    if (stopping) await stopping;
+    return code;
+  } finally {
+    for (const [signal, handler] of handlers) process.removeListener(signal, handler);
+  }
+}
+
 function showHelp() {
   console.log(`TeamClaude - Multi-account Claude proxy
 
@@ -3995,6 +4110,11 @@ Commands:
   attach              Open the live dashboard against a running server; s
                       switches account, R reloads config, q leaves it running
   dashboard           Open the web dashboard of a running server in the browser
+  providers [text]    List every provider and coding agent that can be signed in
+                      or registered, and how; text narrows the list
+  acp <sub>           Coding agents that speak ACP: list | add <provider> |
+                      add -- <program> [args] | check <name> | remove <name> |
+                      custom on|off (commands you type are refused until on)
   desktop [--no-open] Start the proxy in the background if it is not running,
                       then open the dashboard (what TeamClaude.exe runs on
                       Windows); --no-open only starts it

@@ -52,7 +52,7 @@ test('parsePeerUrl keeps the relay inside the control plane', () => {
   assert.deepEqual(parsePeerUrl('/teamclaude/peers/server/status'), { name: 'server', rest: 'status' });
   assert.deepEqual(parsePeerUrl('/teamclaude/peers/my%20box/logs?after=3'), { name: 'my box', rest: 'logs?after=3' });
   assert.deepEqual(parsePeerUrl('/teamclaude/peers/s/login/start'), { name: 's', rest: 'login/start' });
-  for (const rest of ['', 'dashboard', 'mcp', 'peers/other/status', 'sync-store', 'sync-cluster', '../../v1/messages', '%2e%2e/v1/messages', 'Status', 'a//b']) {
+  for (const rest of ['', 'dashboard', 'mcp', 'peers/other/status', 'sync-store', 'sync-cluster', 'acp', 'acp/prepare', 'acp/confirm', 'acp/run', '../../v1/messages', '%2e%2e/v1/messages', 'Status', 'a//b']) {
     assert.equal(parsePeerUrl('/teamclaude/peers/s/' + rest)?.rest, null, rest);
   }
   assert.equal(parsePeerUrl('/teamclaude/peers'), null);
@@ -112,6 +112,11 @@ test('the relay refuses what it must not carry, without asking the peer', async 
       assert.equal((await call(port, 'GET', '/teamclaude/peers/nobody/status')).status, 404);
       for (const rest of ['dashboard', 'mcp', 'peers/server/status', '..%2f..%2fv1%2fmessages']) {
         assert.equal((await call(port, 'GET', '/teamclaude/peers/server/' + rest)).status, 404, rest);
+      }
+      // Starting a program is for a browser on the machine that runs it: a
+      // relayed request would look local to a peer behind an SSH tunnel.
+      for (const rest of ['acp/prepare', 'acp/confirm', 'acp/run', 'acp/remove']) {
+        assert.equal((await call(port, 'POST', '/teamclaude/peers/server/' + rest, { body: '{}' })).status, 404, rest);
       }
       // A client key is a tenant of this proxy, not of the operator's others.
       const tenant = await call(port, 'GET', '/teamclaude/peers/server/status', { headers: { 'x-api-key': 'tc-client' } });

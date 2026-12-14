@@ -26,7 +26,9 @@ The server starts with no accounts, so a new install (a fresh Docker container, 
 
 ## Signing in from the dashboard
 
-The [web dashboard](usage.md#status-dashboard-browser)'s **Accounts** page has a **Sign in to Claude**, a **Sign in to Codex** and a **Sign in to Grok** button. Each one starts the same sign-in as `teamclaude login` (or `login --codex`, `login --grok`) inside the running server, and opens a panel:
+The [web dashboard](usage.md#status-dashboard-browser)'s **Accounts** page has a **Sign in** button. It opens a window that lists what can be added. Claude, Codex, Grok, OpenCode, Antigravity, Muse Code and Pi are at the top, and a search box finds every other provider and coding agent. Adding an API key or a coding agent from that window is described in [Providers and coding agents](providers.md#the-sign-in-window).
+
+Picking Claude, Codex or Grok and pressing **Sign in** starts the same sign-in as `teamclaude login` (or `login --codex`, `login --grok`) inside the running server, and opens a panel:
 
 1. **Open sign-in page** opens the provider's page in a new tab. Use Copy beside the masked link to open it on another device.
 2. Sign in, and approve. Then paste what the browser was left with into the field, and press **Finish sign-in**:
@@ -40,7 +42,7 @@ The tokens go to the account the browser signed in as, matched by identity exact
 
 An account that [reads its tokens from a file](#delegating-credentials-to-a-file-importfrom) (`importFrom`) has no **Sign in again**: its file is read again on every reload, so a sign-in stored in the config would never be used. Its row says to sign in again in the tool that owns the file (`claude /login` for Claude Code, `codex login` for the Codex CLI, `grok login` for Grok Build) and then press **Reload config** on the Settings page. A sign-in from the panel that lands on such an account says the same rather than reporting it fixed. `/teamclaude/status` marks these accounts with `credentialsFromFile: true`; it never names the file.
 
-The server runs one dashboard sign-in at a time. Starting another cancels the first, unless the first already has its code (the browser came back to the listener, or the code was pasted) and is being finished: then the new one is refused until the first is done. **Cancel** gives up and closes the listener; once the code has arrived there is nothing left to cancel, and the account is stored when the exchange ends. The panel waits five minutes. Nothing opens on the server's own screen: the link opens in the browser the dashboard runs in. The buttons are hidden for a page holding a `proxy.clientKeys` key, because signing accounts in is the operator's business. The endpoints behind them are in [Usage](usage.md#account-sign-in-and-removal-endpoints).
+The server runs one dashboard sign-in at a time. Starting another cancels the first, unless the first already has its code (the browser came back to the listener, or the code was pasted) and is being finished: then the new one is refused until the first is done. **Cancel** gives up and closes the listener; once the code has arrived there is nothing left to cancel, and the account is stored when the exchange ends. The panel waits five minutes. Nothing opens on the server's own screen: the link opens in the browser the dashboard runs in. The **Sign in** button is hidden for a page holding a `proxy.clientKeys` key, because signing accounts in is the operator's business. The endpoints behind them are in [Usage](usage.md#account-sign-in-and-removal-endpoints).
 
 ## How many accounts you can add
 
@@ -890,7 +892,7 @@ the session looks remote or you pass `--no-browser`. `--name` labels the
 account (it defaults to the email on the login). Signing in again as an xAI
 user TeamClaude already has refreshes that account instead of adding it twice.
 
-The dashboard's **Sign in to Grok** button and the TUI's login panel run the
+Grok in the dashboard's **Sign in** window and the TUI's login panel run the
 same sign-in and show the code beside the link.
 
 To pool the login Grok Build already has, point an account at its credentials

@@ -38,6 +38,8 @@ import { readUpdateView, readUpdater, updateFiles, writeUpdateRequest } from './
 import { changeDashboardSetting, ConfigOpError, addClientKey, addPeer, clientKeyNames, peerAddress, removePeer, revokeClientKey, setInstanceAddress, setInstanceName, setOpenRouterKey, setOutsideSpendHidePercent, setProbeSeconds, showClientKey, setThreshold, thresholdRatio } from './config-ops.js';
 import { outsideSpendHidePercent } from './outside-spend.js';
 import { WebSignInError } from './web-login.js';
+import { ProviderSignInError } from './provider-signin.js';
+import { AcpAgentError } from './acp-agents.js';
 import { configuredLogin, createDashboardLogin, loginHostAllowed, passwordLoginAvailable, setDashboardLogin } from './dashboard-login.js';
 import { AccountSyncError } from './web-account-sync.js';
 import { SyncStoreError } from './sync-store.js';
@@ -806,6 +808,17 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
   ['/teamclaude/login/code', 'a client key cannot sign accounts in'],
   ['/teamclaude/login/status', 'a client key cannot sign accounts in'],
   ['/teamclaude/login/cancel', 'a client key cannot sign accounts in'],
+  // Saving a provider's API key adds an account, like a sign-in.
+  ['/teamclaude/providers/backend', 'a client key cannot sign accounts in'],
+  // Registering or starting a coding agent runs a program on the operator's
+  // machine. The reads are listed too: a run's status carries what the agent
+  // printed, and preparing a command is the first half of adding it.
+  ['/teamclaude/acp/prepare', 'a client key cannot manage coding agents'],
+  ['/teamclaude/acp/confirm', 'a client key cannot manage coding agents'],
+  ['/teamclaude/acp/remove', 'a client key cannot manage coding agents'],
+  ['/teamclaude/acp/run', 'a client key cannot manage coding agents'],
+  ['/teamclaude/acp/status', 'a client key cannot manage coding agents'],
+  ['/teamclaude/acp/cancel', 'a client key cannot manage coding agents'],
   // Linking reaches other machines with their proxy keys, and `key` hands out
   // this one's: both are the operator's alone.
   ['/teamclaude/peer-links/test', 'a client key cannot manage linked instances'],
@@ -847,6 +860,17 @@ const CLIENT_KEY_REFUSED_PATHS = new Map([
 // What an inference-scoped key is refused: every route under the control
 // prefixes. The wildcard is what callerView reports for it.
 const INFERENCE_REFUSED_PATHS = ['/teamclaude/*'];
+
+/**
+ * Whether a request was made on this machine: the socket's peer is loopback
+ * and nothing forwarded it. Stricter than `loopbackExempt`, which is about
+ * whether a key is needed: a caller with the proxy key on another machine is
+ * the operator for everything else, and still must not start programs here.
+ * @param {import('node:http').IncomingMessage} req
+ */
+function isLocalMachineRequest(req) {
+  return isLoopbackAddr(req.socket?.remoteAddress) && !isForwardedRequest(req.headers);
+}
 
 // Whether a classified path belongs to the control plane, under either prefix.
 // Both the 404 catch-all and the inference-scope refusal ask this of
@@ -1807,6 +1831,83 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           if (err instanceof WebSignInError) return reply(400, { ok: false, error: err.message });
           console.error(`[TeamClaude] Dashboard sign-in (${step}) failed:`, /** @type {Error} */ (err).message);
           return reply(500, { ok: false, error: 'the sign-in could not start; see the proxy log' });
+        }
+      }
+
+      // The sign-in popup's list (provider-signin.js): every provider with what
+      // can be done for it, and the coding agents registered here. Operator
+      // only, like the sign-in steps: it names the programs installed on this
+      // machine and the commands the registered agents run.
+      if (req.method === 'GET' && req.url === '/teamclaude/providers') {
+        const reply = (/** @type {number} */ code, /** @type {Record<string, any>} */ payload) => {
+          res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(payload));
+        };
+        if (req.tcClient) return reply(403, { ok: false, error: 'a client key cannot sign accounts in' });
+        if (!hooks.providerSignIns) return reply(501, { ok: false, error: 'the provider list is not supported by this server' });
+        try {
+          return reply(200, { ok: true, ...await hooks.providerSignIns.catalog(), acpLocal: isLocalMachineRequest(req) });
+        } catch (err) {
+          console.error('[TeamClaude] Provider list failed:', /** @type {Error} */ (err).message);
+          return reply(500, { ok: false, error: 'the provider list could not be read; see the proxy log' });
+        }
+      }
+
+      // Save a pasted API key as a third-party backend account. {"provider",
+      // "key", "name"?}, or {"provider": "custom", "upstream", "auth"?, ...}.
+      // The key is written to the config and is in no reply and no log line.
+      if (req.method === 'POST' && req.url === '/teamclaude/providers/backend') {
+        const reply = (/** @type {number} */ code, /** @type {Record<string, any>} */ payload) => {
+          res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(payload));
+        };
+        if (!hooks.providerSignIns) return reply(501, { ok: false, error: 'adding a provider key is not supported by this server' });
+        const body = await readControlJson(req, res);
+        if (!body) return;
+        try {
+          return reply(200, { ok: true, ...await hooks.providerSignIns.addBackend(body) });
+        } catch (err) {
+          if (err instanceof ProviderSignInError) return reply(err.status, { ok: false, error: err.message });
+          console.error('[TeamClaude] Adding a provider key failed:', /** @type {Error} */ (err).message);
+          return reply(500, { ok: false, error: 'the key could not be saved; see the proxy log' });
+        }
+      }
+
+      // Coding agents (acp-agents.js). Adding one is two requests: `prepare`
+      // checks the command and answers with the exact argument list and a
+      // one-time token, `confirm` {"token"} saves what was shown. `run`
+      // {"id", "action": "check"|"signin", "methodId"?} starts the agent and
+      // answers with a run id for `status` {"run"} and `cancel` {"run"};
+      // `remove` {"id"} takes it off the list.
+      //
+      // Every step starts or leads to starting a program, so beyond the gates
+      // above (key or loopback exemption, same origin, no client key) the
+      // caller must be on this machine: a proxy key that reached another
+      // machine must not become a way to run commands on this one.
+      if (req.method === 'POST' && /^\/teamclaude\/acp\/(prepare|confirm|remove|run|status|cancel)$/.test(req.url || '')) {
+        const reply = (/** @type {number} */ code, /** @type {Record<string, any>} */ payload) => {
+          res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify(payload));
+        };
+        const agents = hooks.acpAgents;
+        if (!agents) return reply(501, { ok: false, error: 'coding agents are not supported by this server' });
+        if (!isLocalMachineRequest(req)) {
+          return reply(403, { ok: false, error: 'coding agents can only be added or started from a browser on the machine the proxy runs on. On that machine you can also use "teamclaude acp"' });
+        }
+        const step = (req.url || '').slice('/teamclaude/acp/'.length);
+        const body = await readControlJson(req, res);
+        if (!body) return;
+        try {
+          if (step === 'prepare') return reply(200, { ok: true, ...await agents.prepare(body) });
+          if (step === 'confirm') return reply(200, { ok: true, ...await agents.confirm(body.token) });
+          if (step === 'remove') return reply(200, { ok: true, ...await agents.remove(body.id) });
+          if (step === 'run') return reply(200, { ok: true, ...await agents.start(body.id, { action: body.action ?? 'check', methodId: body.methodId ?? null }) });
+          if (step === 'status') return reply(200, { ok: true, ...agents.status(body.run) });
+          return reply(200, { ok: true, ...agents.cancel(body.run) });
+        } catch (err) {
+          if (err instanceof AcpAgentError) return reply(err.status, { ok: false, error: err.message });
+          console.error(`[TeamClaude] Coding agent request (${step}) failed:`, /** @type {Error} */ (err).message);
+          return reply(500, { ok: false, error: 'that did not work; see the proxy log' });
         }
       }
 

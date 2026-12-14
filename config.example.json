@@ -130,5 +130,14 @@
   "accountSync": {
     "mode": "cluster",
     "members": ["server", "hermes"]
-  }
+  },
+  "acpAgents": [
+    {
+      "id": "0123456789abcdef",
+      "name": "OpenCode",
+      "command": ["opencode", "acp"],
+      "catalogId": "opencode"
+    }
+  ],
+  "acpCustomCommands": false
 }

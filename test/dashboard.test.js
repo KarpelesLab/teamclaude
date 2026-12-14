@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { AccountManager } from '../src/account-manager.js';
-import { EventLog } from '../src/event-log.js';
+import { EventLog, displayText } from '../src/event-log.js';
 import { createProxyServer, resolveAccountTarget, callerView } from '../src/server.js';
 import {
   renderDashboardHtml, resetPlan, resetCalendar, subscriptionStatus, dashboardCsp, inlineScripts, scopedWeeklyRows, accountTokens,
@@ -27,7 +27,10 @@ import {
   clientKeyRequest, clientKeyOutcome, clientKeySetup, clientKeyCheckOutcome,
   peerLinkRequest, peerLinkOutcome, peerTestOutcome, linkSelfOptions, linkBackNotice, instanceLink, parseInstanceLink, linkAddMissing,
   accountSyncRequest, accountSyncUser, accountSyncLine, peerSyncCell, accountSyncApprovalHref, accountSyncSignInOutcome, accountSyncCancelOutcome, accountSyncOutcome,
+  builtinProviders, providersRequest, providerCatalog, providerCatalogNotice, providerTiles, providerSearch, providerKindText,
+  backendKeyRequest, backendKeyOutcome, acpRequest, acpFailText, acpPrepareView, agentRowView, commandDisplay,
 } from '../src/dashboard.js';
+import { ProviderSignIns } from '../src/provider-signin.js';
 import { logoDataUrl, logoMarkup } from '../src/logo.js';
 import { UNAVAILABLE_TEXT } from '../src/status-renderer.js';
 import { EVENT_KINDS } from '../src/event-log.js';
@@ -1603,7 +1606,9 @@ test('the page ships the same helper implementations it is tested against', () =
     clientKeyRequest, clientKeyOutcome, clientKeySetup, clientKeyCheckOutcome,
     peerLinkRequest, peerLinkOutcome, peerTestOutcome, linkSelfOptions, linkBackNotice, instanceLink, parseInstanceLink, linkAddMissing,
     instanceAddressRequest, instanceAddressOutcome, linkSelfWithAddress,
-    accountSyncRequest, accountSyncUser, accountSyncLine, peerSyncCell, accountSyncApprovalHref, accountSyncSignInOutcome, accountSyncCancelOutcome, accountSyncOutcome]) {
+    accountSyncRequest, accountSyncUser, accountSyncLine, peerSyncCell, accountSyncApprovalHref, accountSyncSignInOutcome, accountSyncCancelOutcome, accountSyncOutcome,
+    builtinProviders, providersRequest, providerCatalog, providerCatalogNotice, providerTiles, providerSearch, providerKindText,
+    backendKeyRequest, backendKeyOutcome, acpRequest, acpFailText, acpPrepareView, agentRowView, commandDisplay]) {
     assert.ok(html.includes(fn.toString()), `${fn.name} not serialized into the page`);
   }
   // parseInstanceLink reads it from page scope.
@@ -1724,6 +1729,40 @@ function bootPage({ storedKey = null, storedTheme = null, storedInstance = null,
 }
 
 const EMPTY_LOG_FOR_SIGN_IN = (url) => (url.includes('/logs?') ? { status: 200, body: { generation: 'g', lastId: 0, events: [] } } : null);
+
+// The provider list the popup reads, built by the code the server answers
+// with, so the page is tested against the real shape. No agent program is
+// "installed" unless a test says so: the list must not depend on this machine.
+const providerList = async (installed = []) => new ProviderSignIns({
+  admit: async () => { throw new Error('not used by the list'); },
+  find: async name => (installed.includes(name) ? '/usr/local/bin/' + name : null),
+}).catalog();
+const PROVIDER_LIST = await providerList();
+// A fresh copy for each test, so one test changing a reply cannot reach the next.
+const copyOf = (value) => JSON.parse(JSON.stringify(value));
+const providersReply = (over = {}) => ({ ok: true, ...copyOf(PROVIDER_LIST), agents: [], customCommands: false, acpLocal: true, ...over });
+
+// Open the popup from the Accounts page and answer its one read. `prefix` is
+// the linked instance's relay path when the page is looking at one.
+async function openPopup(page, { via = 'Sign in', status = 200, body = providersReply(), prefix = '/teamclaude' } = {}) {
+  page.click(via);
+  await page.answerTo(prefix + '/providers', status, body);
+}
+const pickTile = (page, name) => {
+  const tile = page.findLast(e => e.className === 'ptile' && e.textContent === name);
+  assert.ok(tile, `no tile for ${name}`);
+  tile.fire('click');
+};
+// The whole path to a subscription sign-in: the popup, the provider's tile,
+// then its Sign in button, which closes the popup and starts the flow.
+async function signInVia(page, name, opts) {
+  await openPopup(page, opts);
+  pickTile(page, name);
+  page.click('Sign in to ' + name);
+}
+const popupMsg = page => page.byId('addDlgMsg').textContent;
+const popupButton = (page, label) => page.findLast(e => e.textContent === label && e.listens('click'));
+const acpUrls = page => page.requests.map(r => r.url).filter(u => u.includes('/acp/'));
 
 // The Insights page reads /teamclaude/insights only while it is open, like the
 // log; a status poll does not ask again while the copy is fresh, a new range
@@ -3306,8 +3345,9 @@ test('Remove names the card\'s provider and org, so a namesake is never the one 
 test('Sign in to Codex starts the flow, shows the link, and a pasted address finishes it', async () => {
   const page = bootPage({ autoAnswer: EMPTY_LOG_FOR_SIGN_IN });
   await page.answer(200, { accounts: [] });
-  assert.equal(page.labelled('Sign in to Claude'), 1);
-  page.click('Sign in to Codex');
+  assert.equal(page.labelled('Sign in'), 1, 'one button opens the popup');
+  assert.deepEqual(page.requests, [], 'and the page asks for no provider list until it is pressed');
+  await signInVia(page, 'Codex');
   const start = page.requests[0];
   assert.equal(start.url, '/teamclaude/login/start');
   assert.deepEqual(JSON.parse(start.init.body), { provider: 'codex' });
@@ -3335,7 +3375,7 @@ test('Sign in to Codex starts the flow, shows the link, and a pasted address fin
 test('a paste the server refuses is shown in the panel, which keeps waiting', async () => {
   const page = bootPage({ autoAnswer: EMPTY_LOG_FOR_SIGN_IN });
   await page.answer(200, { accounts: [] });
-  page.click('Sign in to Claude');
+  await signInVia(page, 'Claude');
   await page.answer(200, { ok: true, id: 'abc', provider: 'claude', url: 'https://claude.ai/x', browserUrl: 'http://localhost:9/x', listening: true });
   page.findLast(e => e.placeholder === 'Paste the code here').value = 'stale#state';
   page.click('Finish sign-in');
@@ -3415,8 +3455,9 @@ test('an account signed out upstream offers Sign in again for its own provider',
 test('a client key sees neither the sign-in buttons nor Remove', async () => {
   const page = bootPage();
   await page.answer(200, { caller: callerView('ci'), accounts: [{ name: 'a', provider: 'anthropic', type: 'oauth', status: 'error', quota: {} }] });
-  assert.equal(page.labelled('Sign in to Claude'), 0);
-  assert.equal(page.labelled('Sign in to Codex'), 0);
+  assert.equal(page.labelled('Sign in'), 0);
+  assert.equal(page.labelled('Coding agents'), 0);
+  assert.ok(!page.built.some(e => e.className === 'ptile'), 'and no provider tile');
   assert.equal(page.labelled('Remove'), 0);
   assert.equal(page.labelled('Sign in again'), 0);
   assert.equal(page.byId('addBar').style.display, 'none');
@@ -3477,7 +3518,7 @@ test('status says whether an account reads its sign-in from a file, and never wh
 async function pageWithSignIn() {
   const page = bootPage({ autoAnswer: EMPTY_LOG_FOR_SIGN_IN });
   await page.answer(200, { accounts: [] });
-  page.click('Sign in to Codex');
+  await signInVia(page, 'Codex');
   await page.answer(200, { ok: true, id: 'abc', provider: 'codex', url: 'https://auth.openai.com/oauth/authorize?x=1', browserUrl: null, listening: true });
   return page;
 }
@@ -3505,7 +3546,7 @@ test('Cancel the server honours closes the panel', async () => {
 
 test('a new sign-in the server refuses leaves the one under way on the panel', async () => {
   const page = await pageWithSignIn();
-  page.click('Sign in to Claude');
+  await signInVia(page, 'Claude');
   assert.deepEqual(JSON.parse(page.requests[0].init.body), { provider: 'claude' });
   await page.answer(400, { ok: false, error: 'the last sign-in is still finishing; it shows in the list in a moment' });
   assert.ok(page.findLast(e => /still finishing/.test(e.textContent)), 'the refusal is on the panel');
@@ -3826,7 +3867,7 @@ test('a linked instance at a loopback address still signs in the remote way', as
   const page = bootPage({ storedInstance: 'tunnel', autoAnswer: EMPTY_LOG_FOR_SIGN_IN });
   await page.answer(200, { peers: [{ name: 'tunnel', url: 'http://127.0.0.1:9999', state: 'online' }] });
   await page.answer(200, { accounts: [] });
-  page.click('Sign in to Claude');
+  await signInVia(page, 'Claude', { prefix: '/teamclaude/peers/tunnel' });
   assert.equal(page.requests[0].url, '/teamclaude/peers/tunnel/login/start');
   await page.answer(200, { ok: true, id: 'abc', provider: 'claude', url: 'https://claude.ai/x?r=code-page', browserUrl: 'http://localhost:9/x', listening: true });
   // The callback listener is on the linked machine, so the code page it is.
@@ -5185,7 +5226,7 @@ test('the Accounts filters narrow the cards and survive the poll', async () => {
   const page = bootPage({ autoAnswer: EMPTY_LOG_FOR_SIGN_IN });
   await page.answer(200, AC_STATUS());
   assert.deepEqual(cardNames(page), ['a', 'b', 'c']);
-  assert.ok(page.built.some(e => e.textContent === 'No Grok accounts yet. Use Sign in to Grok above to add one.'), 'a provider with none still says where a sign-in lands');
+  assert.ok(page.built.some(e => e.textContent === 'No Grok accounts yet. Use Sign in above to add one.'), 'a provider with none still says where a sign-in lands');
 
   page.findLast(e => e.textContent === 'Problem' && e.listens('click')).fire('click');
   const since = page.built.length;
@@ -5384,7 +5425,7 @@ test('masked logins remain distinct across request histories and editing a route
 test('Grok device sign-in checks a code locally without printing it or the approval link', async () => {
   const page = bootPage({ autoAnswer: EMPTY_LOG_FOR_SIGN_IN, manualTimers: true });
   await page.answer(200, { accounts: [] });
-  page.click('Sign in to Grok');
+  await signInVia(page, 'Grok');
   const url = 'https://demo.invalid/approve';
   const userCode = 'example-code';
   await page.answer(200, { ok: true, id: 'abc', provider: 'grok', url, userCode });
@@ -5456,4 +5497,883 @@ test('Home shows Codex credits, numbered horizons and account history without re
   assert.ok(page.findLast(e => e.textContent === '10 tokens · 7d'));
   assert.ok(page.findLast(e => e.textContent === '$2.00 estimated API cost'));
   assert.deepEqual(page.requests.map(r => r.url), ['/teamclaude/logs?after=0']);
+});
+
+// ── The sign-in popup ────────────────────────────────────────────────────────
+
+test('the popup works from the three built-in sign-ins until it has a usable provider list', () => {
+  const none = providerCatalog(null);
+  assert.equal(none.full, false);
+  assert.deepEqual(none.providers.map(p => p.id), ['claude', 'codex', 'grok']);
+  assert.deepEqual(none.providers.map(p => p.kinds), [['signin'], ['signin'], ['signin']], 'and nothing but a sign-in for each');
+  assert.deepEqual([none.agents, none.customBackendId, none.customCommands, none.acpLocal], [[], null, false, false]);
+  assert.deepEqual(builtinProviders().map(p => p.signin), ['claude', 'codex', 'grok']);
+  // A reply that is not the list is not half-trusted.
+  for (const bad of [{ ok: false, providers: [] }, { ok: true }, { ok: true, providers: 'x' }, 'nope']) {
+    assert.equal(providerCatalog(bad).full, false);
+    assert.equal(providerCatalog(bad).providers.length, 3);
+  }
+  const full = providerCatalog(providersReply({ customCommands: true, agents: [{ id: 'a1' }, null, { name: 'no id' }] }));
+  assert.equal(full.full, true);
+  assert.equal(full.providers.length, PROVIDER_LIST.providers.length);
+  assert.equal(full.customBackendId, 'custom');
+  assert.deepEqual([full.customCommands, full.acpLocal], [true, true]);
+  assert.deepEqual(full.agents, [{ id: 'a1' }], 'an agent with no id cannot be acted on, so it is dropped');
+  // Only `true` allows: a truthy string from an odd reply does not.
+  assert.equal(providerCatalog(providersReply({ acpLocal: 'yes', customCommands: 1 })).acpLocal, false);
+  assert.equal(providerCatalog(providersReply({ acpLocal: 'yes', customCommands: 1 })).customCommands, false);
+  assert.deepEqual(providerCatalog({ ok: true, providers: [{ id: 'x' }, { name: 'y' }, null, { id: 'z', name: 'Z' }] }).providers, [{ id: 'z', name: 'Z' }]);
+});
+
+test('a provider list that could not be read says why, and that the three sign-ins still work', () => {
+  assert.equal(providerCatalogNotice(200, providersReply()), null);
+  assert.match(providerCatalogNotice(404, null), /older version, so only Claude, Codex and Grok/);
+  assert.match(providerCatalogNotice(501, { ok: false, error: 'x' }), /older version/);
+  assert.equal(providerCatalogNotice(500, { ok: false, error: 'the list broke' }), 'The full provider list could not be read (the list broke). Claude, Codex and Grok still work.');
+  assert.equal(providerCatalogNotice(502, null), 'The full provider list could not be read (status 502). Claude, Codex and Grok still work.');
+  assert.equal(providerCatalogNotice(0, null), 'The full provider list could not be read (the proxy did not answer). Claude, Codex and Grok still work.');
+  assert.match(providerCatalogNotice(200, { ok: true }), /could not be read/, 'a 200 without a list is not a list');
+  assert.deepEqual(providersRequest('tc-owner'), { url: '/teamclaude/providers', init: { method: 'GET', headers: { 'x-api-key': 'tc-owner' } } });
+  assert.equal(providersRequest(null).init.headers['x-api-key'], '');
+});
+
+test('the tiles are the seven easy-access providers, and the search finds the rest by name, id or alias', () => {
+  const catalog = providerCatalog(providersReply());
+  assert.deepEqual(providerTiles(catalog).map(p => p.name), ['Claude', 'Codex', 'Grok', 'OpenCode', 'Antigravity', 'Muse Code', 'Pi']);
+  const names = q => providerSearch(catalog.providers, q).map(p => p.name);
+  assert.deepEqual(names('deep'), ['DeepSeek']);
+  assert.deepEqual(names('GLM'), ['Z.ai (GLM)'], 'by alias, whatever the case');
+  assert.deepEqual(names('meta code'), ['Muse Code'], 'the name the owner knows it by');
+  assert.deepEqual(names('openpi'), ['Pi']);
+  assert.deepEqual(names('chatgpt'), ['Codex']);
+  assert.deepEqual(names('this machine'), ['LM Studio (this machine)', 'Ollama (this machine)']);
+  assert.deepEqual(names('kimi api'), ['Moonshot (Kimi API)'], 'every word has to be there');
+  assert.deepEqual(names('no such thing'), []);
+  // A name that starts with the search comes before one that only holds it.
+  assert.deepEqual(names('k').slice(0, 3), ['Kilo Code', 'Kimi Code', 'Kiro']);
+  assert.ok(names('k').indexOf('DeepSeek') > 2);
+  const all = names('');
+  assert.equal(all.length, catalog.providers.length);
+  assert.deepEqual(all, all.slice().sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())), 'an empty search lists everything by name');
+  assert.deepEqual(catalog.providers.map(p => p.id), PROVIDER_LIST.providers.map(p => p.id), 'and leaves the list itself in its own order');
+
+  const kind = id => providerKindText(catalog.providers.find(p => p.id === id));
+  assert.equal(kind('claude'), 'Sign in · Coding agent');
+  assert.equal(kind('deepseek'), 'API key');
+  assert.equal(kind('zai'), 'API key · Coding agent');
+  assert.equal(kind('amp'), 'Coding agent');
+  assert.equal(kind('groq'), 'Not available');
+  assert.equal(providerKindText(null), 'Not available');
+});
+
+test('an API-key account is sent trimmed, and what comes back never repeats the key', () => {
+  const r = backendKeyRequest({ provider: 'deepseek', key: '  sk-demo-1 \n', name: '  spare ' }, 'tc-owner');
+  assert.equal(r.url, '/teamclaude/providers/backend');
+  assert.equal(r.init.method, 'POST');
+  assert.deepEqual(r.init.headers, { 'x-api-key': 'tc-owner', 'content-type': 'application/json' });
+  assert.deepEqual(JSON.parse(r.init.body), { provider: 'deepseek', key: 'sk-demo-1', name: 'spare' });
+  assert.deepEqual(JSON.parse(backendKeyRequest({ provider: 'ollama', key: '', name: '' }, null).init.body), { provider: 'ollama', key: '' });
+  // An address makes it a typed backend, which also says how the key is sent.
+  assert.deepEqual(JSON.parse(backendKeyRequest({ provider: 'custom', key: 'sk-demo-2', upstream: ' https://api.example.com ', auth: 'x-api-key' }, null).init.body),
+    { provider: 'custom', key: 'sk-demo-2', upstream: 'https://api.example.com', auth: 'x-api-key' });
+  assert.equal(JSON.parse(backendKeyRequest({ provider: 'custom', key: 'k', upstream: 'https://api.example.com', auth: 'something else' }, null).init.body).auth, 'bearer');
+
+  const ok = backendKeyOutcome(200, { ok: true, added: true, account: { name: 'spare', provider: 'deepseek', upstream: 'https://api.deepseek.com/anthropic', auth: 'bearer' } });
+  assert.deepEqual(ok, { kind: 'ok', text: 'Added spare. It is on the Accounts page now.' });
+  assert.deepEqual(backendKeyOutcome(400, { ok: false, error: 'that name is taken' }), { kind: 'error', text: 'The account was not added: that name is taken' });
+  assert.deepEqual(backendKeyOutcome(502, null), { kind: 'error', text: 'The account was not added (status 502)' });
+  assert.equal(backendKeyOutcome(200, { ok: true }).kind, 'error', 'a 200 that names no account is not a success');
+});
+
+test('the confirmation step shows the command the proxy answered with, and what to know about it', () => {
+  const r = acpRequest('confirm', { token: 'tok-1' }, 'tc-owner');
+  assert.equal(r.url, '/teamclaude/acp/confirm');
+  assert.deepEqual(r.init.headers, { 'x-api-key': 'tc-owner', 'content-type': 'application/json' });
+  assert.deepEqual(JSON.parse(r.init.body), { token: 'tok-1' });
+  assert.equal(acpFailText('The agent was not added', 403, { ok: false, error: 'this confirmation has expired' }), 'The agent was not added: this confirmation has expired');
+  assert.equal(acpFailText('The check did not start', 500, null), 'The check did not start (status 500)');
+
+  const prepared = { ok: true, token: 'tok-1', expiresInSeconds: 600, name: 'OpenCode', command: ['opencode', 'acp'], commandText: 'opencode acp', envNames: [], custom: false, program: '/usr/local/bin/opencode', install: null, downloads: false };
+  assert.deepEqual(acpPrepareView(prepared), {
+    token: 'tok-1', name: 'OpenCode', commandText: 'opencode acp', variables: null, found: true,
+    program: 'Found on this machine: /usr/local/bin/opencode', install: null, warnings: [], expires: 'This confirmation works for 10 minutes.',
+  });
+  const typed = acpPrepareView({ ...prepared, custom: true, downloads: true, program: null, install: 'npm install -g my-agent', envNames: ['MY_TOKEN', 'OTHER'], expiresInSeconds: 45, commandText: '', command: ['npx', 'my-agent'] });
+  assert.equal(typed.commandText, 'npx my-agent', 'the words themselves when no text came with them');
+  assert.equal(typed.variables, 'MY_TOKEN, OTHER', 'names only: the values are not in the reply');
+  assert.equal(typed.found, false);
+  assert.match(typed.program, /^"npx" is not installed on this machine\./);
+  assert.equal(typed.install, 'npm install -g my-agent');
+  assert.equal(typed.warnings.length, 2);
+  assert.match(typed.warnings[0], /You typed this command yourself/);
+  assert.match(typed.warnings[1], /downloads a package from the internet/);
+  assert.equal(typed.expires, 'This confirmation works for 1 minute.');
+  // Nothing to confirm without a token and a command.
+  for (const bad of [null, { ok: false, error: 'no' }, { ...prepared, token: undefined }, { ...prepared, command: [] }, { ...prepared, command: 'opencode acp' }]) {
+    assert.equal(acpPrepareView(bad), null);
+  }
+});
+
+test('a coding agent row says what its last check found and which sign-ins can be started from here', () => {
+  const agent = { id: 'a1', name: 'OpenCode', commandText: 'opencode acp', envNames: [], catalogId: 'opencode', custom: false, blocked: false, program: '/usr/local/bin/opencode', install: null, downloads: false, running: null, last: null };
+  const fresh = agentRowView(agent);
+  assert.deepEqual([fresh.id, fresh.name, fresh.commandText, fresh.source], ['a1', 'OpenCode', 'opencode acp', 'From the provider list']);
+  assert.deepEqual(fresh.status, { kind: '', text: 'Not checked yet. Press Check to start it and see whether it is signed in.' });
+  assert.deepEqual([fresh.missing, fresh.blocked, fresh.downloads, fresh.running, fresh.variables, fresh.version], [null, null, null, null, null, '']);
+  assert.deepEqual(fresh.methods, []);
+
+  assert.deepEqual(agentRowView({ ...agent, running: 'r1' }).status, { kind: '', text: 'Running a check…' });
+  assert.equal(agentRowView({ ...agent, running: 'r1' }).running, 'r1');
+  const last = {
+    at: 1, action: 'check', ok: true, failure: null, message: 'not signed in', agent: { name: 'opencode', title: 'OpenCode', version: '1.2.3' },
+    authMethods: [{ id: 'oauth', name: 'Browser login', description: 'Opens a browser', type: 'agent' }, { id: 'term', name: 'opencode auth login', type: 'terminal' }, { name: 'no id' }],
+    signedIn: false, authenticated: false,
+  };
+  const out = agentRowView({ ...agent, last });
+  assert.deepEqual(out.status, { kind: 'warn', text: 'Not signed in.' });
+  assert.equal(out.version, 'OpenCode 1.2.3');
+  assert.deepEqual(out.methods, [
+    { id: 'oauth', name: 'Browser login', description: 'Opens a browser', terminal: false },
+    { id: 'term', name: 'opencode auth login', description: '', terminal: true },
+  ]);
+  const signedIn = agentRowView({ ...agent, last: { ...last, message: 'Signed in.', signedIn: true, authenticated: true } });
+  assert.deepEqual(signedIn.status, { kind: 'ok', text: 'Signed in.' });
+  assert.deepEqual(signedIn.methods, [], 'nothing to sign in to once it is signed in');
+  const failed = agentRowView({ ...agent, last: { ...last, ok: false, failure: 'spawn', message: 'the program could not be started' } });
+  assert.deepEqual(failed.status, { kind: 'error', text: 'The program could not be started.' });
+  assert.deepEqual(failed.methods, []);
+  assert.equal(agentRowView({ ...agent, last: { ok: false } }).status.text, 'The check did not finish.');
+
+  const typed = agentRowView({ ...agent, name: '', custom: true, blocked: true, program: null, install: 'npm install -g my-agent', downloads: true, envNames: ['MY_TOKEN'] });
+  assert.equal(typed.name, 'opencode acp', 'an agent with no name goes by its command');
+  assert.equal(typed.source, 'Typed command');
+  assert.equal(typed.variables, 'MY_TOKEN');
+  assert.equal(typed.missing, 'Its program is not installed on the machine the proxy runs on. Install it with: npm install -g my-agent');
+  assert.match(typed.blocked, /run "teamclaude acp custom on" on the machine the proxy runs on\.$/);
+  assert.equal(typed.downloads, 'Downloads a package from the internet each time it starts.');
+});
+
+test('a command is drawn so it can be read: a package with its version is not taken for a login', () => {
+  // What the page's own mask does to it, which is why the popup has its own.
+  assert.notEqual(displayText('npm install -g pi-acp@0.0.36'), 'npm install -g pi-acp@0.0.36');
+  for (const plain of ['npm install -g pi-acp@0.0.36', 'npx -y @scope/pkg@1.2.3 --acp', 'npx pkg@latest', 'run pkg@1.2.3-beta.1 now', 'opencode acp', 'teamclaude acp add --name "My agent" -- my-agent --acp']) {
+    assert.equal(commandDisplay(plain), plain);
+  }
+  // Everything else the page hides stays hidden in a command too.
+  assert.equal(commandDisplay('my-agent --user demo-a@example.com'), displayText('my-agent --user demo-a@example.com'));
+  assert.ok(!commandDisplay('my-agent --user demo-a@example.com').includes('demo-a@example.com'));
+  assert.ok(!commandDisplay('someone@1password.example').includes('someone@'), 'an address whose host starts with a digit is still an address');
+  assert.equal(commandDisplay('x --header Authorization=abc pkg@2'), 'x --header [redacted] pkg@2');
+  assert.ok(!commandDisplay('my-agent sk-demo-1 pkg@1.0.0').includes('sk-demo-1'));
+  assert.equal(commandDisplay(null), '');
+  // Every command the provider list can show comes out as it was written.
+  for (const p of PROVIDER_LIST.providers) {
+    if (!p.acp) continue;
+    for (const shown of [p.acp.commandText, p.acp.install, p.acp.login]) if (shown) assert.equal(commandDisplay(shown), shown, p.id);
+  }
+});
+
+test('the popup sets its own margin, so the page-wide margin reset cannot park it in a corner', () => {
+  const html = renderDashboardHtml();
+  // The reset this guards against. If it ever goes, this test can go with it.
+  assert.match(html, /\*\s*\{[^}]*margin:\s*0;/);
+  const rule = /\n\s*\.adlg\s*\{([^}]*)\}/.exec(html);
+  assert.ok(rule, 'the popup has a base rule');
+  // A browser centres a modal dialog through its auto margins.
+  assert.match(rule[1], /(^|;)\s*margin:\s*auto;/);
+});
+
+// Record what the page does to the popup's <dialog>: the stub absorbs both
+// calls, and a popup that was drawn but never opened is not a popup.
+const watchDialog = (page) => {
+  const seen = { shown: 0, closed: 0 };
+  const dlg = page.byId('addDlg');
+  dlg.showModal = () => { seen.shown++; };
+  dlg.close = () => { seen.closed++; };
+  return seen;
+};
+// Press the newest control with this label: a redraw builds the popup's
+// controls again, and the old ones belong to a view that is gone. Returns
+// what the press drew.
+const press = (page, label) => {
+  const b = popupButton(page, label);
+  assert.ok(b, `no clickable element labelled ${label}`);
+  const from = page.built.length;
+  b.fire('click');
+  return page.built.slice(from);
+};
+const texts = els => els.map(e => e.textContent);
+// The popup's own inputs, newest last.
+const field = (page, type, back = 1) => page.built.filter(e => e.type === type).at(-back);
+const keyOf = (key) => ({ key, prevented: false, preventDefault() { this.prevented = true; } });
+const popupTitle = page => page.byId('addDlgTitle').textContent;
+const searchFor = (page, text) => {
+  const find = page.findLast(e => e.id === 'addFind');
+  find.value = text;
+  const from = page.built.length;
+  find.fire('input');
+  return page.built.slice(from).filter(e => String(e.className).startsWith('popt'));
+};
+// Search for a provider and pick the first hit with Enter.
+const pickBySearch = (page, text) => {
+  searchFor(page, text);
+  page.findLast(e => e.id === 'addFind').fire('keydown', keyOf('Enter'));
+};
+const DEMO_AGENT = {
+  id: 'a1', name: 'OpenCode', command: ['opencode', 'acp'], commandText: 'opencode acp', envNames: [], catalogId: 'opencode', custom: false,
+  blocked: false, addedAt: 1, program: '/usr/local/bin/opencode', install: null, downloads: false, running: null, last: null,
+};
+const PREPARED = {
+  ok: true, token: 'tok-1', expiresInSeconds: 600, name: 'OpenCode', command: ['opencode', 'acp'], commandText: 'opencode acp',
+  envNames: [], custom: false, program: '/usr/local/bin/opencode', install: null, downloads: false,
+};
+const popupPage = async (boot = {}) => {
+  const page = bootPage({ autoAnswer: EMPTY_LOG_FOR_SIGN_IN, ...boot });
+  await page.answer(200, { accounts: [] });
+  return page;
+};
+
+test('Sign in opens the popup with the three sign-ins at once, and the rest when the list has been read', async () => {
+  const page = await popupPage({ storedKey: 'tc-owner' });
+  const dlg = watchDialog(page);
+  page.click('Sign in');
+  assert.deepEqual(dlg, { shown: 1, closed: 0 }, 'opened as a modal dialog');
+  assert.equal(popupTitle(page), 'Sign in');
+  assert.equal(page.focused.at(-1).el, page.byId('addDlgTitle'), 'focus moves into the popup');
+  assert.equal(page.byId('addDlgBack').style.display, 'none', 'nothing to go back to yet');
+  assert.deepEqual(texts(page.built.filter(e => e.className === 'ptile')), ['Claude', 'Codex', 'Grok'], 'drawn before any reply');
+  assert.equal(page.labelled('Add an agent by its command'), 0);
+  assert.equal(page.requests.length, 1, 'one read, made when the popup opens');
+  assert.equal(page.requests[0].url, '/teamclaude/providers');
+  assert.deepEqual(page.requests[0].init, { method: 'GET', headers: { 'x-api-key': 'tc-owner' } });
+
+  const from = page.built.length;
+  await page.answerTo('/teamclaude/providers', 200, providersReply());
+  assert.deepEqual(texts(page.built.slice(from).filter(e => e.className === 'ptile')), ['Claude', 'Codex', 'Grok', 'OpenCode', 'Antigravity', 'Muse Code', 'Pi']);
+  for (const more of ['Add a backend by its address', 'Add an agent by its command', 'See your coding agents']) assert.equal(page.labelled(more), 1, more);
+  assert.equal(page.findLast(e => e.className === 'adst warn').style.display, 'none', 'no notice when the list was read');
+  assert.deepEqual(page.requests, [], 'and nothing more is asked');
+  assert.equal(dlg.shown, 1, 'the reply does not open it again');
+});
+
+test('a proxy too old to have a provider list still offers the three sign-ins, and says why that is all', async () => {
+  const page = await popupPage();
+  page.click('Sign in');
+  const from = page.built.length;
+  await page.answerTo('/teamclaude/providers', 404, { error: 'not found' });
+  assert.deepEqual(texts(page.built.slice(from).filter(e => e.className === 'ptile')), ['Claude', 'Codex', 'Grok']);
+  const notice = page.findLast(e => e.className === 'adst warn');
+  assert.match(notice.textContent, /older version, so only Claude, Codex and Grok are offered here/);
+  assert.equal(notice.style.display, '');
+  for (const more of ['Add a backend by its address', 'Add an agent by its command', 'See your coding agents']) assert.equal(page.labelled(more), 0, more);
+  // The sign-in itself still works from there.
+  pickTile(page, 'Grok');
+  page.click('Sign in to Grok');
+  assert.deepEqual(JSON.parse(page.requests[0].init.body), { provider: 'grok' });
+});
+
+test('a provider opened before the list arrived gains what the list adds for it', async () => {
+  const page = await popupPage();
+  page.click('Sign in');
+  pickTile(page, 'Codex');
+  assert.equal(popupTitle(page), 'Codex');
+  assert.equal(page.byId('addDlgBack').style.display, '', 'Back is offered off the first view');
+  assert.ok(page.findLast(e => e.textContent === 'Reading what else this proxy can add…'));
+  assert.equal(popupButton(page, 'Add this agent'), undefined);
+  await page.answerTo('/teamclaude/providers', 200, providersReply());
+  assert.equal(popupTitle(page), 'Codex', 'the view stays where the owner put it');
+  assert.ok(popupButton(page, 'Add this agent'), 'and now offers the Codex agent too');
+  assert.ok(page.findLast(e => e.className === 'adcmd' && e.textContent === 'codex-acp'));
+  page.byId('addDlgBack').fire('click');
+  assert.equal(popupTitle(page), 'Sign in');
+});
+
+test('the search list is worked from the keyboard: arrows move, Enter picks, Escape closes the list before the popup', async () => {
+  const page = await popupPage();
+  await openPopup(page);
+  const list = () => page.findLast(e => e.id === 'addList');
+  const find = () => page.findLast(e => e.id === 'addFind');
+  assert.equal(list().style.display, 'none', 'closed until it is asked for');
+  assert.deepEqual(texts(searchFor(page, 'deep')), ['DeepSeek']);
+  assert.equal(list().style.display, '');
+  assert.equal(page.findLast(e => e.className === 'sr').textContent, '1 result', 'a screen reader hears how many');
+  assert.deepEqual(texts(searchFor(page, 'no such thing')), []);
+  assert.equal(list().style.display, 'none');
+  assert.equal(page.findLast(e => e.className === 'pnone').style.display, '', 'and says so when nothing matches');
+  assert.equal(page.findLast(e => e.className === 'sr').textContent, '0 results');
+
+  assert.deepEqual(texts(searchFor(page, 'k')).slice(0, 3), ['Kilo Code', 'Kimi Code', 'Kiro']);
+  const on = () => page.built.filter(e => e.className === 'popt on').at(-1);
+  let from = page.built.length;
+  const down = keyOf('ArrowDown');
+  find().fire('keydown', down);
+  assert.equal(down.prevented, true, 'the arrow moves the list, not the text cursor');
+  assert.equal(on().textContent, 'Kilo Code');
+  assert.equal(on().id, 'addOpt-0');
+  assert.equal(page.built.slice(from).filter(e => e.className === 'popt on').length, 1, 'one option is the active one');
+  find().fire('keydown', keyOf('ArrowDown'));
+  assert.equal(on().textContent, 'Kimi Code');
+  find().fire('keydown', keyOf('ArrowUp'));
+  assert.equal(on().textContent, 'Kilo Code');
+  find().fire('keydown', keyOf('ArrowUp'));
+  const last = providerSearch(PROVIDER_LIST.providers, 'k').at(-1).name;
+  assert.equal(on().textContent, last, 'up from the first wraps to the last');
+  find().fire('keydown', keyOf('Home'));
+  assert.equal(on().textContent, 'Kilo Code');
+  find().fire('keydown', keyOf('End'));
+  assert.equal(on().textContent, last);
+  find().fire('keydown', keyOf('ArrowDown'));
+  find().fire('keydown', keyOf('ArrowDown'));
+  const enter = keyOf('Enter');
+  find().fire('keydown', enter);
+  assert.equal(enter.prevented, true);
+  assert.equal(popupTitle(page), 'Kimi Code', 'Enter opens the active option');
+  assert.equal(page.focused.at(-1).el, page.byId('addDlgTitle'));
+
+  // Back on the chooser, Escape closes an open list and leaves the popup.
+  page.byId('addDlgBack').fire('click');
+  assert.equal(list().style.display, 'none');
+  from = page.built.length;
+  press(page, 'Show all');
+  assert.equal(list().style.display, '');
+  assert.equal(page.findLast(e => e.textContent === 'Hide list' && e.listens('click')), popupButton(page, 'Hide list'));
+  const esc = keyOf('Escape');
+  find().fire('keydown', esc);
+  assert.equal(esc.prevented, true);
+  assert.equal(list().style.display, 'none');
+  // The browser's own Escape handling reaches the dialog as `cancel`.
+  const cancel = keyOf('Escape');
+  page.byId('addDlg').fire('cancel', cancel);
+  assert.equal(cancel.prevented, true, 'the same key press does not also close the popup');
+  find().fire('keyup');
+  const next = keyOf('Escape');
+  page.byId('addDlg').fire('cancel', next);
+  assert.equal(next.prevented, false, 'the next one does');
+  // A list still open when the dialog hears Escape is closed instead of it.
+  press(page, 'Show all');
+  const open = keyOf('Escape');
+  page.byId('addDlg').fire('cancel', open);
+  assert.equal(open.prevented, true);
+  assert.equal(list().style.display, 'none');
+  assert.deepEqual(page.requests, [], 'none of this asks the proxy anything');
+});
+
+test('a clicked option in the search list opens that provider', async () => {
+  const page = await popupPage();
+  await openPopup(page);
+  const [option] = searchFor(page, 'openrouter');
+  option.fire('click');
+  assert.equal(popupTitle(page), 'OpenRouter');
+  const link = page.findLast(e => e.textContent === 'Get a key');
+  assert.equal(link.href, 'https://openrouter.ai/settings/keys');
+  assert.equal(link.target, '_blank');
+  assert.equal(link.rel, 'noopener noreferrer');
+  assert.equal(page.findLast(e => e.textContent === 'Open its website').href, 'https://openrouter.ai');
+});
+
+test('a provider list that names a link that is not https gets no link', async () => {
+  const page = await popupPage();
+  const body = providersReply();
+  const deepseek = body.providers.find(p => p.id === 'deepseek');
+  deepseek.home = 'javascript:alert(1)';
+  deepseek.backend.keyUrl = 'http://example.com/keys';
+  await openPopup(page, { body });
+  const from = page.built.length;
+  pickBySearch(page, 'deepseek');
+  assert.equal(popupTitle(page), 'DeepSeek');
+  const drawn = texts(page.built.slice(from));
+  assert.ok(!drawn.includes('Get a key'));
+  assert.ok(!drawn.includes('Open its website'));
+  assert.ok(drawn.includes('Add account'), 'the form itself is still there');
+});
+
+test('an API key is added from the popup, which closes and reports it on the Accounts page', async () => {
+  const page = await popupPage({ storedKey: 'tc-owner' });
+  const dlg = watchDialog(page);
+  await openPopup(page);
+  pickBySearch(page, 'deepseek');
+  assert.equal(popupTitle(page), 'DeepSeek');
+  assert.ok(page.findLast(e => e.textContent === 'Requests for this account go to https://api.deepseek.com/anthropic. The key is sent there and nowhere else.'));
+  const key = field(page, 'password');
+  const name = field(page, 'text');
+
+  press(page, 'Add account');
+  assert.equal(popupMsg(page), 'Enter the API key first.');
+  assert.equal(page.byId('addDlgMsg').className, 'admsg error');
+  assert.equal(page.focused.at(-1).el, key, 'and puts the cursor in the field');
+  assert.deepEqual(page.requests, [], 'nothing is sent without a key');
+
+  key.value = '  sk-demo-1  ';
+  name.value = 'spare';
+  press(page, 'Add account');
+  assert.equal(page.requests.length, 1);
+  assert.equal(page.requests[0].url, '/teamclaude/providers/backend');
+  assert.equal(page.requests[0].init.headers['x-api-key'], 'tc-owner');
+  assert.deepEqual(JSON.parse(page.requests[0].init.body), { provider: 'deepseek', key: 'sk-demo-1', name: 'spare' });
+  assert.equal(popupMsg(page), 'Adding the account…');
+  assert.equal(popupButton(page, 'Add account').disabled, true);
+  press(page, 'Add account');
+  assert.equal(page.requests.length, 1, 'a second press while it is being added sends nothing');
+
+  await page.answer(400, { ok: false, error: 'that name is taken' });
+  assert.equal(popupMsg(page), 'The account was not added: that name is taken');
+  assert.equal(dlg.closed, 0, 'a refusal keeps the popup, and what was typed');
+  assert.equal(key.value, '  sk-demo-1  ');
+  assert.equal(popupButton(page, 'Add account').disabled, false);
+  assert.equal(page.byId('note').textContent, '');
+
+  // Enter in a field sends the form too.
+  name.value = 'second';
+  const enter = keyOf('Enter');
+  name.fire('keydown', enter);
+  assert.equal(enter.prevented, true);
+  assert.deepEqual(JSON.parse(page.requests[0].init.body), { provider: 'deepseek', key: 'sk-demo-1', name: 'second' });
+  await page.answer(200, { ok: true, added: true, account: { name: 'second', provider: 'deepseek', upstream: 'https://api.deepseek.com/anthropic', auth: 'bearer' } });
+  assert.equal(dlg.closed, 1);
+  assert.equal(key.value, '', 'the key does not stay in the page');
+  assert.match(page.byId('note').textContent, / · Added second\. It is on the Accounts page now\.$/);
+  assert.equal(page.byId('note').className, 'ok');
+  assert.deepEqual(page.requests.map(r => r.url), ['/teamclaude/status'], 'and the cards are read again');
+  assert.ok(!page.built.some(e => String(e.textContent).includes('sk-demo-1')), 'the key is never drawn');
+});
+
+test('a local backend that needs no key is added with an empty one', async () => {
+  const page = await popupPage();
+  await openPopup(page);
+  pickBySearch(page, 'ollama');
+  assert.equal(popupTitle(page), 'Ollama (this machine)');
+  assert.ok(page.findLast(e => e.textContent === 'API key (leave empty if it needs none)'));
+  press(page, 'Add account');
+  assert.deepEqual(JSON.parse(page.requests[0].init.body), { provider: 'ollama', key: '' });
+});
+
+test('a backend is added by its address, with how the key is sent', async () => {
+  const page = await popupPage();
+  await openPopup(page);
+  const drawn = press(page, 'Add a backend by its address');
+  assert.equal(popupTitle(page), 'Add a backend by its address');
+  const upstream = field(page, 'text', 2);
+  const key = field(page, 'password');
+  const choices = drawn.filter(e => e.value === 'bearer' || e.value === 'x-api-key');
+  assert.deepEqual(choices.map(e => e.value), ['bearer', 'x-api-key']);
+  // Read through the same mask every label is drawn through: a label that
+  // names a header must not come out as a hidden secret.
+  assert.deepEqual(texts(choices), ['In the Authorization header (most services)', 'In an x-api-key header']);
+  const select = drawn[drawn.findIndex(e => e.textContent === 'How the key is sent') + 1];
+  assert.notEqual(select, choices[0]);
+
+  press(page, 'Add account');
+  assert.equal(popupMsg(page), 'Enter the address first.');
+  assert.equal(page.focused.at(-1).el, upstream);
+  upstream.value = ' https://api.example.com ';
+  press(page, 'Add account');
+  assert.equal(popupMsg(page), 'Enter the API key first.');
+  assert.equal(page.focused.at(-1).el, key);
+  assert.deepEqual(page.requests, []);
+
+  key.value = 'sk-demo-2';
+  select.value = 'x-api-key';
+  press(page, 'Add account');
+  assert.equal(page.requests[0].url, '/teamclaude/providers/backend');
+  assert.deepEqual(JSON.parse(page.requests[0].init.body), { provider: 'custom', key: 'sk-demo-2', upstream: 'https://api.example.com', auth: 'x-api-key' });
+  await page.answer(400, { ok: false, error: 'the address must be https' });
+  assert.equal(popupMsg(page), 'The account was not added: the address must be https');
+});
+
+test('an agent from the list is added in two steps: the proxy says what it would run, and only Yes saves it', async () => {
+  const page = await popupPage({ storedKey: 'tc-owner' });
+  await openPopup(page, { body: providersReply({ providers: (await providerList(['opencode'])).providers }) });
+  let from = page.built.length;
+  pickTile(page, 'OpenCode');
+  let drawn = texts(page.built.slice(from));
+  assert.ok(drawn.includes('opencode acp'), 'the command is shown before anything is asked');
+  assert.ok(drawn.includes('The program is installed on the proxy’s machine.'));
+  assert.ok(drawn.includes('opencode auth login'), 'with the command the owner runs to sign in');
+  assert.deepEqual(page.requests, []);
+
+  press(page, 'Add this agent');
+  assert.equal(page.requests[0].url, '/teamclaude/acp/prepare');
+  assert.equal(page.requests[0].init.headers['x-api-key'], 'tc-owner');
+  assert.deepEqual(JSON.parse(page.requests[0].init.body), { catalogId: 'opencode' });
+  from = page.built.length;
+  await page.answer(200, PREPARED);
+  assert.equal(popupTitle(page), 'Add this agent?');
+  assert.equal(page.focused.at(-1).el, page.byId('addDlgTitle'));
+  drawn = page.built.slice(from);
+  assert.ok(drawn.some(e => e.className === 'adcmd' && e.textContent === 'opencode acp'), 'the exact command, as the proxy answered it');
+  assert.ok(texts(drawn).includes('Found on this machine: /usr/local/bin/opencode'));
+  assert.ok(texts(drawn).includes('This confirmation works for 10 minutes.'));
+  assert.deepEqual(page.requests, [], 'being shown the command saves nothing');
+
+  // Cancel goes back to the provider and still saves nothing.
+  press(page, 'Cancel');
+  assert.equal(popupTitle(page), 'OpenCode');
+  assert.deepEqual(page.requests, []);
+
+  press(page, 'Add this agent');
+  await page.answer(200, { ...PREPARED, token: 'tok-2' });
+  press(page, 'Yes, add this agent');
+  assert.equal(page.requests[0].url, '/teamclaude/acp/confirm');
+  assert.deepEqual(JSON.parse(page.requests[0].init.body), { token: 'tok-2' }, 'the token of the command that was shown');
+  press(page, 'Yes, add this agent');
+  assert.equal(page.requests.length, 1, 'a second press while it is being saved sends nothing');
+  await page.answer(403, { ok: false, error: 'this confirmation has expired' });
+  assert.equal(popupMsg(page), 'The agent was not added: this confirmation has expired');
+  assert.equal(popupTitle(page), 'Add this agent?', 'a refusal stays on the step');
+
+  press(page, 'Yes, add this agent');
+  from = page.built.length;
+  await page.answer(200, { ok: true, agent: DEMO_AGENT });
+  assert.equal(popupTitle(page), 'Coding agents');
+  assert.equal(popupMsg(page), 'Added OpenCode. Press Check to start it and see whether it is signed in.');
+  assert.equal(page.byId('addDlgMsg').className, 'admsg ok');
+  drawn = texts(page.built.slice(from));
+  assert.ok(drawn.includes('Not checked yet. Press Check to start it and see whether it is signed in.'));
+  assert.ok(drawn.includes('Check') && drawn.includes('Add another agent'));
+  assert.deepEqual(page.requests.map(r => r.url), ['/teamclaude/providers'], 'the list is read again; the agent itself is not started');
+
+  // The provider now says it is there instead of offering it twice.
+  await page.answer(200, providersReply({ agents: [DEMO_AGENT] }));
+  press(page, 'Add another agent');
+  from = page.built.length;
+  pickTile(page, 'OpenCode');
+  assert.ok(texts(page.built.slice(from)).includes('You have added this agent already.'));
+  assert.ok(!texts(page.built.slice(from)).includes('Add this agent'));
+});
+
+test('a command that could not be prepared is reported, and the popup stays where it was', async () => {
+  const page = await popupPage();
+  await openPopup(page);
+  pickTile(page, 'Pi');
+  const drawn = texts(page.built.filter(e => e.className === 'adcmd'));
+  assert.ok(drawn.includes('pi-acp') && drawn.includes('npm install -g pi-acp@0.0.36'), 'a missing program comes with how to install it');
+  press(page, 'Add this agent');
+  assert.equal(popupButton(page, 'Add this agent').disabled, true);
+  await page.answer(403, { ok: false, error: 'agents can only be added from this machine' });
+  assert.equal(popupMsg(page), 'The command could not be prepared: agents can only be added from this machine');
+  assert.equal(popupTitle(page), 'Pi');
+  assert.equal(popupButton(page, 'Add this agent').disabled, false);
+  // A 200 that carries no command to confirm is not shown as one.
+  press(page, 'Add this agent');
+  await page.answer(200, { ok: true, token: 'tok-1', command: [] });
+  assert.equal(popupTitle(page), 'Pi');
+  assert.match(popupMsg(page), /^The command could not be prepared/);
+});
+
+test('a typed command is offered only when the machine allows it, and says how to allow it', async () => {
+  const page = await popupPage();
+  await openPopup(page);
+  const drawn = press(page, 'Add an agent by its command');
+  assert.equal(popupTitle(page), 'Add an agent by its command');
+  assert.ok(texts(drawn).includes('Typed commands are turned off'));
+  assert.ok(drawn.some(e => e.className === 'adcmd' && e.textContent === 'teamclaude acp custom on'));
+  assert.ok(!texts(drawn).includes('Review command'));
+  assert.ok(!drawn.some(e => e.type === 'text'), 'no field to type a command into');
+  assert.deepEqual(page.requests, []);
+});
+
+test('a typed command is reviewed before it is saved, and the review shows what the proxy would run', async () => {
+  const page = await popupPage();
+  await openPopup(page, { body: providersReply({ customCommands: true }) });
+  press(page, 'Add an agent by its command');
+  const fields = () => ({ name: field(page, 'text', 2), command: field(page, 'text', 1), env: page.findLast(e => e.rows === 3) });
+  let f = fields();
+  press(page, 'Review command');
+  assert.equal(popupMsg(page), 'Enter the command first.');
+  assert.equal(page.focused.at(-1).el, f.command);
+  assert.deepEqual(page.requests, []);
+
+  f.name.value = ' My agent ';
+  f.command.value = 'my-agent --acp';
+  f.env.value = 'MY_TOKEN=demo-value';
+  press(page, 'Review command');
+  assert.equal(page.requests[0].url, '/teamclaude/acp/prepare');
+  assert.deepEqual(JSON.parse(page.requests[0].init.body), { commandLine: 'my-agent --acp', envLines: 'MY_TOKEN=demo-value', name: 'My agent' });
+  let from = page.built.length;
+  await page.answer(200, { ok: true, token: 'tok-3', expiresInSeconds: 600, name: 'My agent', command: ['my-agent', '--acp'], commandText: 'my-agent --acp', envNames: ['MY_TOKEN'], custom: true, program: null, install: null, downloads: false });
+  assert.equal(popupTitle(page), 'Add this agent?');
+  const drawn = texts(page.built.slice(from));
+  assert.ok(drawn.includes('my-agent --acp'));
+  assert.ok(drawn.includes('It is started with these variables set: MY_TOKEN'));
+  assert.ok(drawn.some(t => /^You typed this command yourself\. It runs on this machine as your user/.test(t)));
+  assert.ok(drawn.some(t => /^"my-agent" is not installed on this machine\./.test(t)));
+  assert.ok(!drawn.some(t => String(t).includes('demo-value')), 'a variable is shown by name, never by value');
+
+  // Back returns to the form with what was typed, to correct it.
+  page.byId('addDlgBack').fire('click');
+  assert.equal(popupTitle(page), 'Add an agent by its command');
+  f = fields();
+  assert.deepEqual([f.name.value, f.command.value, f.env.value], [' My agent ', 'my-agent --acp', 'MY_TOKEN=demo-value']);
+  assert.deepEqual(page.requests, [], 'and nothing was saved');
+  // Enter in the command field reviews it.
+  f.command.fire('keydown', keyOf('Enter'));
+  assert.equal(page.requests[0].url, '/teamclaude/acp/prepare');
+  await page.answer(403, { ok: false, error: 'typed commands are turned off' });
+  assert.equal(popupMsg(page), 'The command could not be prepared: typed commands are turned off');
+  assert.equal(popupTitle(page), 'Add an agent by its command');
+});
+
+test('a browser that is not on the proxy machine is shown agents but offered nothing that acts on them', async () => {
+  const page = await popupPage();
+  await openPopup(page, { body: providersReply({ acpLocal: false, customCommands: true, agents: [DEMO_AGENT] }) });
+  let from = page.built.length;
+  pickTile(page, 'Pi');
+  let drawn = texts(page.built.slice(from));
+  assert.ok(drawn.includes('Agents can only be added from a browser on the machine the proxy runs on. On that machine you can also run this in a terminal:'));
+  assert.ok(drawn.includes('teamclaude acp add pi'));
+  assert.ok(!drawn.includes('Add this agent'));
+
+  page.byId('addDlgBack').fire('click');
+  drawn = texts(press(page, 'Add an agent by its command'));
+  assert.ok(drawn.includes('teamclaude acp add --name "My agent" -- my-agent --acp'));
+  assert.ok(!drawn.includes('Review command'), 'allowed on the machine is still not allowed from elsewhere');
+
+  page.byId('addDlgBack').fire('click');
+  drawn = texts(press(page, 'See your coding agents'));
+  assert.ok(drawn.includes('Agents can be checked and changed only from a browser on the machine the proxy runs on.'));
+  assert.ok(drawn.includes('opencode acp'), 'the agent is listed');
+  for (const act of ['Check', 'Remove', 'Cancel check']) assert.ok(!drawn.includes(act), act);
+  assert.deepEqual(page.requests, []);
+});
+
+test('a linked instance adds an API key through the relay but is never asked to add, start or remove an agent', async () => {
+  const page = bootPage({ storedInstance: 'tunnel', autoAnswer: EMPTY_LOG_FOR_SIGN_IN });
+  await page.answer(200, { peers: [{ name: 'tunnel', url: 'http://127.0.0.1:9999', state: 'online' }] });
+  await page.answer(200, { accounts: [] });
+  // The linked machine answers as if the browser were its own: that is what a
+  // relayed request looks like to it, and the page must not act on it.
+  const body = providersReply({ acpLocal: true, customCommands: true, agents: [{ ...DEMO_AGENT, running: 'r1' }] });
+  await openPopup(page, { body, prefix: '/teamclaude/peers/tunnel' });
+  let from = page.built.length;
+  pickTile(page, 'Pi');
+  let drawn = texts(page.built.slice(from));
+  assert.ok(drawn.includes('You are looking at a linked machine. Agents are added and started on the machine they run on, so open the dashboard there.'));
+  assert.ok(!drawn.includes('Add this agent'));
+  assert.ok(!drawn.includes('teamclaude acp add pi'), 'a command for this machine would be the wrong machine');
+
+  page.byId('addDlgBack').fire('click');
+  drawn = texts(press(page, 'Add an agent by its command'));
+  assert.ok(!drawn.includes('Review command'));
+
+  page.byId('addDlgBack').fire('click');
+  drawn = texts(press(page, 'See your coding agents'));
+  assert.ok(drawn.includes('You are looking at a linked machine. Agents are checked and changed on the machine they run on, so this list is read-only here.'));
+  assert.ok(drawn.includes('Running a check…'));
+  for (const act of ['Check', 'Remove', 'Cancel check']) assert.ok(!drawn.includes(act), act);
+  assert.deepEqual(page.requests, [], 'a run on the linked machine is not followed from here either');
+
+  press(page, 'Add another agent');
+  pickBySearch(page, 'deepseek');
+  field(page, 'password').value = 'sk-demo-1';
+  press(page, 'Add account');
+  assert.deepEqual(page.requests.map(r => r.url), ['/teamclaude/peers/tunnel/providers/backend']);
+  assert.deepEqual(acpUrls(page), []);
+});
+
+test('Coding agents lists them: Check runs one, the result is read back, and a sign-in the agent offers can be started', async () => {
+  const page = await popupPage({ manualTimers: true });
+  page.runTimers();
+  const settled = page.requests.length;
+  await openPopup(page, { via: 'Coding agents', body: providersReply({ agents: [copyOf(DEMO_AGENT)] }) });
+  assert.equal(popupTitle(page), 'Coding agents');
+  assert.equal(page.byId('addDlgBack').style.display, 'none');
+  assert.ok(popupButton(page, 'Check'));
+
+  press(page, 'Check');
+  assert.deepEqual(acpUrls(page), ['/teamclaude/acp/run']);
+  const run = page.requests.find(r => r.url === '/teamclaude/acp/run');
+  assert.deepEqual(JSON.parse(run.init.body), { id: 'a1', action: 'check' });
+  let from = page.built.length;
+  await page.answerTo('/teamclaude/acp/run', 200, { ok: true, run: 'r1', agent: DEMO_AGENT, action: 'check' });
+  let drawn = texts(page.built.slice(from));
+  assert.ok(drawn.includes('Running a check…'));
+  assert.ok(drawn.includes('Cancel check') && !drawn.includes('Check'), 'a running check can be cancelled, not started twice');
+  assert.deepEqual(acpUrls(page), [], 'the run is asked about on a timer, not at once');
+
+  page.runTimers();
+  assert.deepEqual(acpUrls(page), ['/teamclaude/acp/status']);
+  assert.deepEqual(JSON.parse(page.requests.find(r => r.url === '/teamclaude/acp/status').init.body), { run: 'r1' });
+  await page.answerTo('/teamclaude/acp/status', 200, { ok: true, run: 'r1', state: 'running' });
+  assert.equal(page.requests.length, settled, 'still running: wait for the next tick, read nothing');
+  page.runTimers();
+  await page.answerTo('/teamclaude/acp/status', 200, { ok: true, run: 'r1', state: 'done' });
+  assert.ok(page.requests.some(r => r.url === '/teamclaude/providers'), 'a run that ended is read back with the list');
+
+  const last = {
+    at: 1, action: 'check', ok: true, failure: null, message: 'not signed in', agent: { name: 'opencode', title: 'OpenCode', version: '1.2.3' },
+    authMethods: [{ id: 'oauth', name: 'Browser login', description: 'Opens a browser', type: 'agent' }, { id: 'term', name: 'opencode auth login', description: '', type: 'terminal' }],
+    signedIn: false, authenticated: false,
+  };
+  from = page.built.length;
+  await page.answerTo('/teamclaude/providers', 200, providersReply({ agents: [{ ...DEMO_AGENT, last }] }));
+  drawn = texts(page.built.slice(from));
+  assert.ok(drawn.includes('Not signed in.'));
+  assert.ok(drawn.includes('It answers as OpenCode 1.2.3.'));
+  assert.ok(drawn.includes('To sign in, run this yourself in a terminal: opencode auth login'));
+  assert.ok(drawn.includes('Sign in: Browser login'));
+  assert.equal(popupButton(page, 'Sign in: opencode auth login'), undefined, 'a terminal sign-in is shown, never started from here');
+  page.runTimers();
+  assert.deepEqual(acpUrls(page), [], 'nothing is running, so nothing is asked');
+
+  press(page, 'Sign in: Browser login');
+  assert.deepEqual(JSON.parse(page.requests.find(r => r.url === '/teamclaude/acp/run').init.body), { id: 'a1', action: 'signin', methodId: 'oauth' });
+  await page.answerTo('/teamclaude/acp/run', 500, { ok: false, error: 'the agent did not start' });
+  assert.equal(popupMsg(page), 'The sign-in did not start: the agent did not start');
+  press(page, 'Check');
+  await page.answerTo('/teamclaude/acp/run', 403, { ok: false, error: 'not from this machine' });
+  assert.equal(popupMsg(page), 'The check did not start: not from this machine');
+});
+
+test('a running check can be cancelled, and closing the popup stops the asking', async () => {
+  const page = await popupPage({ manualTimers: true });
+  const dlg = watchDialog(page);
+  await openPopup(page, { via: 'Coding agents', body: providersReply({ agents: [{ ...DEMO_AGENT, running: 'r7' }] }) });
+  assert.ok(popupButton(page, 'Cancel check'), 'a run started earlier is still shown as running');
+  press(page, 'Cancel check');
+  assert.deepEqual(JSON.parse(page.requests.find(r => r.url === '/teamclaude/acp/cancel').init.body), { run: 'r7' });
+  await page.answerTo('/teamclaude/acp/cancel', 200, { ok: true, cancelled: true });
+  await page.answerTo('/teamclaude/providers', 200, providersReply({ agents: [{ ...DEMO_AGENT, running: 'r7' }] }));
+
+  page.byId('addDlgClose').fire('click');
+  assert.equal(dlg.closed, 1);
+  page.runTimers();
+  assert.deepEqual(acpUrls(page), [], 'a closed popup asks about no run');
+});
+
+test('Remove on a coding agent needs a second, separate press', async () => {
+  const page = await popupPage();
+  await openPopup(page, { via: 'Coding agents', body: providersReply({ agents: [copyOf(DEMO_AGENT)] }) });
+  const drawn = texts(press(page, 'Remove'));
+  assert.ok(drawn.includes('Confirm remove') && !drawn.includes('Remove'));
+  assert.equal(page.focused.at(-1).el, popupButton(page, 'Confirm remove'), 'the keyboard stays on the button it pressed');
+  assert.equal(popupButton(page, 'Confirm remove').className, 'btn rm danger');
+  assert.deepEqual(page.requests, [], 'the first press removes nothing');
+  press(page, 'Confirm remove');
+  assert.deepEqual(page.requests, [], 'nor does the second half of a double click');
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 1000;
+  try {
+    press(page, 'Confirm remove');
+    assert.equal(page.requests[0].url, '/teamclaude/acp/remove');
+    assert.deepEqual(JSON.parse(page.requests[0].init.body), { id: 'a1' });
+    await page.answer(409, { ok: false, error: 'it is running a check' });
+    assert.equal(popupMsg(page), 'The agent was not removed: it is running a check');
+
+    // A refused removal is asked for again from the start.
+    press(page, 'Remove');
+    assert.deepEqual(page.requests, []);
+    Date.now = () => realNow() + 2000;
+    press(page, 'Confirm remove');
+    const from = page.built.length;
+    await page.answer(200, { ok: true, removed: true });
+    assert.equal(popupMsg(page), 'Removed OpenCode.');
+    assert.ok(texts(page.built.slice(from)).includes('No coding agents yet.'));
+    assert.ok(texts(page.built.slice(from)).includes('Add an agent'));
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('the popup closes by its button, by Escape and by a click outside, and drops a reply that comes back to a closed one', async () => {
+  const page = await popupPage();
+  const dlg = watchDialog(page);
+  page.click('Sign in');
+  page.byId('addDlgClose').fire('click');
+  assert.equal(dlg.closed, 1);
+  let from = page.built.length;
+  await page.answerTo('/teamclaude/providers', 200, providersReply());
+  assert.deepEqual(page.built.slice(from), [], 'a list that arrives after the close draws nothing');
+
+  // Opened again, it reads again and starts on the chooser, not where it was.
+  await openPopup(page);
+  assert.equal(dlg.shown, 2);
+  pickBySearch(page, 'deepseek');
+  const key = field(page, 'password');
+  key.value = 'sk-demo-1';
+  press(page, 'Add account');
+  // Escape: the browser closes the dialog itself and says so with `close`.
+  page.byId('addDlg').fire('close');
+  assert.equal(dlg.closed, 1, 'the page does not close what the browser already closed');
+  const noteLine = page.byId('note');
+  from = page.built.length;
+  await page.answerTo('/teamclaude/providers/backend', 200, { ok: true, added: true, account: { name: 'late', provider: 'deepseek' } });
+  assert.equal(noteLine.textContent, '', 'an answer to a form that is gone is not reported as if it were on screen');
+  assert.deepEqual(page.built.slice(from), []);
+
+  page.click('Sign in');
+  assert.equal(dlg.shown, 3);
+  assert.equal(popupTitle(page), 'Sign in');
+  assert.equal(page.findLast(e => e.id === 'addFind').value, '', 'the search starts empty');
+  // A click inside the popup is not a click outside it.
+  page.byId('addDlg').fire('click', { target: page.byId('addDlgBody') });
+  assert.equal(dlg.closed, 1);
+  page.byId('addDlg').fire('click', { target: page.byId('addDlg') });
+  assert.equal(dlg.closed, 2);
+  page.byId('addDlgClose').fire('click');
+  assert.equal(dlg.closed, 2, 'closing a closed popup does nothing');
+});
+
+test('a key the proxy no longer accepts closes the popup and asks for the key again', async () => {
+  const page = await popupPage({ storedKey: 'tc-old' });
+  const dlg = watchDialog(page);
+  page.click('Sign in');
+  await page.answerTo('/teamclaude/providers', 401, { error: 'bad key' });
+  assert.equal(dlg.closed, 1);
+  assert.equal(page.store.has('teamclaude-dashboard-key'), false);
+  assert.equal(page.byId('keybox').style.display, 'block');
+});
+
+test('every way of closing the popup puts the keyboard back on the button that opened it', async () => {
+  const page = await popupPage();
+  watchDialog(page);
+  // A browser that had no focused button to return to leaves focus on the body.
+  const body = {};
+  page.document.body = body;
+  const opener = popupButton(page, 'Sign in');
+
+  await openPopup(page);
+  page.document.activeElement = body;
+  page.byId('addDlgClose').fire('click');
+  assert.equal(page.document.activeElement, opener, 'after the Close button');
+
+  await openPopup(page);
+  page.document.activeElement = body;
+  // Escape: the browser closes the dialog itself and says so with `close`.
+  page.byId('addDlg').fire('close');
+  assert.equal(page.document.activeElement, opener, 'after Escape');
+
+  await openPopup(page);
+  pickBySearch(page, 'deepseek');
+  field(page, 'password').value = 'sk-demo-1';
+  press(page, 'Add account');
+  page.document.activeElement = body;
+  await page.answerTo('/teamclaude/providers/backend', 200, { ok: true, added: true, account: { name: 'demo', provider: 'deepseek' } });
+  assert.equal(page.document.activeElement, opener, 'after an account was added');
+
+  // Focus the browser did hand back, or that the owner moved, is left alone.
+  await openPopup(page);
+  const elsewhere = page.byId('note');
+  page.document.activeElement = elsewhere;
+  page.byId('addDlgClose').fire('click');
+  assert.equal(page.document.activeElement, elsewhere);
+});
+
+test('a popup left open is closed when the page learns it is signed in with a client key', async () => {
+  const page = await popupPage();
+  const dlg = watchDialog(page);
+  await openPopup(page);
+  page.poll();
+  await page.answerTo('/teamclaude/status', 200, { caller: callerView('ci'), accounts: [] });
+  assert.equal(dlg.closed, 1);
+  assert.equal(page.byId('addBar').style.display, 'none');
+});
+
+test('a client key the proxy refuses the list to is told so, with the three sign-ins left as they were', async () => {
+  const page = await popupPage();
+  page.click('Sign in');
+  await page.answerTo('/teamclaude/providers', 403, { ok: false, error: 'a client key cannot sign accounts in' });
+  const notice = page.findLast(e => e.className === 'adst warn');
+  assert.equal(notice.textContent, 'The full provider list could not be read (a client key cannot sign accounts in). Claude, Codex and Grok still work.');
+  assert.equal(page.labelled('Add an agent by its command'), 0);
 });

@@ -5,7 +5,7 @@ import { createProxyServer, callerView } from '../src/server.js';
 import { WebSignIns } from '../src/web-login.js';
 import { RemovalRefused } from '../src/account-removal.js';
 
-// The dashboard's Sign in to Claude / Codex buttons and its Remove button call
+// The dashboard's Sign in popup (for Claude, Codex and Grok) and its Remove button call
 // POST /teamclaude/login/{start,code,status,cancel} and POST /teamclaude/remove.
 // The flow and the removal are hooks `teamclaude server` installs; what the
 // server owns is the contract between them and the page, and the gates: these

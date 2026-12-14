@@ -4749,6 +4749,252 @@ export function openRouterKeyRequest(key, proxyKey) {
   };
 }
 
+// ── The sign-in popup ────────────────────────────────────────────────────────
+// The Accounts page's Sign in button opens one popup for every kind of account
+// and coding agent. What it offers comes from GET /teamclaude/providers, read
+// only when the popup opens. These helpers turn that reply, and the replies to
+// its forms, into what the popup shows.
+
+/**
+ * The three sign-ins this page has always had. The popup offers them before
+ * the provider list has been read, and they are all there is on a proxy too
+ * old to have a list.
+ * @returns {any[]}
+ */
+export function builtinProviders() {
+  var one = function (/** @type {string} */ id, /** @type {string} */ name, /** @type {string} */ about, /** @type {string[]} */ aliases) {
+    return { id: id, name: name, about: about, tile: true, aliases: aliases, kinds: ['signin'], signin: id, backend: null, acp: null, unsupported: null, home: null };
+  };
+  return [
+    one('claude', 'Claude', 'Claude Pro or Max subscription. Pooled and rotated by this proxy.', ['anthropic', 'claude code']),
+    one('codex', 'Codex', 'ChatGPT subscription, for the Codex CLI. Pooled and rotated by this proxy.', ['chatgpt', 'openai']),
+    one('grok', 'Grok', 'Grok Build subscription. Pooled and rotated by this proxy.', ['xai']),
+  ];
+}
+
+/**
+ * The read of the provider list.
+ * @param {string|null} proxyKey
+ */
+export function providersRequest(proxyKey) {
+  return { url: '/teamclaude/providers', init: { method: 'GET', headers: { 'x-api-key': proxyKey || '' } } };
+}
+
+/**
+ * What the popup works from: the proxy's provider list, or the three built-in
+ * sign-ins when there is no usable reply. `full` says which.
+ * @param {any} reply  the body of GET /teamclaude/providers, or null
+ */
+export function providerCatalog(reply) {
+  var r = reply && reply.ok === true && Array.isArray(reply.providers) ? reply : null;
+  var usable = function (/** @type {any} */ p) { return !!p && typeof p.id === 'string' && !!p.id && typeof p.name === 'string' && !!p.name; };
+  return {
+    full: !!r,
+    providers: (r ? r.providers : builtinProviders()).filter(usable),
+    agents: r && Array.isArray(r.agents) ? r.agents.filter(function (/** @type {any} */ a) { return !!a && typeof a.id === 'string'; }) : [],
+    customBackendId: r && typeof r.customBackendId === 'string' ? r.customBackendId : null,
+    customCommands: !!r && r.customCommands === true,
+    acpLocal: !!r && r.acpLocal === true,
+  };
+}
+
+/**
+ * The line the popup shows when the provider list could not be read, or null
+ * when it was. The built-in sign-ins work either way, and the line says so.
+ * @param {number} status  the HTTP status, 0 when the proxy did not answer
+ * @param {any} json
+ * @returns {string|null}
+ */
+export function providerCatalogNotice(status, json) {
+  if (status === 200 && json && json.ok === true && Array.isArray(json.providers)) return null;
+  if (status === 404 || status === 501) return 'This proxy runs an older version, so only Claude, Codex and Grok are offered here. Update it to see every provider.';
+  var why = json && typeof json.error === 'string' && json.error ? json.error : status ? 'status ' + status : 'the proxy did not answer';
+  return 'The full provider list could not be read (' + why + '). Claude, Codex and Grok still work.';
+}
+
+/**
+ * The providers shown as tiles at the top of the popup, in list order.
+ * @param {{ providers: any[] }} catalog
+ */
+export function providerTiles(catalog) {
+  return catalog.providers.filter(function (p) { return p.tile === true; });
+}
+
+/**
+ * The providers a search finds: every word must be in the name, the id or an
+ * alias. Names that start with the search come first, then the rest by name.
+ * @param {any[]} providers
+ * @param {string} query
+ * @returns {any[]}
+ */
+export function providerSearch(providers, query) {
+  var q = String(query || '').toLowerCase().trim();
+  var words = q.split(' ').filter(function (w) { return !!w; });
+  var found = providers.filter(function (p) {
+    var hay = [p.id, p.name].concat(Array.isArray(p.aliases) ? p.aliases : []).join(' ').toLowerCase();
+    return words.every(function (w) { return hay.indexOf(w) >= 0; });
+  });
+  var first = function (/** @type {any} */ p) { return q && String(p.name).toLowerCase().indexOf(q) === 0 ? 0 : 1; };
+  return found.slice().sort(function (a, b) {
+    return first(a) - first(b) || String(a.name).toLowerCase().localeCompare(String(b.name).toLowerCase());
+  });
+}
+
+/**
+ * What a provider is, in a few words, for its row in the search list.
+ * @param {any} provider
+ */
+export function providerKindText(provider) {
+  var p = provider || {};
+  var kinds = Array.isArray(p.kinds) ? p.kinds : [];
+  var words = [];
+  if (kinds.indexOf('signin') >= 0) words.push('Sign in');
+  if (kinds.indexOf('backend') >= 0) words.push('API key');
+  if (kinds.indexOf('acp') >= 0) words.push('Coding agent');
+  return words.length ? words.join(' · ') : 'Not available';
+}
+
+/**
+ * The request that adds an API-key account. `upstream` set means a backend
+ * the owner typed the address of, which also says how the key is sent.
+ * @param {{ provider: string, key: string, name?: string, upstream?: string, auth?: string }} fields
+ * @param {string|null} proxyKey
+ */
+export function backendKeyRequest(fields, proxyKey) {
+  /** @type {Record<string, string>} */
+  var body = { provider: String(fields.provider || ''), key: String(fields.key || '').trim() };
+  var name = String(fields.name || '').trim();
+  if (name) body.name = name;
+  if (fields.upstream != null) {
+    body.upstream = String(fields.upstream).trim();
+    body.auth = fields.auth === 'x-api-key' ? 'x-api-key' : 'bearer';
+  }
+  return {
+    url: '/teamclaude/providers/backend',
+    init: { method: 'POST', headers: { 'x-api-key': proxyKey || '', 'content-type': 'application/json' }, body: JSON.stringify(body) },
+  };
+}
+
+/**
+ * What to tell the owner after an API-key account was sent. The key itself is
+ * never part of the text: the reply does not carry it.
+ * @param {number} status
+ * @param {any} json
+ * @returns {{ kind: 'ok'|'error', text: string }}
+ */
+export function backendKeyOutcome(status, json) {
+  var j = json || {};
+  if (status === 200 && j.ok === true && j.account && typeof j.account.name === 'string') {
+    return { kind: 'ok', text: 'Added ' + j.account.name + '. It is on the Accounts page now.' };
+  }
+  return { kind: 'error', text: 'The account was not added' + (typeof j.error === 'string' && j.error ? ': ' + j.error : ' (status ' + status + ')') };
+}
+
+/**
+ * A request to one of the coding-agent routes.
+ * @param {'prepare'|'confirm'|'remove'|'run'|'status'|'cancel'} step
+ * @param {Record<string, unknown>} body
+ * @param {string|null} proxyKey
+ */
+export function acpRequest(step, body, proxyKey) {
+  return {
+    url: '/teamclaude/acp/' + step,
+    init: { method: 'POST', headers: { 'x-api-key': proxyKey || '', 'content-type': 'application/json' }, body: JSON.stringify(body) },
+  };
+}
+
+/**
+ * Why a coding-agent request did not work, as one line.
+ * @param {string} what  e.g. 'The agent was not added'
+ * @param {number} status
+ * @param {any} json
+ */
+export function acpFailText(what, status, json) {
+  var j = json || {};
+  return what + (typeof j.error === 'string' && j.error ? ': ' + j.error : ' (status ' + status + ')');
+}
+
+/**
+ * What the confirmation step shows before a coding agent is saved: the exact
+ * command, what it needs, and what the owner should know about it. Null when
+ * the reply is not a usable one.
+ * @param {any} json  the reply of POST /teamclaude/acp/prepare
+ */
+export function acpPrepareView(json) {
+  var j = json || {};
+  if (j.ok !== true || typeof j.token !== 'string' || !Array.isArray(j.command) || !j.command.length) return null;
+  var warnings = [];
+  if (j.custom === true) warnings.push('You typed this command yourself. It runs on this machine as your user, exactly as shown, each time you check or sign in to this agent.');
+  if (j.downloads === true) warnings.push('This command downloads a package from the internet each time it starts, then runs it.');
+  var minutes = Math.max(1, Math.round((Number(j.expiresInSeconds) || 60) / 60));
+  return {
+    token: j.token,
+    name: typeof j.name === 'string' ? j.name : '',
+    commandText: typeof j.commandText === 'string' && j.commandText ? j.commandText : j.command.join(' '),
+    variables: Array.isArray(j.envNames) && j.envNames.length ? j.envNames.join(', ') : null,
+    found: typeof j.program === 'string' && !!j.program,
+    program: typeof j.program === 'string' && j.program
+      ? 'Found on this machine: ' + j.program
+      : '"' + j.command[0] + '" is not installed on this machine. You can still add the agent, but it will not start until the program is installed.',
+    install: typeof j.install === 'string' && j.install ? j.install : null,
+    warnings: warnings,
+    expires: 'This confirmation works for ' + minutes + (minutes === 1 ? ' minute.' : ' minutes.'),
+  };
+}
+
+/**
+ * A command as the popup shows it. The dashboard masks anything that looks
+ * like a login before drawing it, and a package with its version
+ * (`pi-acp@0.0.36`) looks like one, which would leave the owner confirming a
+ * command they cannot read. Only that one shape is let through; every other
+ * mask still applies to the rest of the line.
+ * @param {unknown} text
+ * @returns {string}
+ */
+export function commandDisplay(text) {
+  var spec = /(?<![^\s"'=])((?:@[a-z\d][\w.-]*\/)?[a-z\d][\w.-]*@(?:\d+(?:\.\d+){0,2}(?:[-+][\w.]+)?|latest|next|beta|canary|nightly))(?![^\s"'])/gi;
+  return String(text == null ? '' : text).split(spec).map(function (part, i) { return i % 2 ? part : displayText(part); }).join('');
+}
+
+/**
+ * One registered coding agent as the popup lists it.
+ * @param {any} agent  one entry of the provider list's `agents`
+ */
+export function agentRowView(agent) {
+  var a = agent || {};
+  var last = a.last && typeof a.last === 'object' ? a.last : null;
+  var sentence = function (/** @type {unknown} */ v) { var s = String(v || ''); return s ? s.charAt(0).toUpperCase() + s.slice(1) + (s.slice(-1) === '.' ? '' : '.') : ''; };
+  /** @type {{ kind: string, text: string }} */
+  var status = { kind: '', text: 'Not checked yet. Press Check to start it and see whether it is signed in.' };
+  if (a.running) status = { kind: '', text: 'Running a check…' };
+  else if (last) {
+    status = {
+      kind: last.failure ? 'error' : last.signedIn === true ? 'ok' : last.signedIn === false || last.authenticated === false ? 'warn' : '',
+      text: sentence(last.message) || (last.ok ? 'The agent answered.' : 'The check did not finish.'),
+    };
+  }
+  var info = last && last.agent && typeof last.agent === 'object' ? last.agent : null;
+  var methods = last && !last.failure && last.signedIn !== true && Array.isArray(last.authMethods) ? last.authMethods : [];
+  return {
+    id: String(a.id || ''),
+    name: String(a.name || a.commandText || 'Agent'),
+    commandText: String(a.commandText || ''),
+    source: a.custom ? 'Typed command' : 'From the provider list',
+    variables: Array.isArray(a.envNames) && a.envNames.length ? a.envNames.join(', ') : null,
+    missing: a.program ? null : 'Its program is not installed on the machine the proxy runs on.' + (a.install ? ' Install it with: ' + a.install : ''),
+    blocked: a.blocked ? 'Typed commands are turned off, so this agent will not start. To allow them, run "teamclaude acp custom on" on the machine the proxy runs on.' : null,
+    downloads: a.downloads === true ? 'Downloads a package from the internet each time it starts.' : null,
+    running: typeof a.running === 'string' && a.running ? a.running : null,
+    status: status,
+    version: info ? [info.title || info.name, info.version].filter(function (v) { return !!v; }).join(' ') : '',
+    // A method the agent runs itself can be started from here. A terminal one
+    // is a command the owner runs: it is shown, never sent.
+    methods: methods.filter(function (/** @type {any} */ m) { return !!m && typeof m.id === 'string' && !!m.id; }).map(function (/** @type {any} */ m) {
+      return { id: m.id, name: String(m.name || m.id), description: String(m.description || ''), terminal: m.type === 'terminal' };
+    }),
+  };
+}
+
 /** How long the Quota page's banner says a Codex account got a new reset credit. */
 export const RESET_ALERT_NEW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -4784,6 +5030,8 @@ const SHARED_HELPERS = [
   fmtTokens, fmtUsd, fmtUsdShort, niceCeil, insightsRangeText, spansYears, insightsChange, insightsBucketLabel, insightsSeries, stackSeries, seriesStats, recordedFrom, insightsDayKey, bucketAt, labelStep, pricedRequests, cacheHitRate, peakBucket, providerRows, topModels, fleetMissingText,
   costEstimated, sinceText, insightsTotals, runningTotals, rollingAverage, insightsTrend, calendarNote, insightsHeadline, insightsPace, monthTotals, calendarGrid, breakdownRows,
   orDayLabel, openRouterView, openRouterKeyRequest,
+  builtinProviders, providersRequest, providerCatalog, providerCatalogNotice, providerTiles, providerSearch,
+  providerKindText, backendKeyRequest, backendKeyOutcome, acpRequest, acpFailText, acpPrepareView, agentRowView, commandDisplay,
 ].map(fn => fn.toString()).join('\n\n');
 
 // The constants ride along: `problems` closes over the thresholds and
@@ -6027,6 +6275,61 @@ const PAGE = `<!doctype html>
     #costWeek:not(:empty) { grid-template-columns:1fr; padding:14px }
     .costLabels small:nth-child(even) { display:none }
   }
+  /* The sign-in popup. It is a native dialog, so the browser keeps the
+     keyboard inside it, closes it on Escape and puts focus back on the button
+     that opened it. On a phone it fills the screen and its body scrolls.
+     margin:auto is spelled out because the reset at the top of this sheet
+     zeroes every margin, and a dialog with no margin sits in the corner. */
+  .adlg { width:min(580px,calc(100vw - 24px)); max-height:min(760px,calc(100dvh - 24px)); margin:auto; padding:0; border:1px solid var(--line2); border-radius:14px; background:var(--panel); color:var(--text); font:inherit; box-shadow:0 24px 64px #0000008c; overflow:hidden; }
+  .adlg[open] { display:flex; flex-direction:column; }
+  .adlg::backdrop { background:#0a0f18b8; }
+  .adhead { display:flex; align-items:center; gap:10px; padding:14px 18px; border-bottom:1px solid var(--line); }
+  .adhead h2 { flex:1; min-width:0; margin:0; font-size:18px; line-height:1.35; font-weight:650; letter-spacing:-.015em; text-transform:none; color:var(--text); overflow-wrap:anywhere; }
+  /* The title takes focus when the view changes so a screen reader says where
+     you are. It is not a control, so it draws no ring. */
+  .adhead h2:focus { outline:none; }
+  .admsg { padding:10px 18px; font-size:13px; line-height:1.5; border-bottom:1px solid var(--line); color:var(--dim); overflow-wrap:anywhere; }
+  .admsg.ok { color:var(--ok); } .admsg.warn { color:var(--warn); } .admsg.error { color:var(--bad); }
+  .adbody { display:flex; flex-direction:column; gap:14px; padding:16px 18px 20px; overflow-y:auto; overscroll-behavior:contain; }
+  .adbody p { margin:0; }
+  .adbody h3 { margin:0; font-size:14px; line-height:1.4; font-weight:650; color:var(--text); text-transform:none; letter-spacing:0; }
+  .ptiles { display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:8px; }
+  .ptile { display:grid; grid-template-columns:auto minmax(0,1fr); column-gap:10px; align-items:center; min-height:56px; padding:9px 12px; text-align:left; font:inherit; font-size:14px; font-weight:620; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:10px; cursor:pointer; }
+  .ptile:hover { border-color:var(--accent); }
+  .ptile .pdot { grid-row:1 / span 2; }
+  .ptile .psub { grid-column:2; font-size:12px; font-weight:400; color:var(--dim); }
+  .pfind { display:flex; flex-direction:column; gap:6px; }
+  .pfind label,.adfield { font-size:13px; color:var(--dim); }
+  .pfindrow { display:flex; gap:8px; }
+  .pfindrow input { flex:1 1 auto; }
+  .adlg input,.adlg select,.adlg textarea { box-sizing:border-box; width:100%; min-width:0; min-height:38px; padding:8px 10px; font:inherit; font-size:14px; color:var(--text); background:var(--bg); border:1px solid var(--line2); border-radius:7px; }
+  .adlg textarea { font-family:var(--mono); font-size:13px; resize:vertical; white-space:pre; }
+  .plist { max-height:252px; overflow-y:auto; background:var(--bg); border:1px solid var(--line2); border-radius:8px; }
+  .popt { display:flex; justify-content:space-between; align-items:baseline; gap:12px; padding:9px 12px; font-size:14px; cursor:pointer; }
+  .popt .k { flex:none; font-size:12px; color:var(--dim); }
+  .popt:hover,.popt.on { background:var(--accent-bg); }
+  .pnone { padding:10px 12px; font-size:13px; color:var(--dim); }
+  .adsec { display:flex; flex-direction:column; gap:10px; padding:14px; background:var(--panel2); border:1px solid var(--line); border-radius:10px; min-width:0; }
+  .adsec .hint,.adbody>.hint { margin-left:0; font-size:13px; line-height:1.5; color:var(--dim); }
+  .adfield { display:flex; flex-direction:column; gap:4px; }
+  .adcmd { display:block; padding:10px 12px; font:13px/1.5 var(--mono); color:var(--text); background:var(--bg); border:1px solid var(--line); border-radius:7px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .adwarn { padding-left:10px; border-left:3px solid var(--warn); font-size:13px; line-height:1.5; color:var(--warn); }
+  .adst { font-size:13px; line-height:1.5; color:var(--dim); overflow-wrap:anywhere; }
+  .adst.ok { color:var(--ok); } .adst.warn { color:var(--warn); } .adst.error { color:var(--bad); }
+  .adacts { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .adacts a.btn { text-decoration:none; display:inline-flex; align-items:center; }
+  .adhd { display:flex; flex-wrap:wrap; align-items:baseline; gap:8px; }
+  .adhd .tag { font-size:12px; color:var(--dim); }
+  @media (max-width:560px) {
+    .adlg { width:100vw; max-width:100vw; height:100dvh; max-height:100dvh; margin:0; border:0; border-radius:0; }
+    .adhead { padding:12px 16px; } .adbody { padding:14px 16px 24px; } .admsg { padding:10px 16px; }
+    .ptiles { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    /* 16px keeps a phone from zooming the page when a field takes focus. */
+    .adlg input,.adlg select,.adlg textarea { font-size:16px; min-height:44px; }
+    .adlg .btn { min-height:44px; }
+    .pfindrow { flex-wrap:wrap; } .pfindrow .btn { flex:1 1 auto; }
+    .popt { padding:12px; }
+  }
   @media print {
     .pin,.ordinal { border:1px solid currentColor; color:black }
     .agenda { overflow:visible }
@@ -6468,6 +6771,15 @@ const PAGE = `<!doctype html>
   </div>
   </main>
 </div>
+<dialog id="addDlg" class="adlg" aria-labelledby="addDlgTitle">
+  <div class="adhead">
+    <button type="button" id="addDlgBack" class="btn" style="display:none">Back</button>
+    <h2 id="addDlgTitle" tabindex="-1">Sign in</h2>
+    <button type="button" id="addDlgClose" class="btn">Close</button>
+  </div>
+  <div id="addDlgMsg" class="admsg" role="status" style="display:none"></div>
+  <div id="addDlgBody" class="adbody"></div>
+</dialog>
 <script>
 (function () {
   'use strict';
@@ -7104,7 +7416,7 @@ ${SHARED_HELPERS}
       var card = el('div', 'acard acempty');
       card.appendChild(el('div', 'achead')).appendChild(el('span', 'ovbadge ' + providerTone(g), groupLabel(g)));
       card.appendChild(el('div', 'empty', canSignIn
-        ? 'No ' + groupLabel(g) + ' accounts yet. Use Sign in to ' + groupLabel(g) + ' above to add one.'
+        ? 'No ' + groupLabel(g) + ' accounts yet. Use Sign in above to add one.'
         : 'No ' + groupLabel(g) + ' accounts yet.'));
       card.appendChild(el('div', 'tag', GROUP_BLURB[g]));
       box.appendChild(card);
@@ -7244,20 +7556,26 @@ ${SHARED_HELPERS}
     return act;
   }
 
-  // The buttons that add an account. Rebuilt with the page; the sign-in
-  // panel under them is not, so a paste being typed survives the poll.
+  // The buttons that open the sign-in popup. Built once and then left alone:
+  // the page is redrawn with every poll, and a button that was replaced could
+  // not take focus back when the popup it opened closes.
+  var addBarFor = null;
   function renderAddBar(canSignIn) {
     var bar = document.getElementById('addBar');
-    bar.textContent = '';
     bar.style.display = canSignIn ? '' : 'none';
-    if (!canSignIn) return;
+    if (addBarFor === canSignIn) return;
+    addBarFor = canSignIn;
+    bar.textContent = '';
+    if (!canSignIn) { closeAdd(); return; }
     bar.appendChild(el('span', 'lbl', 'Add an account:'));
-    [['claude', 'Sign in to Claude', 'Sign in with a Claude Pro or Max account'], ['codex', 'Sign in to Codex', 'Sign in with a ChatGPT account, for the Codex CLI'], ['grok', 'Sign in to Grok', 'Sign in with an xAI account, for Grok Build']].forEach(function (p) {
-      var b = button('btn ' + p[0], p[1], function () { startSignIn(p[0], null); });
-      b.title = p[2];
-      b.insertBefore(el('span', 'pdot ' + p[0]), b.firstChild);
-      bar.appendChild(b);
-    });
+    var go = button('btn primary', 'Sign in', function () { addOpener = go; openAdd('choose'); });
+    go.title = 'Add a Claude, Codex or Grok account, an API key for another provider, or a coding agent';
+    go.setAttribute('aria-haspopup', 'dialog');
+    bar.appendChild(go);
+    var agents = button('btn', 'Coding agents', function () { addOpener = agents; openAdd('agents'); });
+    agents.title = 'The coding agents this proxy can start, and whether each is signed in';
+    agents.setAttribute('aria-haspopup', 'dialog');
+    bar.appendChild(agents);
   }
 
   // The window a usage table is showing, in its own heading. The control sits
@@ -11934,7 +12252,749 @@ ${SHARED_HELPERS}
       });
   }
 
+  // ── The sign-in popup ──────────────────────────────────────────────────────
+  // One popup for every kind of account. A subscription sign-in hands over to
+  // the panel above the cards, an API key is saved from here, and a coding
+  // agent is added in two steps: the proxy says exactly what it would run, and
+  // only a second press saves it. The provider list is read when the popup
+  // opens, never with the page, so an idle dashboard asks nothing more.
+  //
+  // open is kept here, not read off the dialog: gen changes each time the popup
+  // closes, so a reply that comes back to a closed or reopened popup is dropped.
+  var add = {
+    open: false, gen: 0, readSeq: 0, view: 'choose', busy: false,
+    catalog: providerCatalog(null), notice: null, loaded: false,
+    provider: null, prepared: null, typed: { name: '', command: '', env: '' },
+    query: '', listOpen: false, active: -1, found: [], swallowEsc: false,
+    removeArmed: Object.create(null), runTimer: null,
+  };
+  // The parts of the open view that are refreshed in place.
+  var addRefs = {};
+  var addOpener = null;
+  var ADD_RUN_POLL_MS = 1500;
+  var ADD_TITLE = { choose: 'Sign in', backend: 'Add a backend by its address', command: 'Add an agent by its command', confirm: 'Add this agent?', agents: 'Coding agents' };
+
+  // Coding agents are programs on the proxy's machine, and the proxy takes
+  // requests about them only from a browser on that machine. A linked
+  // instance is another machine however it is reached, so nothing here acts
+  // on its agents: they are shown, and that is all.
+  function agentsHere() { return add.catalog.acpLocal && !peer; }
+
+  function addMsg(kind, text) {
+    var m = byId('addDlgMsg');
+    m.className = kind ? 'admsg ' + kind : 'admsg';
+    m.textContent = displayText(text || '');
+    m.style.display = text ? '' : 'none';
+  }
+
+  function openAdd(view) {
+    if (!add.open) {
+      add.open = true;
+      // A dialog already open throws here. The popup is drawn either way.
+      try { byId('addDlg').showModal(); } catch (e) { /* open already */ }
+    }
+    addMsg('', '');
+    add.query = '';
+    add.listOpen = false;
+    add.active = -1;
+    showAdd(view);
+    readProviders();
+  }
+
+  function closeAdd() {
+    if (!add.open) return;
+    byId('addDlg').close();
+    addClosed();
+  }
+
+  // Runs once per close, whether a button, Escape or the page closed it. The
+  // body is emptied so a key typed into it does not stay in the page.
+  function addClosed() {
+    if (!add.open) return;
+    add.open = false;
+    add.gen++;
+    add.readSeq++;
+    add.busy = false;
+    if (add.runTimer) { clearTimeout(add.runTimer); add.runTimer = null; }
+    add.provider = null;
+    add.prepared = null;
+    add.typed = { name: '', command: '', env: '' };
+    add.removeArmed = Object.create(null);
+    add.swallowEsc = false;
+    addRefs = {};
+    byId('addDlgBody').textContent = '';
+    addMsg('', '');
+    // The browser hands focus back to the button that opened the popup only
+    // when that button had focus, and a mouse click does not focus a button in
+    // every browser. Without this the keyboard would start from the top of
+    // the page. It is here so every way of closing gets it.
+    if (addOpener && document.activeElement === document.body) addOpener.focus();
+  }
+
+  function addFetch(url, init) {
+    return fetch(url, init).then(function (res) {
+      if (res.status === 401) { localStorage.removeItem(KEY); closeAdd(); showKeybox(); return null; }
+      return res.json().catch(function () { return null; }).then(function (j) { return { status: res.status, json: j }; });
+    }, function () {
+      return { status: 0, json: { ok: false, error: 'the proxy did not answer' } };
+    });
+  }
+
+  // Never through at(): a relayed request would reach a linked machine looking
+  // like one from its own owner. That machine refuses the relay as well.
+  function acpFetch(step, body) {
+    if (peer) return Promise.resolve({ status: 0, json: { ok: false, error: 'coding agents are changed on the machine they run on' } });
+    var r = acpRequest(step, body, localStorage.getItem(KEY));
+    return addFetch(r.url, r.init);
+  }
+
+  function readProviders() {
+    var seq = ++add.readSeq;
+    var r = providersRequest(localStorage.getItem(KEY));
+    addFetch(at(r.url), r.init).then(function (got) {
+      if (!got || seq !== add.readSeq || !add.open) return;
+      var wasFull = add.catalog.full;
+      add.notice = providerCatalogNotice(got.status, got.json);
+      add.catalog = providerCatalog(add.notice ? null : got.json);
+      add.loaded = true;
+      if (add.view === 'choose') fillChoose();
+      else if (add.view === 'agents') redrawAdd();
+      // A provider opened before the list arrived has only its sign-in on
+      // screen, so there is no typed key to lose by drawing it again.
+      else if (add.view === 'provider' && !wasFull) redrawAdd();
+      watchRuns();
+    });
+  }
+
+  function findProvider(id) {
+    var found = null;
+    add.catalog.providers.forEach(function (p) { if (p.id === id) found = p; });
+    return found;
+  }
+
+  function addSection(body, title) {
+    var s = el('div', 'adsec');
+    if (title) s.appendChild(el('h3', '', title));
+    body.appendChild(s);
+    return s;
+  }
+
+  function addField(parent, label, type) {
+    var wrap = el('label', 'adfield', label);
+    var input = el(type === 'textarea' ? 'textarea' : type === 'select' ? 'select' : 'input');
+    if (type === 'text' || type === 'password') input.type = type;
+    input.setAttribute('autocomplete', 'off');
+    input.setAttribute('autocapitalize', 'off');
+    input.setAttribute('spellcheck', 'false');
+    wrap.appendChild(input);
+    parent.appendChild(wrap);
+    return input;
+  }
+
+  // A command is drawn so it can be read and copied: see commandDisplay.
+  function addCode(text) {
+    var c = el('code', 'adcmd');
+    c.textContent = commandDisplay(text);
+    return c;
+  }
+
+  // Only a plain https address becomes a link: the list may come from a
+  // linked instance, and nothing it says is trusted as a place to send you.
+  function addLink(parent, label, url) {
+    if (typeof url !== 'string' || url.indexOf('https://') !== 0) return;
+    var a = el('a', 'btn', label);
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    parent.appendChild(a);
+  }
+
+  function onEnter(input, fn) {
+    input.addEventListener('keydown', function (e) {
+      if (e && e.key === 'Enter') { e.preventDefault(); fn(); }
+    });
+  }
+
+  // Draw a view and move focus to its title, so a screen reader says where
+  // the popup now is. redrawAdd() is for a refresh the owner did not ask for.
+  function showAdd(view) {
+    if (view === 'confirm' && !add.prepared) view = 'choose';
+    if (view === 'provider' && !findProvider(add.provider)) view = 'choose';
+    add.view = view;
+    redrawAdd();
+    byId('addDlgTitle').focus();
+  }
+
+  function redrawAdd() {
+    // A refresh keeps the keyboard where it was: the control that had focus
+    // is found again by its place, since the old one is gone after the draw.
+    var keep = null;
+    var marks = addRefs.focus || {};
+    Object.keys(marks).forEach(function (k) { if (marks[k] === document.activeElement) keep = k; });
+    addRefs = { focus: {} };
+    var body = byId('addDlgBody');
+    body.textContent = '';
+    var p = add.view === 'provider' ? findProvider(add.provider) : null;
+    byId('addDlgTitle').textContent = displayText(p ? p.name : ADD_TITLE[add.view] || 'Sign in');
+    byId('addDlgBack').style.display = add.view === 'choose' || add.view === 'agents' ? 'none' : '';
+    if (add.view === 'provider') drawProvider(body, p);
+    else if (add.view === 'backend') drawCustomBackend(body);
+    else if (add.view === 'command') drawCommand(body);
+    else if (add.view === 'confirm') drawConfirm(body);
+    else if (add.view === 'agents') drawAgents(body);
+    else drawChoose(body);
+    if (keep && addRefs.focus[keep]) addRefs.focus[keep].focus();
+  }
+
+  function addBack() {
+    addMsg('', '');
+    if (add.view === 'confirm' && add.prepared) { showAdd(add.prepared.from); return; }
+    showAdd('choose');
+  }
+
+  function pickProvider(id) {
+    addMsg('', '');
+    add.provider = id;
+    add.listOpen = false;
+    add.active = -1;
+    showAdd('provider');
+  }
+
+  // ── Choosing ──
+  function drawChoose(body) {
+    body.appendChild(el('p', 'hint', 'Pick what you want to add. Nothing is saved until you finish the next step.'));
+    var tiles = el('div', 'ptiles');
+    tiles.setAttribute('role', 'group');
+    tiles.setAttribute('aria-label', 'Most used');
+    addRefs.tiles = tiles;
+    body.appendChild(tiles);
+    addRefs.notice = el('p', 'adst warn');
+    body.appendChild(addRefs.notice);
+
+    var find = el('div', 'pfind');
+    var label = el('label', '', 'All providers and coding agents');
+    label.setAttribute('for', 'addFind');
+    find.appendChild(label);
+    var row = el('div', 'pfindrow');
+    var input = el('input');
+    input.type = 'text';
+    input.id = 'addFind';
+    input.value = add.query;
+    input.placeholder = 'Search, for example DeepSeek or Gemini';
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-controls', 'addList');
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('autocomplete', 'off');
+    input.setAttribute('autocapitalize', 'off');
+    input.setAttribute('spellcheck', 'false');
+    input.addEventListener('input', function () {
+      add.query = String(input.value || '');
+      add.listOpen = true;
+      add.active = -1;
+      fillList();
+    });
+    input.addEventListener('keydown', findKey);
+    input.addEventListener('keyup', function () { add.swallowEsc = false; });
+    addRefs.find = input;
+    row.appendChild(input);
+    addRefs.toggle = button('btn', 'Show all', function () {
+      add.listOpen = !add.listOpen;
+      add.active = -1;
+      fillList();
+    });
+    row.appendChild(addRefs.toggle);
+    find.appendChild(row);
+    var list = el('div', 'plist');
+    list.id = 'addList';
+    list.setAttribute('role', 'listbox');
+    list.setAttribute('aria-label', 'Providers and coding agents');
+    addRefs.list = list;
+    find.appendChild(list);
+    addRefs.none = el('p', 'pnone', 'Nothing matches. You can still add a backend by its address or an agent by its command, below.');
+    find.appendChild(addRefs.none);
+    addRefs.count = el('div', 'sr');
+    addRefs.count.setAttribute('role', 'status');
+    find.appendChild(addRefs.count);
+    body.appendChild(find);
+
+    addRefs.more = el('div', 'adacts');
+    body.appendChild(addRefs.more);
+    fillChoose();
+  }
+
+  // Everything on the chooser that the provider list decides, drawn again when
+  // the list arrives. The search field is left alone so typing is not lost.
+  function fillChoose() {
+    if (!addRefs.tiles) return;
+    addRefs.tiles.textContent = '';
+    providerTiles(add.catalog).forEach(function (p) {
+      var b = button('ptile', p.name, function () { pickProvider(p.id); });
+      b.insertBefore(el('span', 'pdot ' + (p.signin || '')), b.firstChild);
+      b.appendChild(el('span', 'psub', providerKindText(p)));
+      addRefs.tiles.appendChild(b);
+    });
+    addRefs.notice.textContent = displayText(add.notice || '');
+    addRefs.notice.style.display = add.notice ? '' : 'none';
+    addRefs.more.textContent = '';
+    if (add.catalog.full) {
+      if (add.catalog.customBackendId) addRefs.more.appendChild(button('btn', 'Add a backend by its address', function () { addMsg('', ''); showAdd('backend'); }));
+      addRefs.more.appendChild(button('btn', 'Add an agent by its command', function () { addMsg('', ''); showAdd('command'); }));
+      addRefs.more.appendChild(button('btn', 'See your coding agents', function () { addMsg('', ''); showAdd('agents'); }));
+    }
+    fillList();
+  }
+
+  function fillList() {
+    var list = addRefs.list;
+    if (!list) return;
+    add.found = providerSearch(add.catalog.providers, add.query);
+    var n = add.found.length;
+    if (add.active >= n) add.active = n - 1;
+    list.textContent = '';
+    var on = null;
+    add.found.forEach(function (p, i) {
+      var o = el('div', i === add.active ? 'popt on' : 'popt', p.name);
+      o.id = 'addOpt-' + i;
+      o.setAttribute('role', 'option');
+      o.setAttribute('aria-selected', i === add.active ? 'true' : 'false');
+      o.appendChild(el('span', 'k', providerKindText(p)));
+      o.addEventListener('click', function () { pickProvider(p.id); });
+      list.appendChild(o);
+      if (i === add.active) on = o;
+    });
+    list.style.display = add.listOpen && n ? '' : 'none';
+    addRefs.none.style.display = add.listOpen && !n ? '' : 'none';
+    addRefs.find.setAttribute('aria-expanded', add.listOpen && n ? 'true' : 'false');
+    if (on) addRefs.find.setAttribute('aria-activedescendant', on.id);
+    else addRefs.find.removeAttribute('aria-activedescendant');
+    addRefs.count.textContent = !add.listOpen ? '' : n === 1 ? '1 result' : n + ' results';
+    addRefs.toggle.textContent = add.listOpen ? 'Hide list' : 'Show all';
+    if (on) on.scrollIntoView({ block: 'nearest' });
+  }
+
+  // The list is worked from the search field: the arrows move through it,
+  // Enter picks, and Escape closes the list before it closes the popup.
+  function findKey(e) {
+    if (!e) return;
+    var k = e.key;
+    if (k === 'ArrowDown' || k === 'ArrowUp') {
+      e.preventDefault();
+      var n = providerSearch(add.catalog.providers, add.query).length;
+      add.listOpen = true;
+      if (!n) add.active = -1;
+      else if (k === 'ArrowDown') add.active = add.active >= n - 1 ? 0 : add.active + 1;
+      else add.active = add.active <= 0 ? n - 1 : add.active - 1;
+      fillList();
+    } else if ((k === 'Home' || k === 'End') && add.listOpen && add.active >= 0) {
+      e.preventDefault();
+      add.active = k === 'Home' ? 0 : add.found.length - 1;
+      fillList();
+    } else if (k === 'Enter') {
+      e.preventDefault();
+      if (!add.listOpen) { add.listOpen = true; fillList(); return; }
+      var pick = add.found[add.active >= 0 ? add.active : 0];
+      if (pick) pickProvider(pick.id);
+    } else if (k === 'Escape' && add.listOpen) {
+      e.preventDefault();
+      add.swallowEsc = true;
+      add.listOpen = false;
+      add.active = -1;
+      fillList();
+    }
+  }
+
+  // ── One provider ──
+  function drawProvider(body, p) {
+    if (p.about) body.appendChild(el('p', 'hint', p.about));
+    if (p.unsupported) body.appendChild(el('p', 'adwarn', p.unsupported));
+    var kinds = Array.isArray(p.kinds) ? p.kinds : [];
+    var label = SIGN_IN_LABEL[p.signin];
+    if (kinds.indexOf('signin') >= 0 && label) {
+      var s = addSection(body, 'Sign in with your account');
+      s.appendChild(el('p', 'hint', 'You sign in on ' + label + "'s own page. This proxy never sees your password. The account is then shared out and rotated with your others."));
+      var acts = el('div', 'adacts');
+      acts.appendChild(button('btn primary', 'Sign in to ' + label, function () {
+        closeAdd();
+        startSignIn(p.signin, null);
+      }));
+      s.appendChild(acts);
+    }
+    if (kinds.indexOf('backend') >= 0 && p.backend) drawBackendForm(body, p);
+    if (kinds.indexOf('acp') >= 0 && p.acp) drawAgentOffer(body, p);
+    if (!kinds.length && !p.unsupported) body.appendChild(el('p', 'hint', 'Nothing can be added for this provider.'));
+    if (!add.loaded) body.appendChild(el('p', 'hint', 'Reading what else this proxy can add…'));
+    var foot = el('div', 'adacts');
+    addLink(foot, 'Open its website', p.home);
+    body.appendChild(foot);
+  }
+
+  function drawBackendForm(body, p) {
+    var b = p.backend;
+    var s = addSection(body, 'Add it with an API key');
+    s.appendChild(el('p', 'hint', 'Requests for this account go to ' + b.upstream + '. The key is sent there and nowhere else.'));
+    if (b.note) s.appendChild(el('p', 'hint', b.note));
+    var key = addField(s, b.keyOptional ? 'API key (leave empty if it needs none)' : 'API key', 'password');
+    var name = addField(s, 'Name for this account (optional)', 'text');
+    var acts = el('div', 'adacts');
+    var go = button('btn primary', 'Add account', function () { send(); });
+    var send = function () {
+      var k = String(key.value || '').trim();
+      if (!k && !b.keyOptional) { addMsg('error', 'Enter the API key first.'); key.focus(); return; }
+      sendBackend(backendKeyRequest({ provider: p.id, key: k, name: String(name.value || '') }, localStorage.getItem(KEY)), go, key);
+    };
+    onEnter(key, send);
+    onEnter(name, send);
+    acts.appendChild(go);
+    addLink(acts, 'Get a key', b.keyUrl);
+    s.appendChild(acts);
+    s.appendChild(el('p', 'hint', 'The key is saved in the proxy’s settings file and is not shown again. It is not tested now: the first request shows whether it works.'));
+  }
+
+  function sendBackend(r, go, key) {
+    if (add.busy) return;
+    var gen = add.gen;
+    add.busy = true;
+    go.disabled = true;
+    addMsg('', 'Adding the account…');
+    addFetch(at(r.url), r.init).then(function (got) {
+      if (!got || gen !== add.gen) return;
+      add.busy = false;
+      go.disabled = false;
+      var out = backendKeyOutcome(got.status, got.json);
+      if (out.kind !== 'ok') { addMsg('error', out.text); return; }
+      key.value = '';
+      closeAdd();
+      showPage('accounts');
+      note('ok', out.text);
+      poll();
+    });
+  }
+
+  function drawCustomBackend(body) {
+    body.appendChild(el('p', 'hint', 'For a service that is not in the list. You need the address it gives for API requests, and a key from it.'));
+    var s = addSection(body, '');
+    var upstream = addField(s, 'Address, for example https://api.example.com', 'text');
+    var auth = addField(s, 'How the key is sent', 'select');
+    [['bearer', 'In the Authorization header (most services)'], ['x-api-key', 'In an x-api-key header']].forEach(function (o) {
+      var opt = el('option', '', o[1]);
+      opt.value = o[0];
+      auth.appendChild(opt);
+    });
+    var key = addField(s, 'API key', 'password');
+    var name = addField(s, 'Name for this account (optional)', 'text');
+    var acts = el('div', 'adacts');
+    var go = button('btn primary', 'Add account', function () { send(); });
+    var send = function () {
+      var u = String(upstream.value || '').trim();
+      var k = String(key.value || '').trim();
+      if (!u) { addMsg('error', 'Enter the address first.'); upstream.focus(); return; }
+      if (!k) { addMsg('error', 'Enter the API key first.'); key.focus(); return; }
+      sendBackend(backendKeyRequest({ provider: add.catalog.customBackendId, key: k, name: String(name.value || ''), upstream: u, auth: auth.value === 'x-api-key' ? 'x-api-key' : 'bearer' }, localStorage.getItem(KEY)), go, key);
+    };
+    onEnter(upstream, send);
+    onEnter(key, send);
+    onEnter(name, send);
+    acts.appendChild(go);
+    s.appendChild(acts);
+    s.appendChild(el('p', 'hint', 'The key is sent to that address and nowhere else. It is saved in the proxy’s settings file and is not shown again.'));
+  }
+
+  // ── Coding agents ──
+  function agentFor(providerId) {
+    var found = null;
+    add.catalog.agents.forEach(function (a) { if (a.catalogId === providerId) found = a; });
+    return found;
+  }
+
+  function addOnlyHere(parent, how) {
+    parent.appendChild(el('p', 'adst warn', peer
+      ? 'You are looking at a linked machine. Agents are added and started on the machine they run on, so open the dashboard there.'
+      : 'Agents can only be added from a browser on the machine the proxy runs on. On that machine you can also run this in a terminal:'));
+    if (!peer && how) parent.appendChild(addCode(how));
+  }
+
+  function drawAgentOffer(body, p) {
+    var a = p.acp;
+    var s = addSection(body, 'Add it as a coding agent');
+    s.appendChild(el('p', 'hint', 'A coding agent is a program on the proxy’s machine with its own sign-in. The proxy can start it and show whether it is signed in. It does not send your requests through it.'));
+    s.appendChild(addCode(a.commandText));
+    if (a.installed) s.appendChild(el('p', 'adst ok', 'The program is installed on the proxy’s machine.'));
+    else {
+      s.appendChild(el('p', 'adst warn', 'The program is not installed on the proxy’s machine yet.' + (a.install ? ' Install it there with:' : '')));
+      if (a.install) s.appendChild(addCode(a.install));
+    }
+    if (a.login) {
+      s.appendChild(el('p', 'hint', 'To sign in to it, run this yourself in a terminal:'));
+      s.appendChild(addCode(a.login));
+    }
+    if (a.note) s.appendChild(el('p', 'hint', a.note));
+    var acts = el('div', 'adacts');
+    if (agentFor(p.id)) {
+      s.appendChild(el('p', 'adst ok', 'You have added this agent already.'));
+      acts.appendChild(button('btn', 'See your coding agents', function () { addMsg('', ''); showAdd('agents'); }));
+    } else if (!agentsHere()) {
+      addOnlyHere(s, 'teamclaude acp add ' + p.id);
+    } else {
+      var go = button('btn primary', 'Add this agent', function () { prepareAgent({ catalogId: p.id }, 'provider', go); });
+      acts.appendChild(go);
+    }
+    s.appendChild(acts);
+  }
+
+  function drawCommand(body) {
+    body.appendChild(el('p', 'hint', 'For any agent that speaks the Agent Client Protocol (ACP) and is not in the list. You type the command that starts it.'));
+    if (!agentsHere()) { addOnlyHere(body, 'teamclaude acp add --name "My agent" -- my-agent --acp'); return; }
+    if (!add.catalog.customCommands) {
+      var off = addSection(body, 'Typed commands are turned off');
+      off.appendChild(el('p', 'hint', 'A typed command is a program the proxy would start on your machine, so it has to be allowed on the machine itself first. Run this in a terminal there, then open this again:'));
+      off.appendChild(addCode('teamclaude acp custom on'));
+      off.appendChild(el('p', 'hint', 'Agents from the list do not need this.'));
+      return;
+    }
+    var s = addSection(body, '');
+    var name = addField(s, 'Name (optional)', 'text');
+    var command = addField(s, 'Command, for example my-agent --acp', 'text');
+    var env = addField(s, 'Variables it needs, one NAME=value per line (optional)', 'textarea');
+    env.rows = 3;
+    name.value = add.typed.name;
+    command.value = add.typed.command;
+    env.value = add.typed.env;
+    s.appendChild(el('p', 'adwarn', 'This runs on the proxy’s machine as your user. Only type a command you trust. Nothing runs until you confirm it on the next step and then press Check.'));
+    var acts = el('div', 'adacts');
+    var go = button('btn primary', 'Review command', function () { review(); });
+    var review = function () {
+      add.typed = { name: String(name.value || ''), command: String(command.value || ''), env: String(env.value || '') };
+      if (!add.typed.command.trim()) { addMsg('error', 'Enter the command first.'); command.focus(); return; }
+      var req = { commandLine: add.typed.command, envLines: add.typed.env };
+      if (add.typed.name.trim()) req.name = add.typed.name.trim();
+      prepareAgent(req, 'command', go);
+    };
+    onEnter(name, review);
+    onEnter(command, review);
+    acts.appendChild(go);
+    s.appendChild(acts);
+  }
+
+  function prepareAgent(req, from, go) {
+    if (add.busy) return;
+    var gen = add.gen;
+    add.busy = true;
+    go.disabled = true;
+    addMsg('', '');
+    acpFetch('prepare', req).then(function (got) {
+      if (!got || gen !== add.gen) return;
+      add.busy = false;
+      go.disabled = false;
+      var view = got.status === 200 ? acpPrepareView(got.json) : null;
+      if (!view) { addMsg('error', acpFailText('The command could not be prepared', got.status, got.json)); return; }
+      add.prepared = { view: view, from: from };
+      showAdd('confirm');
+    });
+  }
+
+  // The second step. What is shown is what the proxy answered it would save,
+  // not what was typed, and the token it gave works once.
+  function drawConfirm(body) {
+    var pr = add.prepared;
+    var v = pr.view;
+    body.appendChild(el('p', 'hint', 'If you add this agent, the proxy may start the command below on its machine each time you press Check or Sign in for it. Read it before you agree.'));
+    var s = addSection(body, v.name);
+    s.appendChild(addCode(v.commandText));
+    if (v.variables) s.appendChild(el('p', 'hint', 'It is started with these variables set: ' + v.variables));
+    s.appendChild(el('p', v.found ? 'adst ok' : 'adst warn', v.program));
+    if (!v.found && v.install) {
+      s.appendChild(el('p', 'hint', 'Install it with:'));
+      s.appendChild(addCode(v.install));
+    }
+    v.warnings.forEach(function (w) { s.appendChild(el('p', 'adwarn', w)); });
+    s.appendChild(el('p', 'hint', v.expires));
+    var acts = el('div', 'adacts');
+    var go = button('btn primary', 'Yes, add this agent', function () {
+      if (add.busy) return;
+      var gen = add.gen;
+      add.busy = true;
+      go.disabled = true;
+      acpFetch('confirm', { token: v.token }).then(function (got) {
+        if (!got || gen !== add.gen) return;
+        add.busy = false;
+        go.disabled = false;
+        var j = got.json;
+        if (got.status !== 200 || !j || j.ok !== true) { addMsg('error', acpFailText('The agent was not added', got.status, j)); return; }
+        add.prepared = null;
+        add.typed = { name: '', command: '', env: '' };
+        if (j.agent && typeof j.agent.id === 'string') {
+          add.catalog.agents = add.catalog.agents.filter(function (a) { return a.id !== j.agent.id; }).concat([j.agent]);
+        }
+        showAdd('agents');
+        addMsg('ok', 'Added ' + v.name + '. Press Check to start it and see whether it is signed in.');
+        readProviders();
+      });
+    });
+    acts.appendChild(go);
+    acts.appendChild(button('btn', 'Cancel', function () { addMsg('', ''); showAdd(pr.from); }));
+    s.appendChild(acts);
+  }
+
+  function drawAgents(body) {
+    body.appendChild(el('p', 'hint', 'Coding agents are programs on the proxy’s machine with their own sign-in. Check starts one for a moment to see whether it is signed in. The proxy does not send your requests through them.'));
+    if (!add.loaded) { body.appendChild(el('p', 'hint', 'Reading the list…')); return; }
+    if (add.notice) body.appendChild(el('p', 'adst warn', add.notice));
+    if (add.catalog.full && !agentsHere()) {
+      body.appendChild(el('p', 'adst warn', peer
+        ? 'You are looking at a linked machine. Agents are checked and changed on the machine they run on, so this list is read-only here.'
+        : 'Agents can be checked and changed only from a browser on the machine the proxy runs on.'));
+    }
+    if (add.catalog.full && !add.catalog.agents.length) body.appendChild(el('p', 'hint', 'No coding agents yet.'));
+    add.catalog.agents.forEach(function (a) { body.appendChild(agentCard(a)); });
+    var acts = el('div', 'adacts');
+    acts.appendChild(button('btn', add.catalog.agents.length ? 'Add another agent' : 'Add an agent', function () { addMsg('', ''); showAdd('choose'); }));
+    body.appendChild(acts);
+  }
+
+  function agentCard(a) {
+    var v = agentRowView(a);
+    var s = el('div', 'adsec');
+    var hd = el('div', 'adhd');
+    hd.appendChild(el('h3', '', v.name));
+    hd.appendChild(el('span', 'tag', v.source));
+    s.appendChild(hd);
+    s.appendChild(addCode(v.commandText));
+    if (v.variables) s.appendChild(el('p', 'hint', 'Variables set: ' + v.variables));
+    if (v.version) s.appendChild(el('p', 'hint', 'It answers as ' + v.version + '.'));
+    if (v.downloads) s.appendChild(el('p', 'hint', v.downloads));
+    if (v.missing) { var gone = el('p', 'adst warn'); gone.textContent = commandDisplay(v.missing); s.appendChild(gone); }
+    if (v.blocked) s.appendChild(el('p', 'adwarn', v.blocked));
+    var st = el('p', v.status.kind ? 'adst ' + v.status.kind : 'adst', v.status.text);
+    st.setAttribute('role', 'status');
+    s.appendChild(st);
+    v.methods.forEach(function (m) {
+      // A method the owner runs in a terminal is shown, never sent.
+      if (m.terminal) s.appendChild(el('p', 'hint', 'To sign in, run this yourself in a terminal: ' + m.name + (m.description ? ' (' + m.description + ')' : '')));
+    });
+    if (!agentsHere()) return s;
+    var acts = el('div', 'adacts');
+    var first;
+    if (v.running) {
+      first = button('btn', 'Cancel check', function () {
+        acpFetch('cancel', { run: v.running }).then(function (got) { if (got && add.open) readProviders(); });
+      });
+      acts.appendChild(first);
+    } else {
+      first = button('btn primary', 'Check', function () { runAgent(a, 'check', null); });
+      acts.appendChild(first);
+      v.methods.forEach(function (m) {
+        if (m.terminal) return;
+        var b = button('btn', 'Sign in: ' + m.name, function () { runAgent(a, 'signin', m.id); });
+        if (m.description) b.title = m.description;
+        acts.appendChild(b);
+      });
+    }
+    first.setAttribute('aria-label', first.textContent + ' ' + v.name);
+    addRefs.focus['go:' + v.id] = first;
+    var armedAt = add.removeArmed[v.id];
+    var armed = armedAt != null && Date.now() - armedAt < REMOVE_CONFIRM_MS;
+    var rm = button(armed ? 'btn rm danger' : 'btn rm', armed ? 'Confirm remove' : 'Remove', function () {
+      // Read afresh: what the button showed when it was drawn may be stale.
+      var now = Date.now();
+      var step = resetClickStep(add.removeArmed[v.id], now, REMOVE_CONFIRM_MS, REMOVE_DOUBLE_CLICK_MS);
+      if (step === 'wait') return;
+      if (step === 'arm') {
+        add.removeArmed[v.id] = now;
+        addRefs.focus['rm:' + v.id].focus();
+        redrawAdd();
+        // The button goes back to Remove by itself once the confirm window is over.
+        var gen = add.gen;
+        setTimeout(function () { if (gen === add.gen && add.view === 'agents') redrawAdd(); }, REMOVE_CONFIRM_MS + 50);
+        return;
+      }
+      delete add.removeArmed[v.id];
+      removeAgent(a, v.name);
+    });
+    rm.setAttribute('aria-label', rm.textContent + ' ' + v.name);
+    addRefs.focus['rm:' + v.id] = rm;
+    acts.appendChild(rm);
+    s.appendChild(acts);
+    return s;
+  }
+
+  function runAgent(a, action, methodId) {
+    var gen = add.gen;
+    var req = { id: a.id, action: action };
+    if (methodId) req.methodId = methodId;
+    acpFetch('run', req).then(function (got) {
+      if (!got || gen !== add.gen) return;
+      var j = got.json;
+      if (got.status !== 200 || !j || j.ok !== true || typeof j.run !== 'string') {
+        addMsg('error', acpFailText(action === 'signin' ? 'The sign-in did not start' : 'The check did not start', got.status, j));
+        return;
+      }
+      addMsg('', '');
+      a.running = j.run;
+      if (add.view === 'agents') redrawAdd();
+      watchRuns();
+    });
+  }
+
+  function removeAgent(a, name) {
+    var gen = add.gen;
+    acpFetch('remove', { id: a.id }).then(function (got) {
+      if (!got || gen !== add.gen) return;
+      var j = got.json;
+      if (got.status !== 200 || !j || j.ok !== true) { addMsg('error', acpFailText('The agent was not removed', got.status, j)); return; }
+      add.catalog.agents = add.catalog.agents.filter(function (x) { return x.id !== a.id; });
+      if (add.view === 'agents') showAdd('agents');
+      addMsg('ok', 'Removed ' + name + '.');
+    });
+  }
+
+  // While a check or sign-in is running, ask how it is going. One timer at a
+  // time, and only while the popup is open: closing it stops the asking, not
+  // the run. A run that has ended is read back with the list, which carries
+  // its result.
+  function runningAgents() {
+    return add.catalog.agents.filter(function (a) { return typeof a.running === 'string' && !!a.running; });
+  }
+
+  function watchRuns() {
+    if (add.runTimer || !add.open || !agentsHere() || !runningAgents().length) return;
+    add.runTimer = setTimeout(function () {
+      add.runTimer = null;
+      var gen = add.gen;
+      var running = runningAgents();
+      var left = running.length;
+      var ended = false;
+      if (!left || !add.open) return;
+      running.forEach(function (a) {
+        acpFetch('status', { run: a.running }).then(function (got) {
+          if (!got || gen !== add.gen) return;
+          var j = got.json;
+          if (!(got.status === 200 && j && j.ok === true && j.state === 'running')) ended = true;
+          if (--left) return;
+          if (ended) readProviders(); else watchRuns();
+        });
+      });
+    }, ADD_RUN_POLL_MS);
+  }
+
+  byId('addDlgClose').addEventListener('click', closeAdd);
+  byId('addDlgBack').addEventListener('click', addBack);
+  byId('addDlg').addEventListener('close', addClosed);
+  // Escape closes the search list first. The popup closes on the next one.
+  byId('addDlg').addEventListener('cancel', function (e) {
+    if (e && (add.swallowEsc || add.listOpen)) {
+      e.preventDefault();
+      add.swallowEsc = false;
+      if (add.listOpen) { add.listOpen = false; add.active = -1; fillList(); }
+    }
+  });
+  // A click on the dimmed page around the popup closes it. The dialog itself
+  // is the target only there: anything inside it is a target of its own.
+  byId('addDlg').addEventListener('click', function (e) {
+    if (e && e.target === byId('addDlg')) closeAdd();
+  });
+
   function showKeybox() {
+    closeAdd();
     if (timer) { clearInterval(timer); timer = null; }
     peerChecked = false;
     document.getElementById('app').style.display = 'none';

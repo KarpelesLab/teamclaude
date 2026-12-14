@@ -33,7 +33,11 @@ const REST_RE = /^([a-z][a-z0-9-]*(?:\/[a-z][a-z0-9-]*)*)(\?[^#]*)?$/;
 // another relay hop — a peer's peers are not ours to reach — and the account
 // store a peer may keep (sync-store.js), which only a sync of its own reads,
 // with the checks and copies its master and backups make (sync-cluster.js).
-const NOT_RELAYED = new Set(['dashboard', 'mcp', 'peers', 'sync-store', 'sync-cluster']);
+// `acp` starts programs on the machine that serves it, and that machine allows
+// it only to a browser on itself. A relayed request reaches a peer behind an
+// SSH tunnel from 127.0.0.1 with no forwarding header, so the peer could not
+// tell it from its own owner's: the relay never carries one.
+const NOT_RELAYED = new Set(['dashboard', 'mcp', 'peers', 'sync-store', 'sync-cluster', 'acp']);
 
 /**
  * @typedef {{ name: string, url: string, apiKey: string }} Peer
