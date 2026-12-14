@@ -271,6 +271,19 @@ This is an interactive-shell alias — it affects `claude` typed at a prompt, no
 
 The Claude Code extension for VS Code starts `claude` itself in its chat panel, so neither the alias nor `run` reaches it there. It takes the proxy settings from its own setting instead: see [VS Code extension](vscode.md). In terminal mode (`claudeCode.useTerminal`) on macOS and Linux, and on Windows in a Git Bash or WSL terminal, it types `claude` into an integrated terminal, where the alias does apply.
 
+### Routing plain `codex` automatically
+
+`run --codex` routes one launch. To route every Codex on the machine, write the [`model_providers` entry](accounts.md#codex-accounts-experimental) into the Codex CLI's own config:
+
+```bash
+teamclaude codex-config              # print the entry
+teamclaude codex-config --install    # or write it to ~/.codex/config.toml (--uninstall to remove)
+```
+
+It goes to `$CODEX_HOME/config.toml` when `CODEX_HOME` is set. The entry is two marked blocks, `model_provider = "teamclaude"` above the first table and the `[model_providers.teamclaude]` table at the end; nothing else in the file is touched, `--install` again rewrites them (after a port change, say), and `--uninstall` removes exactly them. A file that already sets `model_provider`, or defines a `teamclaude` provider of its own, is left unchanged and the command says which line is in the way.
+
+Unlike the `claude` alias, this reaches Codex however it is started, its shared background server included, since that server reads the same file. It also means Codex has no other route while the entry is there: with the proxy down, every Codex session fails until it is back or the entry is removed. Sessions already open keep the config they started with; restart them, and the background server (`codex app-server daemon restart`), to move them.
+
 ## Command reference
 
 ```bash
@@ -280,6 +293,7 @@ teamclaude server            # Start the proxy (--headless for plain logs)
 teamclaude run               # Run Claude Code through the proxy
 teamclaude env               # Print export lines for routing claude yourself
 teamclaude alias             # Print/install a `claude` alias that routes via the proxy
+teamclaude codex-config      # Print/install the Codex config entry that routes codex via the proxy
 teamclaude accounts          # List accounts with subscription tier and token status
 teamclaude status            # Show live proxy status (requires running server)
 teamclaude attach            # Open the live dashboard against a running server

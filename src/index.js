@@ -37,6 +37,7 @@ import { syncAccountsFromDisk } from './sync-accounts.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
+import { printCodexConfig, installCodexConfig, uninstallCodexConfig } from './codex-config.js';
 import { ensureCerts, mitmHosts, caCertPath, hostMode, chainShortfall } from './mitm.js';
 import { Prober, probeApplicable } from './prober.js';
 import { CreditMonitor } from './api-credit.js';
@@ -310,6 +311,10 @@ switch (command) {
     break;
   case 'alias':
     aliasCommand();
+    process.exit(0);
+    break;
+  case 'codex-config':
+    await codexConfigCommand();
     process.exit(0);
     break;
   case 'service':
@@ -2762,6 +2767,37 @@ function aliasCommand() {
   }
 }
 
+// ── codex-config ────────────────────────────────────────────
+
+// The standing form of `run --codex --no-mitm`: the provider entry in the
+// Codex CLI's own config file, so every Codex on the machine reaches the pool.
+async function codexConfigCommand() {
+  try {
+    if (args.includes('--uninstall')) {
+      uninstallCodexConfig();
+      return;
+    }
+    // Read, never created: printing must not write a config as a side effect.
+    const config = await loadConfig();
+    if (!config) {
+      console.error(`No config found at ${getConfigPath()}. Add an account first: teamclaude login --codex`);
+      process.exit(1);
+    }
+    const port = config.proxy?.port;
+    if (!args.includes('--install')) {
+      printCodexConfig({ port });
+      return;
+    }
+    installCodexConfig({ port });
+    if (!(config.accounts || []).some((/** @type {any} */ a) => providerOf(a) === 'codex')) {
+      console.error('[TeamClaude] Note: no Codex account in the pool yet, so nothing can serve Codex. Add one with: teamclaude login --codex');
+    }
+  } catch (/** @type {any} */ err) {
+    console.error(`teamclaude codex-config: ${err.message}`);
+    process.exit(1);
+  }
+}
+
 // ── service ─────────────────────────────────────────────────
 
 async function serviceCommand() {
@@ -3762,6 +3798,10 @@ Commands:
                       overrides, leaving ~/.codex/config.toml alone
   alias               Print a shell alias so plain 'claude' routes via the proxy
                       (--install to write it to your shell rc; --uninstall to remove)
+  codex-config        Print the config.toml entry that points every Codex CLI on
+                      this machine at the proxy (--install to write it to
+                      ~/.codex/config.toml, or $CODEX_HOME; --uninstall to remove).
+                      With it in place Codex fails while the proxy is down
   service <sub>       Run the proxy as a user service that starts at login and
                       restarts on its own: install | uninstall | status | print
                       (LaunchAgent on macOS, systemd --user unit on Linux;

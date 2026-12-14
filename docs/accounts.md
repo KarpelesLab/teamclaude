@@ -434,7 +434,9 @@ teamclaude run --codex              # arguments after -- go to codex
 That sets up either route below for the one launch (see
 [Run the Codex CLI through the proxy](usage.md#run-the-codex-cli-through-the-proxy)).
 To have a plain `codex` reach TeamClaude instead of OpenAI, say so in
-`~/.codex/config.toml`:
+`~/.codex/config.toml`. `teamclaude codex-config --install` writes this entry
+for you, and `--uninstall` removes it (see
+[Routing plain `codex` automatically](usage.md#routing-plain-codex-automatically)):
 
 ```toml
 model_provider = "teamclaude"
