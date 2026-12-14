@@ -147,8 +147,10 @@ test('a damaged weekly row whose reset passes does not offer a Fable-exhausted a
   for (let i = 0; i < 3; i++) assert.equal(am.getActiveAccount(null, FABLE)?.name, undefined, `call ${i + 1}`);
 });
 
-// A reading that arrives without a reset, before the damaged row's reset, takes
-// that reset, so the cap it sets ends there, also after a restart.
+// A header reading, or a Claude probe of the shared weekly window, that arrives
+// without a reset before the damaged row's reset takes that reset, so the cap
+// it sets ends there, also after a restart. A Codex usage probe or a Claude
+// family probe replaces the reset instead, with null when it states none.
 const replacements = [
   { path: 'Claude header', field: 'unified7d', accounts: () => [oauth('a', { id: 'id-a', accountUuid: 'p1', maxUsage: 0.9 })],
     row: { id: 'id-a', accountUuid: 'p1' },
