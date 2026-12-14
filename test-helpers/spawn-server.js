@@ -71,7 +71,8 @@ function probe(host, port) {
  * keeps it. A test that needs a second refusing port, or has a config whose
  * own listener port is a candidate, passes the ports it already uses as
  * `exclude`: the server drops a routing or upstream proxy that names its own
- * listener, and the request it was meant to stop then goes direct.
+ * listener, and the request it was meant to stop then takes the fleet's
+ * egress, which is direct when no fleet proxy applies.
  *
  * It can throw, so call it before opening anything the test has to close.
  * @param {{ exclude?: number[] }} [opts]
