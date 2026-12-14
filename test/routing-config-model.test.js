@@ -787,27 +787,35 @@ test('O2: a cursor the cap keeps off both attempts of a billing failover is not 
   // billing and `c` serves the failover, so the cap keeps `a` out of both
   // attempts and it is never read. Its roll is then no reason to leave it,
   // and the next plain request stays on `a`.
-  const history = {
-    seed: 0, start, fableRoute: null,
-    accounts: [{ ...acct('a', 30 * H), hidden7d: true, maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H), acct('c', 50 * H)],
-    steps: [
-      { at: start, op: 'idle', restart: true },
-      { at: start + MIN, op: 'usage', id: 'a', u7d: 0.1, f: 0.6 },
-      { at: start + 2 * MIN, op: 'fault', kind: 'billing', c: 'c1', model: OPUS, advisor: FABLE },
-      { at: start + 3 * MIN, op: 'roll', id: 'a', fable: false },
-      { at: start + 20 * MIN, op: 'request', c: 'c2', model: OPUS },
-    ],
-  };
-  // Under "prefer" too the cap keeps `a` out of both attempts.
-  for (const mode of ['strict', 'prefer']) {
-    const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: mode });
-    /** @type {any[]} */
-    let trace = [];
-    try { trace = run(t, row, history, []); } catch (e) {
-      if (e instanceof Broken) assert.fail(`${mode}: ${explain(t, e, row, history, [])}`);
-      throw e;
+  // With O25's advised request first, `b` is the advisor route's last account.
+  // The first attempt excludes only `a`, so a manager that checks the
+  // exclusions against that route rather than the cursor reads `a` early.
+  for (const advisedFirst of [false, true]) {
+    const history = {
+      seed: 0, start, fableRoute: null,
+      accounts: [{ ...acct('a', 30 * H), hidden7d: true, maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H), acct('c', 50 * H)],
+      steps: [
+        { at: start, op: 'idle', restart: true },
+        { at: start + MIN, op: 'usage', id: 'a', u7d: 0.1, f: 0.6 },
+        ...advisedFirst ? [{ at: start + 90_000, op: 'request', c: 'c0', model: OPUS, advisor: FABLE }] : [],
+        { at: start + 2 * MIN, op: 'fault', kind: 'billing', c: 'c1', model: OPUS, advisor: FABLE },
+        { at: start + 3 * MIN, op: 'roll', id: 'a', fable: false },
+        { at: start + 20 * MIN, op: 'request', c: 'c2', model: OPUS },
+      ],
+    };
+    const routes = [...advisedFirst ? [['b', undefined]] : [], ['b', 'c'], ['a', undefined]];
+    // Under "prefer" too the cap keeps `a` out of both attempts.
+    for (const mode of ['strict', 'prefer']) {
+      const label = `${mode}${advisedFirst ? ', advised request first' : ''}`;
+      const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: mode });
+      /** @type {any[]} */
+      let trace = [];
+      try { trace = run(t, row, history, []); } catch (e) {
+        if (e instanceof Broken) assert.fail(`${label}: ${explain(t, e, row, history, [])}`);
+        throw e;
+      }
+      assert.deepEqual(trace.map(d => [d.d, d.to]), routes, `${label}: the scenario did not route as built`);
     }
-    assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', 'c'], ['a', undefined]], `${mode}: the scenario did not route as built`);
   }
 });
 
