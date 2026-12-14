@@ -22,9 +22,11 @@ import { childEnvWithoutProxy } from '../test-helpers/env.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
-// The config's own port, which nothing listens on. The refusing ports the tests
-// use must differ from it: the CLI treats a proxy at this address as a loop.
-const LISTENER_PORT = 3;
+// The config's own port, probed so that it refuses. After a write the CLI posts
+// a reload notification there and waits for the answer, so a listener that
+// never answers would hold it open. The refusing ports the tests use must
+// differ from it: the CLI treats a proxy at this address as a loop.
+const LISTENER_PORT = await closedPort();
 
 async function writeConfig(accounts, { upstream = 'https://api.anthropic.com', upstreamProxy = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-routing-'));
