@@ -212,3 +212,18 @@ export function modelFallbackFor(accountManager, rules, state, ctx, { poolDry = 
   if (!accounts.some(a => (!a.afterResets || ctx.reserveOpen) && accountManager._isAvailable(a, rule.to))) return null;
   return { family, to: rule.to };
 }
+
+/**
+ * The `x-teamclaude-model-fallback` response header: `<requested>; to=<served>`.
+ * The requested name is the client's own text and the served one the
+ * operator's: a control or non-Latin-1 character in either would make
+ * writeHead throw once upstream has already answered, so each is reduced to
+ * visible ASCII (and loses `;`, the separator) and bounded.
+ * @param {unknown} from the model the client asked for
+ * @param {unknown} to the model that served
+ * @returns {string}
+ */
+export function modelFallbackHeader(from, to) {
+  const name = (/** @type {unknown} */ v) => String(v ?? '').replace(/[^\x21-\x7e]|;/g, '?').slice(0, 128);
+  return `${name(from)}; to=${name(to)}`;
+}

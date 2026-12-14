@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-import { resolveModelFallback, modelFallbackFor, ModelFallbackState, DEFAULT_RETURN_BELOW } from '../src/model-fallback.js';
+import { resolveModelFallback, modelFallbackFor, modelFallbackHeader, ModelFallbackState, DEFAULT_RETURN_BELOW } from '../src/model-fallback.js';
 
 const H = 3600_000, DAY = 24 * H;
 const FABLE = 'claude-fable-5-2';
@@ -218,4 +218,14 @@ test('other providers, other families and requests with no model are never moved
   assert.equal(modelFallbackFor(am, rules, state, { model: FABLE, provider: 'codex' }, { poolDry: true }), null);
   assert.equal(modelFallbackFor(am, rules, state, { model: FABLE, pinnedIndex: 0 }, { poolDry: true }), null);
   assert.equal(modelFallbackFor(am, new Map(), state, { model: FABLE }, { poolDry: true }), null);
+});
+
+test('the response header carries only what a header value may hold', () => {
+  assert.equal(modelFallbackHeader('claude-fable-5-2', 'claude-opus-5-5'), 'claude-fable-5-2; to=claude-opus-5-5');
+  // The requested name is the client's text: a line break or a character
+  // outside Latin-1 would make writeHead throw after upstream answered.
+  const value = modelFallbackHeader('claude-fable\r\nx-injected: 1;\u{1F600}', 'claude-opus-5-5');
+  assert.match(value, /^[\x20-\x7e]+$/);
+  assert.equal(value.split(';').length, 2);
+  assert.ok(modelFallbackHeader('fable-' + 'x'.repeat(500), 'o').length < 150);
 });

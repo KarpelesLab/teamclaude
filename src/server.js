@@ -11,7 +11,7 @@ import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
 import { sanitizeTools, toolPrefixesToStrip, stripToolBetas } from './tool-sanitize.js';
-import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor } from './model-fallback.js';
+import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor, modelFallbackHeader } from './model-fallback.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
@@ -6155,7 +6155,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     }
 
     // The response's `model` is the fallback's; this says what was asked for.
-    if (ctx.fallbackFrom) responseHeaders['x-teamclaude-model-fallback'] = `${ctx.fallbackFrom}; to=${ctx.model}`;
+    if (ctx.fallbackFrom) responseHeaders['x-teamclaude-model-fallback'] = modelFallbackHeader(ctx.fallbackFrom, ctx.model);
 
     res.writeHead(upstreamRes.status, responseHeaders);
 
