@@ -120,9 +120,9 @@ for (const [what, arm, extra] of [
 // and that weekly reset have both passed since: upstream's verdict, still
 // fresh, keeps every normal path off it. With the revalidation probe spent as
 // well, only this fallback brings it back, on the lapsed weekly reset. Every
-// account after the first is set up as `reset` is, its weekly reset 5 s before
-// that of the account listed ahead of it.
-function fallbackFleet(t, accounts = [oauth('busy'), oauth('reset')], options = {}, logs = []) {
+// account after the first is set up as `reset` is, its weekly reset `resetIn(i)`
+// seconds out, all of them lapsed by the tick.
+function fallbackFleet(t, accounts = [oauth('busy'), oauth('reset')], options = {}, logs = [], resetIn = i => 95 - 5 * i) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2030, 0, 1) });
   const log = console.log;
   console.log = (...args) => { logs.push(args.join(' ')); };
@@ -134,7 +134,7 @@ function fallbackFleet(t, accounts = [oauth('busy'), oauth('reset')], options = 
     am.updateQuota(i, {
       'anthropic-ratelimit-unified-status': 'rejected',
       'anthropic-ratelimit-unified-7d-status': 'rejected',
-      'anthropic-ratelimit-unified-7d-reset': String(Date.now() / 1000 + 95 - 5 * i),
+      'anthropic-ratelimit-unified-7d-reset': String(Date.now() / 1000 + resetIn(i)),
     }, null, 429);
     am.markRateLimited(i, 60);
   }
@@ -197,6 +197,18 @@ for (const [advisor, revived] of [[null, 'early'], ['claude-sonnet-4-6', 'late']
     const logs = [];
     const sonnetOnLate = { name: 'sonnet', match: ['*sonnet*'], accounts: ['late'] };
     const am = fallbackFleet(t, [oauth('busy'), oauth('late'), oauth('early')], { routes: [sonnetOnLate] }, logs);
+    assert.equal(am.getActiveAccount(null, 'claude-opus-5', advisor)?.name, revived);
+    if (advisor) assert.ok(!advisorGivenUp(logs, advisor));
+  });
+}
+
+// The earliest eligible reset is listed ahead of another lapsed one here. A
+// fallback that takes the last eligible account fails these tests.
+for (const [advisor, revived] of [[null, 'first'], ['claude-sonnet-4-6', 'early']]) {
+  test(`the soonest-reset fallback revives the earliest reset ahead of a later one ${advisor ? 'the advisor model\'s route allows' : 'for a request with no advisor'}`, t => {
+    const logs = [];
+    const sonnetOnBoth = { name: 'sonnet', match: ['*sonnet*'], accounts: ['early', 'late'] };
+    const am = fallbackFleet(t, [oauth('busy'), oauth('first'), oauth('early'), oauth('late')], { routes: [sonnetOnBoth] }, logs, i => 75 + 5 * i);
     assert.equal(am.getActiveAccount(null, 'claude-opus-5', advisor)?.name, revived);
     if (advisor) assert.ok(!advisorGivenUp(logs, advisor));
   });
