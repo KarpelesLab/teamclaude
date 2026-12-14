@@ -232,7 +232,7 @@ const PERSISTED_QUOTA_FIELDS = [
   'unified5hReset', 'unified7dReset', 'unified7dSonnetReset', 'unified7dFableReset',
   'unified5hSeenAt', 'unified7dSeenAt',
   'unified7dSonnetSeenAt', 'unified7dFableSeenAt',
-  'unifiedStatus', 'unifiedStatusSeenAt',
+  'unifiedStatus', 'unifiedStatusSeenAt', 'unifiedStatusWindows',
   'tokensLimit', 'tokensRemaining', 'requestsLimit', 'requestsRemaining', 'resetsAt',
   'scopedWeekly',
   // Codex free rate-limit reset credits and Claude banked usage-limit resets,
@@ -264,6 +264,8 @@ const isFiniteNumber = v => typeof v === 'number' && Number.isFinite(v);
 /** @param {unknown} v @returns {v is Record<string, any>} */
 const isPlainObject = v => v != null && typeof v === 'object' && !Array.isArray(v);
 const DATE_MAX_MS = 8.64e15;
+// The shared windows a per-window status header can name.
+const STATUS_WINDOWS = ['5h', '7d'];
 /** @param {(v: unknown) => boolean} check */
 const keptIf = check => (/** @type {unknown} */ v) => (check(v) ? v : null);
 
@@ -290,6 +292,8 @@ const RESTORED_QUOTA_VALUES = {
   unified5hSeenAt: keptIf(isFiniteNumber), unified7dSeenAt: keptIf(isFiniteNumber),
   unified7dSonnetSeenAt: keptIf(isFiniteNumber), unified7dFableSeenAt: keptIf(isFiniteNumber),
   unifiedStatusSeenAt: keptIf(isFiniteNumber),
+  // Anything else restores as null: a verdict naming no window, which any reset ends.
+  unifiedStatusWindows: keptIf(v => Array.isArray(v) && v.length > 0 && v.every(w => STATUS_WINDOWS.includes(w))),
   tokensRemaining: keptIf(isFiniteNumber), requestsRemaining: keptIf(isFiniteNumber),
   resetsAt: keptIf(v => typeof v === 'string'),
   sessionWindowStated: keptIf(v => typeof v === 'boolean'),
@@ -485,7 +489,7 @@ function modelDenialKey(model) {
  * is gone nothing else would clear it before it went stale: the expiry sweep
  * that drops it with an expiring reading has no reading left to expire.
  *
- * @param {{sessionWindowStated: boolean|null, unified5h: number|null, unified5hReset: number|null, unified5hSeenAt: number|null, unifiedStatus?: string|null, unifiedStatusSeenAt?: number|null}} q
+ * @param {{sessionWindowStated: boolean|null, unified5h: number|null, unified5hReset: number|null, unified5hSeenAt: number|null, unifiedStatus?: string|null, unifiedStatusSeenAt?: number|null, unifiedStatusWindows?: string[]|null}} q
  * @param {{session: boolean, weekly: boolean, clear?: boolean, rejectionExplained?: boolean}} stated
  */
 function noteSessionWindow(q, { session, weekly, clear = false, rejectionExplained = false }) {
@@ -498,12 +502,30 @@ function noteSessionWindow(q, { session, weekly, clear = false, rejectionExplain
       q.unified5h = null;
       q.unified5hReset = null;
       q.unified5hSeenAt = null;
-      if (hadReading && q.unifiedStatus === 'rejected' && !rejectionExplained) {
-        q.unifiedStatus = null;
-        q.unifiedStatusSeenAt = null;
-      }
+      if (hadReading && q.unifiedStatus === 'rejected' && !rejectionExplained) endStatusWindow(q, '5h');
     }
   }
+}
+
+/**
+ * A shared window has ended. The stored verdict ends with it unless its
+ * response named only other windows as refusing: a weekly rejection is not
+ * lifted by a 5-hour reset, nor a 5-hour one by a weekly reset. A verdict that
+ * named no window (an older state file, or a response without per-window
+ * statuses) is taken to be about every shared window, so any reset ends it.
+ *
+ * @param {{unifiedStatus?: string|null, unifiedStatusSeenAt?: number|null, unifiedStatusWindows?: string[]|null}} q
+ * @param {string} window
+ */
+function endStatusWindow(q, window) {
+  const rest = (q.unifiedStatusWindows ?? []).filter(w => w !== window);
+  if (rest.length) {
+    q.unifiedStatusWindows = rest;
+    return;
+  }
+  q.unifiedStatus = null;
+  q.unifiedStatusSeenAt = null;
+  q.unifiedStatusWindows = null;
 }
 
 function emptyQuota() {
@@ -544,6 +566,9 @@ function emptyQuota() {
     // /teamclaude/quota (quota-summary.js).
     backend: null,
     unifiedStatusSeenAt: null,  // ms timestamp of the response that reported it
+    // The shared windows ('5h', '7d') a `rejected` verdict's response named as
+    // refusing; null when it named none (see endStatusWindow).
+    unifiedStatusWindows: /** @type {string[]|null} */ (null),
     // Every model-scoped weekly bucket the usage endpoint named, keyed by its
     // own display_name (lowercased): { fable: { utilization, resetAt }, ... }.
     // Upstream owns this list and it changes, so it is learned rather than
@@ -6281,8 +6306,7 @@ export class AccountManager {
       q.unified5hSeenAt = null;
       // `rejected` describes the shared buckets and this is one of them: a
       // 5-hour rejection must not outlive the 5-hour window it was about.
-      q.unifiedStatus = null;
-      q.unifiedStatusSeenAt = null;
+      endStatusWindow(q, '5h');
       changed = true;
     } else if (noSessionWindow && q.unified5h != null && !q.unified5hReset) {
       // A session reading with no reset on a plan that meters no session
@@ -6303,8 +6327,7 @@ export class AccountManager {
       q.unified7d = null;
       q.unified7dReset = null;
       q.unified7dSeenAt = null;
-      q.unifiedStatus = null;
-      q.unifiedStatusSeenAt = null;
+      endStatusWindow(q, '7d');
       changed = true;
     }
     if (q.unified7dSonnet != null && q.unified7dSonnetReset && now >= q.unified7dSonnetReset) {
@@ -6379,6 +6402,7 @@ export class AccountManager {
       else if (now >= q.unifiedStatusSeenAt + this.statusStaleMs) {
         q.unifiedStatus = null;
         q.unifiedStatusSeenAt = null;
+        q.unifiedStatusWindows = null;
         changed = true;
       }
     }
@@ -7231,6 +7255,8 @@ export class AccountManager {
       // header-derived string.
       account.quota.unifiedStatus = uStatus === 'rejected' && sharedSaidAllowed ? 'allowed' : safeLine(uStatus, 32);
       account.quota.unifiedStatusSeenAt = Date.now();
+      const refusing = STATUS_WINDOWS.filter(w => headers[`anthropic-ratelimit-unified-${w}-status`] === 'rejected');
+      account.quota.unifiedStatusWindows = account.quota.unifiedStatus === 'rejected' && refusing.length ? refusing : null;
     }
 
     // Standard rate limits (API key accounts)
@@ -7886,6 +7912,7 @@ export class AccountManager {
     if (!account || account.quota.unifiedStatus !== 'rejected') return;
     account.quota.unifiedStatus = null;
     account.quota.unifiedStatusSeenAt = null;
+    account.quota.unifiedStatusWindows = null;
     console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" upstream rejection cleared — it no longer applies`);
   }
 
