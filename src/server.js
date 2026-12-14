@@ -4374,10 +4374,12 @@ export async function peekStreamFailure(stream, bounds = {}) {
   const verdict = { decided: false, failureCode: null };
   const decoder = new TextDecoder();
   const scanner = createSseLineScanner((/** @type {string} */ line) => {
-    if (verdict.decided || !line.startsWith('data: ')) return;
+    if (verdict.decided) return;
+    const payload = sseDataPayload(line);
+    if (payload == null) return;
     /** @type {any} */
     let data;
-    try { data = JSON.parse(line.slice(6)); } catch { verdict.decided = true; return; }
+    try { data = JSON.parse(payload); } catch { verdict.decided = true; return; }
     const type = typeof data?.type === 'string' ? data.type : '';
     if (SSE_UNCOMMITTED_EVENTS.has(type)) return;
     const code = type === 'response.failed' || type === 'error' ? streamFailureCode(data) : null;
@@ -6603,6 +6605,20 @@ export function createSseLineScanner(onLine, maxChars = SSE_MAX_LINE_CHARS) {
 // is mostly text deltas, and the settled figures arrive on one event near the end
 // with no header or marker to find it by.
 //
+/**
+ * The value of an SSE `data:` line, or null for any other line. The space after
+ * the colon is optional in the SSE format and only one is stripped: Anthropic
+ * writes `data: {…}`, but an Anthropic-compatible backend may write `data:{…}`
+ * (Kimi does), and its usage and in-band failures must read the same.
+ * Exported for tests.
+ * @param {string} line
+ * @returns {string|null}
+ */
+export function sseDataPayload(line) {
+  if (!line.startsWith('data:')) return null;
+  return line.charCodeAt(5) === 32 ? line.slice(6) : line.slice(5);
+}
+
 // Reads one `data:` line. Both dialects carry exactly one per event, so a line
 // is an event for this purpose, and the scanner above never has to hold more.
 /**
@@ -6616,10 +6632,11 @@ export function createSseLineScanner(onLine, maxChars = SSE_MAX_LINE_CHARS) {
  * @param {{failed: string|null}|null} [outcome] this stream's first reported failure, set once
  */
 function parseSSEDataLine(line, account, accountManager, onUsage = null, merged = null, responsesTurn = null, onMessage = null, outcome = null) {
-  if (!line.startsWith('data: ')) return;
+  const payload = sseDataPayload(line);
+  if (payload == null) return;
 
   try {
-    const data = JSON.parse(line.slice(6));
+    const data = JSON.parse(payload);
     // Either dialect's own failure report, kept apart from the hop decision
     // (peekStreamFailure): any failure counts here, not only the codes worth a
     // hop, and wherever in the stream it arrives.
