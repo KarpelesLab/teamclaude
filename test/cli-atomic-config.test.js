@@ -30,9 +30,12 @@ const racePreload = new URL('../test-helpers/config-race.js', import.meta.url).h
 
 // Each test that routes accounts looks up a second refusing port of its own:
 // the server ignores an account routing that names its own listener (see
-// closedPort). Looked up here, it would stop every test in the file from
-// registering when only one candidate refuses.
-const listenerPort = await closedPort();
+// closedPort). Neither port is looked up at load: a failed probe there would
+// stop every test in the file from registering, including those that open
+// no port.
+/** @type {Promise<number>|undefined} */
+let listenerLookup;
+const listenerPort = () => (listenerLookup ??= closedPort());
 
 const baseConfig = (port) => ({
   proxy: { port, apiKey: 'tc-test' },
@@ -68,7 +71,7 @@ function rotatedConfig(port) {
  * and `diskEdit` what the file held differently before it.
  */
 async function stageRace(serverEdit = () => {}, diskEdit = () => {}) {
-  const port = listenerPort;
+  const port = await listenerPort();
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-cli-atomic-'));
   const configPath = join(dir, 'config.json');
   const racePath = join(dir, 'server-save.json');
@@ -269,7 +272,7 @@ const assertRoutedNowhere = (/** @type {{ stdout: string }} */ res, /** @type {n
 };
 
 test('accounts on a file without ids keeps what another writer saved before its locked read', async () => {
-  const routingPort = await closedPort({ exclude: [listenerPort] });
+  const routingPort = await closedPort({ exclude: [await listenerPort()] });
   const nowhere = routeNowhere(routingPort);
   const { saved, res } = await runAcrossRace(['accounts'], config => {
     config.accounts.push({
@@ -291,7 +294,7 @@ test('accounts on a file without ids keeps what another writer saved before its 
 // on disk after one run, each row its own, and a second run finds nothing to
 // write and leaves the file byte for byte.
 test('accounts writes the ids a file lacks, once', async () => {
-  const routingPort = await closedPort({ exclude: [listenerPort] });
+  const routingPort = await closedPort({ exclude: [await listenerPort()] });
   const nowhere = routeNowhere(routingPort);
   const { configPath } = await stageRace(undefined, config => {
     nowhere(config);
@@ -326,7 +329,7 @@ test('accounts on a first run creates the config, with no accounts', async () =>
 // made. Locking on every run would make `accounts` wait out another process's
 // hold on the lock (2 s) and print the warning, for a read.
 test('accounts on a file that carries every id takes no config lock', async () => {
-  const routingPort = await closedPort({ exclude: [listenerPort] });
+  const routingPort = await closedPort({ exclude: [await listenerPort()] });
   const nowhere = routeNowhere(routingPort);
   const staged = await stageRace(nowhere, nowhere);
   const before = await readFile(staged.configPath, 'utf8');

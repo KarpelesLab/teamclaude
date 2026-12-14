@@ -25,14 +25,18 @@ const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 // The config's own port, probed so that it refuses. After a write the CLI posts
 // a reload notification there and waits for the answer, so a listener that
 // never answers would hold it open. The refusing ports the tests use must
-// differ from it: the CLI treats a proxy at this address as a loop.
-const LISTENER_PORT = await closedPort();
+// differ from it: the CLI treats a proxy at this address as a loop. Probed on
+// first use rather than at load, where a failed probe would stop every test in
+// the file from registering.
+/** @type {Promise<number>|undefined} */
+let listenerLookup;
+const listenerPort = () => (listenerLookup ??= closedPort());
 
 async function writeConfig(accounts, { upstream = 'https://api.anthropic.com', upstreamProxy = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-routing-'));
   const path = join(dir, 'config.json');
   const config = {
-    proxy: { port: LISTENER_PORT, apiKey: 'tc-test' },
+    proxy: { port: await listenerPort(), apiKey: 'tc-test' },
     upstream,
     upstreamProxy,
     accounts,
@@ -276,7 +280,7 @@ test('routing <name> <url> tests the proxy first, and saves one that answers', a
 });
 
 test('routing <name> <url> refuses a proxy that does not answer, and changes nothing', async () => {
-  const dead = await closedPort({ exclude: [LISTENER_PORT] });
+  const dead = await closedPort({ exclude: [await listenerPort()] });
   const configPath = await writeConfig([
     { name: 'a@example.com', type: 'apikey', apiKey: 'k1', routing: 'socks5://working.example.com:1080' },
   ]);
@@ -294,7 +298,7 @@ test('routing <name> <url> refuses a proxy that does not answer, and changes not
 });
 
 test('routing <name> --check tests the stored routing on request, and only on request', async () => {
-  const dead = await closedPort({ exclude: [LISTENER_PORT] });
+  const dead = await closedPort({ exclude: [await listenerPort()] });
   const origin = startOrigin();
   const originPort = await listen(origin);
   const connects = [];
@@ -344,7 +348,7 @@ test('--routing=URL is read, and a --routing with no URL is refused rather than 
 });
 
 test('login --api --routing refuses a proxy that does not answer, before it asks for the key', async () => {
-  const dead = await closedPort({ exclude: [LISTENER_PORT] });
+  const dead = await closedPort({ exclude: [await listenerPort()] });
   const configPath = await writeConfig([]);
   const res = await runCli(configPath, ['login', '--api', '--name', 'r@example.com', '--routing', `socks5://127.0.0.1:${dead}`], { stdin: 'sk-ant-test\n' });
   assert.equal(res.code, 1);
@@ -391,7 +395,7 @@ function assertRefusedAtFleet(/** @type {{ stdout: string, stderr: string }} */ 
 test('import --name <unrouted account> borrows nothing', async () => {
   // The fleet path is pointed at a port nothing listens on, so the unrouted
   // profile lookup fails there instead of reaching the real host.
-  const fleet = await closedPort({ exclude: [LISTENER_PORT] });
+  const fleet = await closedPort({ exclude: [await listenerPort()] });
   const connects = [];
   const socks = startSocks5(connects, { refuse: true });
   const socksPort = await listen(socks);
@@ -418,7 +422,7 @@ test('--routing none sends the profile lookup through fleet egress and clears th
   // The way out when a stored proxy is dead and the account needs a new
   // sign-in. Read before the URL parse, which takes a bare word for a proxy
   // HOST: `none` would otherwise become http://none:8080.
-  const fleet = await closedPort({ exclude: [LISTENER_PORT] });
+  const fleet = await closedPort({ exclude: [await listenerPort()] });
   const connects = [];
   const socks = startSocks5(connects, { refuse: true });
   const socksPort = await listen(socks);
