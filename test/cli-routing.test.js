@@ -408,7 +408,7 @@ test('import --name <unrouted account> borrows nothing', async () => {
   }
 });
 
-test('--routing none signs in without a proxy and clears the one the entry had', async () => {
+test('--routing none sends the profile lookup through fleet egress and clears the stored routing', async () => {
   // The way out when a stored proxy is dead and the account needs a new
   // sign-in. Read before the URL parse, which takes a bare word for a proxy
   // HOST: `none` would otherwise become http://none:8080.
