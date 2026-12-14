@@ -75,7 +75,12 @@ for (const order of ['probe first', 'sweep first']) for (const u of [0.99, 'n/a'
       { id: 'id-b', accountUuid: 'p2', quota: { unified5h: 0.2, unified5hReset: start + 4 * H, unified7d: 0.1, unified7dReset: start + 58 * H } },
     ]));
     am.currentIndex = 1;
-    t.mock.timers.tick(H);
+    // A sweep just before the reset must leave the cursor on `b`, so the
+    // switch below comes from the reset and not from the damaged reading.
+    t.mock.timers.tick(H - 1);
+    am.refreshExpiredQuotas();
+    assert.equal(am.currentIndex, 1);
+    t.mock.timers.tick(1);
     const probe = () => am.applyUsageData(0, normalizeUsagePayload({
       five_hour: { utilization: 0, resets_at: null }, seven_day: { utilization: 50, resets_at: new Date(start + 6 * H).toISOString() },
     }));
