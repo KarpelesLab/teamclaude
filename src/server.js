@@ -2288,7 +2288,7 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 const CLIENT_CREDENTIAL_PATHS = [
   '/api/auth/trusted_devices/',
   '/v1/privacy-consents/',
-  '/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
+  '/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
 ];
 
 // Bootstrap, policy, feature flags and registry access belong to the client
