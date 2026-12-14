@@ -762,7 +762,14 @@ test('O25: a billing failover reads a cursor its first attempt left at the advis
   // failover reading the cursor.
   /** @type {[number, string|null][]} */
   const cursors = [];
-  const seen = (/** @type {any} */ ctx) => { if (!ctx.failover && (ctx.i === 2 || ctx.i === 3)) cursors.push([ctx.i, ctx.curAfter]); };
+  // The driver serves the failover without the server's admission re-check,
+  // so the test checks that `a` passes it.
+  /** @type {unknown[]} */
+  const bars = [];
+  const seen = (/** @type {any} */ ctx) => {
+    if (ctx.failover) bars.push(ctx.bars);
+    else if (ctx.i === 2 || ctx.i === 3) cursors.push([ctx.i, ctx.curAfter]);
+  };
   /** @type {any[]} */
   let trace = [];
   try { trace = run(t, row, history, [], { seen }); } catch (e) {
@@ -771,6 +778,7 @@ test('O25: a billing failover reads a cursor its first attempt left at the advis
   }
   assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', undefined], ['b', 'a'], ['b', undefined]], 'the scenario did not route as built');
   assert.deepEqual(cursors, [[2, 'a'], [3, 'a']], 'a first attempt moved the cursor off `a`');
+  assert.deepEqual(bars, [null], 'admission would refuse the failover on `a`');
 });
 
 // Built by hand to catch a manager that reads a cursor its exclusions keep it

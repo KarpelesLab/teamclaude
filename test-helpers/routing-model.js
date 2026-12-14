@@ -1383,7 +1383,9 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
     // capped accounts as they stand once the refused account is held.
     if (preempting && cur != null && cur !== acc.id && !adv?.excluded.has(cur)) restOn(curObs, /** @type {Fed} */ (fed.get(cur)), model, fed, lapsed.get(cur), step);
     const alt = am.getActiveAccount(new Set([acc.index]), model, adv?.advisor ?? null, c, undefined, selection);
-    if (!ctx.edge) check({ ...ctx, failover: true, kind, from: acc.id, d: alt?.id ?? '-', adv, view: undefined });
+    // `bars` is the cap the server's admission re-check would refuse `alt` on,
+    // which this driver does not apply before serving it.
+    if (!ctx.edge) check({ ...ctx, failover: true, kind, from: acc.id, d: alt?.id ?? '-', adv, view: undefined, bars: alt ? am.capBars(alt, model, adv?.advisor ?? null) : null });
     // A walk that moves the cursor takes its first reading and arms probing
     // there before the failover is sent, so before its response is read.
     const was = cur;
