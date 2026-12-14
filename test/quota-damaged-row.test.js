@@ -238,14 +238,20 @@ test('a damaged Codex weekly row stays in the cohort of its saved reset', t => {
 
 test('keep-warm skips an account whose damaged session row still has a future reset', async t => {
   const start = clock(t);
-  const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1' })], 0.98, STALE);
+  // The token outlives the advance below, so no refresh is attempted.
+  const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: start + 30 * DAY })], 0.98, STALE);
   am.restoreQuotaState(roundTrip([{ id: 'id-a', accountUuid: 'p1', quota: {
     sessionWindowStated: true, unified5h: 'n/a', unified5hReset: start + 2 * H,
   } }]));
+  // Startup selection sweeps before the warmer starts.
+  am.selectActiveAccount();
   const calls = [];
   const warmer = new Warmer(am, { intervalMs: 0, port: 3456, apiKey: 'tc-key', spawnFn: async spec => { calls.push(spec); return 0; }, log: () => {} });
   await warmer.warmAll();
   assert.equal(calls.length, 0);
+  t.mock.timers.tick(2 * H);
+  await warmer.warmAll();
+  assert.equal(calls.length, 1, 'the account is warmed once its reset passes');
 });
 
 // A response or probe can restate a damaged row's reset at another precision;
