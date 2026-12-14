@@ -38,7 +38,8 @@ import { syncAccountsFromDisk } from './sync-accounts.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
-import { ensureCerts, mitmHosts, caCertPath } from './mitm.js';
+import { printCodexConfig, installCodexConfig, uninstallCodexConfig } from './codex-config.js';
+import { ensureCerts, mitmHosts, caCertPath, hostMode, chainShortfall } from './mitm.js';
 import { Prober, probeApplicable } from './prober.js';
 import { CreditMonitor } from './api-credit.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
@@ -63,6 +64,7 @@ import { modelLabel } from './model.js';
 import { cacheUsageLabel } from './usage-label.js';
 import { statusLabel } from './error-type.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
+import { buildCodexLaunch, codexHasNoDaemon } from './codex-env.js';
 import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
 import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath } from './service.js';
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
@@ -312,6 +314,10 @@ switch (command) {
     break;
   case 'alias':
     aliasCommand();
+    process.exit(0);
+    break;
+  case 'codex-config':
+    await codexConfigCommand();
     process.exit(0);
     break;
   case 'service':
@@ -1888,6 +1894,10 @@ async function envCommand() {
 
 async function runCommand() {
   const config = await loadOrCreateConfig();
+  // The host a Codex subscription's inference goes to (provider.js). Declared
+  // here, not at module level: the command switch at the top of this file runs
+  // before any `const` below it is initialized.
+  const CODEX_HOST = 'chatgpt.com';
 
   // Args after 'run'. teamclaude flags (e.g. --no-mitm) are recognized only
   // before an optional `--` separator; everything after `--` goes verbatim to
@@ -1905,9 +1915,19 @@ async function runCommand() {
     process.exit(1);
   }
   const autoFallback = tcFlags.includes('--auto-fallback');
-  const claudeArgs = sep >= 0
+  // --codex launches the Codex CLI instead of Claude Code, against the pool's
+  // Codex accounts. Same proxy, same two routes, same pin.
+  const codex = tcFlags.includes('--codex');
+  const client = codex ? 'codex' : 'claude';
+  let claudeArgs = sep >= 0
     ? rest.slice(sep + 1)
-    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback');
+    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--codex');
+  // Nothing would serve the session: said here, rather than left to Codex to
+  // report as a 4xx from a pool that has no account for it.
+  if (codex && !(config.accounts || []).some((/** @type {any} */ a) => providerOf(a) === 'codex')) {
+    console.error('[TeamClaude] No Codex account in the pool. Add one with: teamclaude login --codex');
+    process.exit(1);
+  }
 
   // Route through the proxy when it's up. When it's down we refuse by default —
   // silently launching claude directly hides that requests are bypassing the
@@ -1934,7 +1954,44 @@ async function runCommand() {
   // also pins (shipped in 1.1.10). TC_ACCT is the supported way now — it works in
   // MITM mode too, and keeps the pin out of the API path.
   const pinnedBase = isLocalAccountPin(process.env.ANTHROPIC_BASE_URL, port);
-  if (await isProxyUp(port)) {
+  if (codex && await isProxyUp(port)) {
+    let route = useMitm ? 'mitm' : 'base-url';
+    let caPath = null;
+    if (useMitm) {
+      // MITM pools Codex only where the proxy terminates chatgpt.com. Where it
+      // tunnels that host instead, the CLI would run on its own login with
+      // nothing pooled or booked, so the launch takes the base-URL route, which
+      // reaches the pool either way.
+      const certs = await ensureCerts(mitmHosts(config), { keep: true });
+      caPath = certs.caPath;
+      if (hostMode(CODEX_HOST, config) !== 'rewrite') {
+        route = 'base-url';
+        console.error(`[TeamClaude] ${CODEX_HOST} is not intercepted (proxy.terminalOnly): reaching the pool by base URL instead.`);
+      } else if (chainShortfall(certs.caCertPem, certs.leafCertPem, [CODEX_HOST]).shortfall?.startsWith('does not name')) {
+        route = 'base-url';
+        console.error(`[TeamClaude] The MITM certificate does not name ${CODEX_HOST} yet, so the running proxy tunnels it: reaching the pool by base URL instead. Restart the proxy to renew the certificate.`);
+      } else if (certs.renewal) {
+        console.error(`[TeamClaude] The MITM certificate ${certs.renewal}. The running proxy presents it, so it is kept; restart the proxy to renew it.`);
+      }
+    }
+    const inheritedNoProxy = [process.env.NO_PROXY, process.env.no_proxy];
+    // Asked of the CLI itself, with the environment it is about to be launched
+    // from but none of ours: a Codex without the flag would refuse to start on
+    // it. A probe that fails reads as "no flag", and the launch below reports
+    // a missing binary.
+    const help = spawnSync('codex', ['--help'], { encoding: 'utf8', shell: process.platform === 'win32', env, timeout: 15_000 });
+    const launch = buildCodexLaunch({
+      port, route: /** @type {'mitm'|'base-url'} */ (route), caPath, account: tcAcct,
+      proxyApiKey: config.proxy?.apiKey || '', inheritedNoProxy,
+      noDaemon: codexHasNoDaemon(help.stdout),
+    });
+    Object.assign(env, launch.env);
+    claudeArgs = [...launch.args, ...claudeArgs];
+    if (route === 'mitm' && inheritedNoProxy.some(bypassesAllHosts)) {
+      console.error(`[TeamClaude] NO_PROXY=* ignored: it would send ${CODEX_HOST} around the proxy (no rotation). Use --no-mitm for the base-URL route.`);
+    }
+    if (tcAcct) console.error(`[TeamClaude] Pinned to account "${tcAcct}" (TC_ACCT)`);
+  } else if (await isProxyUp(port)) {
     if (useMitm) {
       // Route ALL of claude's traffic through us as an HTTPS forward proxy, so
       // even hardcoded api.anthropic.com endpoints (e.g. the design MCP) get the
@@ -1982,11 +2039,11 @@ async function runCommand() {
       }
     }
   } else if (autoFallback) {
-    console.error(`[TeamClaude] Proxy not running on port ${port} — launching claude directly (--auto-fallback; start it with: teamclaude server)`);
+    console.error(`[TeamClaude] Proxy not running on port ${port} — launching ${client} directly (--auto-fallback; start it with: teamclaude server)`);
   } else {
     console.error(`[TeamClaude] Proxy not running on port ${port}.`);
     console.error('Start it with: teamclaude server');
-    console.error('Or pass --auto-fallback to launch claude directly (bypassing the proxy) when it is down.');
+    console.error(`Or pass --auto-fallback to launch ${client} directly (bypassing the proxy) when it is down.`);
     process.exit(1);
   }
 
@@ -2005,7 +2062,7 @@ async function runCommand() {
 
   // Use spawnSync so the Node process blocks entirely — behaves like execvp.
   const startedAt = Date.now();
-  const result = spawnSync('claude', claudeArgs, {
+  const result = spawnSync(client, claudeArgs, {
     stdio: 'inherit',
     shell: process.platform === 'win32',
     env,
@@ -2013,9 +2070,9 @@ async function runCommand() {
 
   if (result.error) {
     if (/** @type {CodedError} */ (result.error).code === 'ENOENT') {
-      console.error('Claude Code not found in PATH. Install it first.');
+      console.error(`${codex ? 'The Codex CLI' : 'Claude Code'} not found in PATH. Install it first.`);
     } else {
-      console.error(`Failed to start claude: ${result.error.message}`);
+      console.error(`Failed to start ${client}: ${result.error.message}`);
     }
     process.exit(1);
   }
@@ -2027,7 +2084,7 @@ async function runCommand() {
   // that quickly and that badly, say which login it was. Only a hint: the
   // child's own output is what was shown, and a fast non-zero exit with a
   // stale local login is the shape of that failure, not proof of it.
-  if (result.status && Date.now() - startedAt < LOCAL_LOGIN_HINT_WINDOW_MS && !env.ANTHROPIC_API_KEY && !env.CLAUDE_CODE_OAUTH_TOKEN) {
+  if (!codex && result.status && Date.now() - startedAt < LOCAL_LOGIN_HINT_WINDOW_MS && !env.ANTHROPIC_API_KEY && !env.CLAUDE_CODE_OAUTH_TOKEN) {
     const hint = await localLoginHint({ read: importCredentials, expired: isTokenExpired });
     if (hint) console.error(`[TeamClaude] ${hint}`);
   }
@@ -2804,6 +2861,37 @@ function aliasCommand() {
     alias.installAlias({ shell });
   } else {
     alias.printAlias({ shell });
+  }
+}
+
+// ── codex-config ────────────────────────────────────────────
+
+// The standing form of `run --codex --no-mitm`: the provider entry in the
+// Codex CLI's own config file, so every Codex on the machine reaches the pool.
+async function codexConfigCommand() {
+  try {
+    if (args.includes('--uninstall')) {
+      uninstallCodexConfig();
+      return;
+    }
+    // Read, never created: printing must not write a config as a side effect.
+    const config = await loadConfig();
+    if (!config) {
+      console.error(`No config found at ${getConfigPath()}. Add an account first: teamclaude login --codex`);
+      process.exit(1);
+    }
+    const port = config.proxy?.port;
+    if (!args.includes('--install')) {
+      printCodexConfig({ port });
+      return;
+    }
+    installCodexConfig({ port });
+    if (!(config.accounts || []).some((/** @type {any} */ a) => providerOf(a) === 'codex')) {
+      console.error('[TeamClaude] Note: no Codex account in the pool yet, so nothing can serve Codex. Add one with: teamclaude login --codex');
+    }
+  } catch (/** @type {any} */ err) {
+    console.error(`teamclaude codex-config: ${err.message}`);
+    process.exit(1);
   }
 }
 
@@ -3795,15 +3883,22 @@ Commands:
                       config's defaultClientMode is "base-url"; a flag decides
                       per call. Handy for agent multiplexers that spawn claude
                       themselves instead of via 'teamclaude run'
-  run [--no-mitm] [--auto-fallback] [-- args...]
+  run [--codex] [--no-mitm] [--auto-fallback] [-- args...]
                       Run Claude Code through the proxy (errors if it's down,
                       unless --auto-fallback launches claude directly instead).
                       Routes via an HTTPS forward proxy + local CA by default, so
                       even hardcoded api.anthropic.com endpoints are intercepted;
                       --no-mitm uses base-URL routing only. Set TC_ACCT to pin
-                      the session to one account (see Environment below)
+                      the session to one account (see Environment below).
+                      --codex runs the Codex CLI on the pool's Codex accounts
+                      instead; --no-mitm then points it at the proxy with -c
+                      overrides, leaving ~/.codex/config.toml alone
   alias               Print a shell alias so plain 'claude' routes via the proxy
                       (--install to write it to your shell rc; --uninstall to remove)
+  codex-config        Print the config.toml entry that points every Codex CLI on
+                      this machine at the proxy (--install to write it to
+                      ~/.codex/config.toml, or $CODEX_HOME; --uninstall to remove).
+                      With it in place Codex fails while the proxy is down
   service <sub>       Run the proxy as a user service that starts at login and
                       restarts on its own: install | uninstall | status | print
                       (LaunchAgent on macOS, systemd --user unit on Linux;
@@ -3902,6 +3997,7 @@ Options:
   --activity-log FILE Append TUI activity lines to FILE (server; works in headless mode too)
   --headless          Run the server without the interactive TUI (for backgrounding)
   --no-mitm           (run) skip the forward proxy; route via ANTHROPIC_BASE_URL only
+  --codex             (run) launch the Codex CLI instead of Claude Code
   --auto-fallback     (run) if the proxy is down, launch claude directly instead
                       of erroring out (bypasses the proxy: no rotation)
 

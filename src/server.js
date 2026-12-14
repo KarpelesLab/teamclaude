@@ -11,6 +11,7 @@ import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
 import { sanitizeTools, toolPrefixesToStrip, stripToolBetas } from './tool-sanitize.js';
+import { betaPrefixesFor, stripBetas } from './beta-sanitize.js';
 import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor, modelFallbackHeader } from './model-fallback.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
@@ -2289,7 +2290,7 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 const CLIENT_CREDENTIAL_PATHS = [
   '/api/auth/trusted_devices/',
   '/v1/privacy-consents/',
-  '/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
+  '/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
 ];
 
 // Bootstrap, policy, feature flags and registry access belong to the client
@@ -4406,10 +4407,12 @@ export async function peekStreamFailure(stream, bounds = {}) {
   const verdict = { decided: false, failureCode: null };
   const decoder = new TextDecoder();
   const scanner = createSseLineScanner((/** @type {string} */ line) => {
-    if (verdict.decided || !line.startsWith('data: ')) return;
+    if (verdict.decided) return;
+    const payload = sseDataPayload(line);
+    if (payload == null) return;
     /** @type {any} */
     let data;
-    try { data = JSON.parse(line.slice(6)); } catch { verdict.decided = true; return; }
+    try { data = JSON.parse(payload); } catch { verdict.decided = true; return; }
     const type = typeof data?.type === 'string' ? data.type : '';
     if (SSE_UNCOMMITTED_EVENTS.has(type)) return;
     const code = type === 'response.failed' || type === 'error' ? streamFailureCode(data) : null;
@@ -5281,6 +5284,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // `advisor-tool-…`) goes with it: the account never runs that tool, and a
   // backend that lacks the tool can refuse its beta as well.
   if (rewritesBody(account)) stripToolBetas(headers, toolPrefixesToStrip(account.stripRequestFields));
+  // So do the betas the account's upstream refuses: `oauth-…` on an API-key
+  // account, whose request no longer carries the client's OAuth token, and
+  // the account's own `beta.<prefix>` entries (beta-sanitize.js).
+  if (rewritesBody(account)) stripBetas(headers, betaPrefixesFor(account));
   // The model this attempt names upstream after the account's modelMap, read
   // now so a reload during the reply cannot change what it is priced at.
   ctx.sentModel = typeof ctx.model === 'string' && account.modelMap && Object.hasOwn(account.modelMap, ctx.model) && typeof account.modelMap[ctx.model] === 'string'
@@ -6664,6 +6671,20 @@ export function createSseLineScanner(onLine, maxChars = SSE_MAX_LINE_CHARS) {
 // is mostly text deltas, and the settled figures arrive on one event near the end
 // with no header or marker to find it by.
 //
+/**
+ * The value of an SSE `data:` line, or null for any other line. The space after
+ * the colon is optional in the SSE format and only one is stripped: Anthropic
+ * writes `data: {…}`, but an Anthropic-compatible backend may write `data:{…}`
+ * (Kimi does), and its usage and in-band failures must read the same.
+ * Exported for tests.
+ * @param {string} line
+ * @returns {string|null}
+ */
+export function sseDataPayload(line) {
+  if (!line.startsWith('data:')) return null;
+  return line.charCodeAt(5) === 32 ? line.slice(6) : line.slice(5);
+}
+
 // Reads one `data:` line. Both dialects carry exactly one per event, so a line
 // is an event for this purpose, and the scanner above never has to hold more.
 /**
@@ -6677,10 +6698,11 @@ export function createSseLineScanner(onLine, maxChars = SSE_MAX_LINE_CHARS) {
  * @param {{failed: string|null}|null} [outcome] this stream's first reported failure, set once
  */
 function parseSSEDataLine(line, account, accountManager, onUsage = null, merged = null, responsesTurn = null, onMessage = null, outcome = null) {
-  if (!line.startsWith('data: ')) return;
+  const payload = sseDataPayload(line);
+  if (payload == null) return;
 
   try {
-    const data = JSON.parse(line.slice(6));
+    const data = JSON.parse(payload);
     // Either dialect's own failure report, kept apart from the hop decision
     // (peekStreamFailure): any failure counts here, not only the codes worth a
     // hop, and wherever in the stream it arrives.

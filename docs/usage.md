@@ -221,7 +221,25 @@ Arguments after `--` go to `claude`:
 teamclaude run -- --model opus
 ```
 
+### Run the Codex CLI through the proxy
+
+```bash
+teamclaude run --codex
+teamclaude run --codex -- exec "Reply with exactly ok"
+```
+
+`--codex` launches `codex` instead of `claude`, on the pool's [Codex accounts](accounts.md#codex-accounts-experimental). It needs at least one (`teamclaude login --codex`) and is refused without. The mode, `--auto-fallback`, `TC_ACCT` and `NO_PROXY` work as they do for Claude Code, and nothing is written to `~/.codex/config.toml`:
+
+- **MITM** (the default): the proxy variables, plus the CA as `CODEX_CA_CERTIFICATE`, which is the variable the Codex CLI reads a root from (it does not read `NODE_EXTRA_CA_CERTS`). The CLI keeps its own provider and login; the proxy swaps in a pooled account on `/backend-api/codex/*` (see [what MITM covers for Codex](accounts.md#through-the-mitm-proxy-no-codex-config-needed)).
+- **`--no-mitm`**: `-c` overrides that define the [`model_providers` entry](accounts.md#codex-accounts-experimental) with `base_url = http://127.0.0.1:<port>/backend-api/codex`, for this launch only.
+
+Either way the CLI is started with `--no-daemon` when it has that flag (0.177 does). An interactive Codex is otherwise a client of its shared background server, which sends the model requests itself, from the environment it was started in: nothing set up for the launch reaches a request, and the session runs on the CLI's own login. For the same reason a plain `codex` in a shell set up with `eval "$(teamclaude env)"` is pooled only with `--no-daemon`, or once that server has been restarted from such a shell (`codex app-server daemon restart`).
+
+Where the running proxy does not terminate `chatgpt.com` (`proxy.terminalOnly`, or a certificate that does not name that host until the proxy restarts), a MITM launch would run on the CLI's own login with nothing pooled. `run --codex` takes the `--no-mitm` route there instead and says so.
+
 **Claude Code still needs a login of its own.** In both modes the client checks its local login (`~/.claude/.credentials.json`, or the Keychain on macOS) before it sends anything, and the proxy only sees a request once that check passes. The pool's accounts do not stand in for it: they are what the proxy uses upstream, and the two expire independently. The exception is a pool account holding this same login, imported with `teamclaude import` or read through `importFrom`: the two then share it, and whichever renews first ends the other's copy (see [Import from Claude Code](accounts.md#import-from-claude-code)). So a `claude` that exits at once with `Failed to authenticate: OAuth session expired and could not be refreshed` is reporting its own login, not the pool — run `claude auth login` and launch again. `run` prints a hint to that effect when `claude` dies within seconds of launch and the local login is missing or past its expiry.
+
+**That login runs out on its own date.** A Claude login lives a fixed time from its sign-in, and the refreshes in between do not extend it, as for the pool's accounts (see [knowing ahead of time](accounts.md#why-an-account-is-in-error)). When the client's own login reaches that date, Claude Code stops with `Failed to authenticate: this login reached its time limit and cannot be renewed`, and every Claude Code using that login stops with it, through the proxy or not. The proxy cannot carry them past it: it puts a pool account's credential only on the requests it pools, while the client's own token refresh always goes out on the client's login (see [MITM mode](proxy-modes.md#mitm-proxy-mode-default)), and the dates `teamclaude status` shows are the pool accounts', which describe this login only when one of them holds it (above). Sign in again with `claude auth login` as the **same** account the open sessions began on: Claude Code does not carry a session over to another account, and answers `Nothing was sent: this session can't continue on your current sign-in` until it is signed in with the one the session began with, or a new session is started.
 
 ### Setting the environment yourself
 
@@ -255,6 +273,19 @@ This is an interactive-shell alias — it affects `claude` typed at a prompt, no
 
 The Claude Code extension for VS Code starts `claude` itself in its chat panel, so neither the alias nor `run` reaches it there. It takes the proxy settings from its own setting instead: see [VS Code extension](vscode.md). In terminal mode (`claudeCode.useTerminal`) on macOS and Linux, and on Windows in a Git Bash or WSL terminal, it types `claude` into an integrated terminal, where the alias does apply.
 
+### Routing plain `codex` automatically
+
+`run --codex` routes one launch. To route every Codex on the machine, write the [`model_providers` entry](accounts.md#codex-accounts-experimental) into the Codex CLI's own config:
+
+```bash
+teamclaude codex-config              # print the entry
+teamclaude codex-config --install    # or write it to ~/.codex/config.toml (--uninstall to remove)
+```
+
+It goes to `$CODEX_HOME/config.toml` when `CODEX_HOME` is set. The entry is two marked blocks, `model_provider = "teamclaude"` above the first table and the `[model_providers.teamclaude]` table at the end; nothing else in the file is touched, `--install` again rewrites them (after a port change, say), and `--uninstall` removes exactly them. A file that already sets `model_provider`, or defines a `teamclaude` provider of its own, is left unchanged and the command says which line is in the way.
+
+Unlike the `claude` alias, this reaches Codex however it is started, its shared background server included, since that server reads the same file. It also means Codex has no other route while the entry is there: with the proxy down, every Codex session fails until it is back or the entry is removed. Sessions already open keep the config they started with; restart them, and the background server (`codex app-server daemon restart`), to move them.
+
 ## Command reference
 
 ```bash
@@ -264,6 +295,7 @@ teamclaude server            # Start the proxy (--headless for plain logs)
 teamclaude run               # Run Claude Code through the proxy
 teamclaude env               # Print export lines for routing claude yourself
 teamclaude alias             # Print/install a `claude` alias that routes via the proxy
+teamclaude codex-config      # Print/install the Codex config entry that routes codex via the proxy
 teamclaude accounts          # List accounts with subscription tier and token status
 teamclaude status            # Show live proxy status (requires running server)
 teamclaude attach            # Open the live dashboard against a running server
@@ -404,7 +436,7 @@ The running server can expose its control plane to Claude Code (or any other MCP
 { "proxy": { "mcp": "read" } }
 ```
 
-`"read"` serves `get_status` (the fleet at a glance: server version, current account, and for each account its priority, whether it is disabled, whether it is cordoned and how many conversations are left on it, whether rotation can use it and why not, sessions and known quota windows), `get_quota` and `get_settings`. `"full"` adds everything the CLI's management commands can do: `switch_account`, `reload_config`, `probe_quota`, `set_account_enabled`, `set_account_cordoned`, `release_account_pins`, `set_account_priority`, `set_account_routing`, `remove_account`, `set_threshold`, `set_distribution`, `set_probe_interval`, `set_warmup`, `set_route`, `remove_route`, `set_blocked_models` and `set_client_mode`. There is no tool for adding accounts or handling account credentials, and none for changing `proxy.mcp` itself. `set_account_routing` does take a proxy URL with its password, and the write log prints that URL masked. `reload_config` re-reads the file and reports how many accounts it added and how many it removed: an account whose entry is gone from the file is dropped from the running fleet (see [accounts](accounts.md)). A reload picks the `proxy.mcp` setting up, so the endpoint can be opened, narrowed or closed while the server runs.
+`"read"` serves `get_status` (the fleet at a glance: server version, current account, and for each account its priority, whether it is disabled, whether it is cordoned and how many conversations are left on it, whether rotation can use it and why not, sessions, known quota windows, and when a subscription login lapses), `get_quota` and `get_settings`. `"full"` adds everything the CLI's management commands can do: `switch_account`, `reload_config`, `probe_quota`, `set_account_enabled`, `set_account_cordoned`, `release_account_pins`, `set_account_priority`, `set_account_routing`, `remove_account`, `set_threshold`, `set_distribution`, `set_probe_interval`, `set_warmup`, `set_route`, `remove_route`, `set_blocked_models` and `set_client_mode`. There is no tool for adding accounts or handling account credentials, and none for changing `proxy.mcp` itself. `set_account_routing` does take a proxy URL with its password, and the write log prints that URL masked. `reload_config` re-reads the file and reports how many accounts it added and how many it removed: an account whose entry is gone from the file is dropped from the running fleet (see [accounts](accounts.md)). A reload picks the `proxy.mcp` setting up, so the endpoint can be opened, narrowed or closed while the server runs.
 
 Point Claude Code at it once; `teamclaude run` and `teamclaude env` already keep loopback out of the proxy variables, so the connection goes straight to the server and is key-exempt like every other loopback caller:
 
