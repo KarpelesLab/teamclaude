@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
 import { newObservation } from '../src/rollover.js';
+import { SessionTracker } from '../src/session-tracker.js';
 import { TUI } from '../src/tui.js';
 
 const H = 3600_000;
@@ -240,8 +241,15 @@ test('a rollover is tracked per bucket, so alternating models see no false jump'
   }
 });
 
+// Pins stamped in the same millisecond sort in the order their buckets were
+// created, so on a fast machine the Opus pin reads as the most recent one and
+// the Opus request stays put even when the bucket's own pin is never
+// consulted. A clock that moves on every reading makes each pin later than the
+// one before, as it is when requests are spaced out.
 test('only the family whose window rolled is re-routed', () => {
-  const am = mgr(['a', 'b'], ON, { distributeSessions: true });
+  let last = 0;
+  const sessionTracker = new SessionTracker({ now: () => (last = Math.max(Date.now(), last + 1)) });
+  const am = mgr(['a', 'b'], ON, { distributeSessions: true, sessionTracker });
   for (const i of [0, 1]) {
     bucket(am, i, 'unified7d', 0.4, 10);
     bucket(am, i, 'unified7dFable', 0.4, 10);
