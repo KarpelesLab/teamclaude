@@ -13,6 +13,10 @@ import { createProxyServer } from '../src/server.js';
 // account the fleet was on.
 
 const listen = (s) => new Promise(r => s.listen(0, '127.0.0.1', () => r(s.address().port)));
+// close() alone leaves open a connection whose request is still arriving, and
+// once the server is closed nothing times it out: one such connection from
+// another process keeps this file from ever exiting.
+const shutdown = (...servers) => { for (const s of servers) { s.closeAllConnections(); s.close(); } };
 const HOUR = 3600_000;
 const accounts = () => ([
   { name: 'a', type: 'oauth', accessToken: 't-a', refreshToken: 'r', expiresAt: Date.now() + HOUR },
@@ -35,7 +39,7 @@ async function withFleet(handler, fn) {
   const am = new AccountManager(accounts(), 0.98, { refreshFn: async () => { throw new Error('no refresh'); } });
   const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` });
   const proxyPort = await listen(proxy);
-  try { await fn({ am, proxyPort, seen }); } finally { proxy.close(); upstream.close(); }
+  try { await fn({ am, proxyPort, seen }); } finally { shutdown(proxy, upstream); }
 }
 
 const ok = (res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); };
@@ -147,7 +151,7 @@ test('a 5xx hop whose account is removed is picked again, and the cursor stays',
     assert.equal(status, 200);
     assert.deepEqual(seen, ['t-a', 't-d']);
     assert.equal(am.accounts[am.currentIndex].name, 'a', 'the detour moved the fleet');
-  } finally { proxy.close(); upstream.close(); }
+  } finally { shutdown(proxy, upstream); }
 });
 
 // The second pick keeps the hop sites' rule: never onto an account inside its
@@ -196,7 +200,7 @@ test('a 5xx hop picked again never lands on an account inside its 429 pause', as
     assert.equal(retryAfter, '60');
     assert.deepEqual(seen, ['t-a'], 'the request was sent to the account inside its 429 pause');
     assert.equal(am.accounts[am.currentIndex].name, 'a', 'the fleet cursor moved');
-  } finally { proxy.closeAllConnections(); proxy.close(); upstream.closeAllConnections(); upstream.close(); }
+  } finally { shutdown(proxy, upstream); }
 });
 
 test('pickAlternate names the sibling without touching the cursor or the observation', () => {
