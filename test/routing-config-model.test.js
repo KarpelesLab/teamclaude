@@ -143,7 +143,7 @@ function hermetic(t) {
  * is given; any other breach throws Broken. `only` limits the check to one
  * invariant. `perRun` counts the run toward the row's per-run floors.
  * @param {import('node:test').TestContext} t @param {Row} row @param {History} history
- * @param {number[]} restarts @param {{ only?: string, tally?: Tally, perRun?: boolean, label?: string, unchecked?: boolean, taken?: Set<string>, marks?: boolean }} [opts]
+ * @param {number[]} restarts @param {{ only?: string, tally?: Tally, perRun?: boolean, label?: string, unchecked?: boolean, taken?: Set<string>, marks?: boolean, seen?: (ctx: any) => void }} [opts]
  */
 function run(t, row, history, restarts, opts = {}) {
   const invariants = opts.unchecked ? [] : catalog().filter(inv => inv.holds(row) && (!opts.only || inv.id === opts.only));
@@ -152,6 +152,7 @@ function run(t, row, history, restarts, opts = {}) {
   const mark = opts.marks ? rolloverMarks() : null;
   const tally = opts.tally;
   const check = (/** @type {any} */ ctx) => {
+    opts.seen?.(ctx);
     /** @type {Set<string>} */
     const ok = new Set();
     for (const inv of invariants) {
@@ -756,13 +757,20 @@ test('O25: a billing failover reads a cursor its first attempt left at the advis
     ],
   };
   const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: 'prefer' });
+  // A first attempt that moved the cursor to `b` would let the failover's move
+  // back to `a` take the reading, and the routes would match without the
+  // failover reading the cursor.
+  /** @type {[number, string|null][]} */
+  const cursors = [];
+  const seen = (/** @type {any} */ ctx) => { if (!ctx.failover && (ctx.i === 2 || ctx.i === 3)) cursors.push([ctx.i, ctx.curAfter]); };
   /** @type {any[]} */
   let trace = [];
-  try { trace = run(t, row, history, []); } catch (e) {
+  try { trace = run(t, row, history, [], { seen }); } catch (e) {
     if (e instanceof Broken) assert.fail(explain(t, e, row, history, []));
     throw e;
   }
   assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', undefined], ['b', 'a'], ['b', undefined]], 'the scenario did not route as built');
+  assert.deepEqual(cursors, [[2, 'a'], [3, 'a']], 'a first attempt moved the cursor off `a`');
 });
 
 // Built by hand to catch a manager that reads a cursor its exclusions keep it
@@ -790,14 +798,17 @@ test('O2: a cursor the cap keeps off both attempts of a billing failover is not 
       { at: start + 20 * MIN, op: 'request', c: 'c2', model: OPUS },
     ],
   };
-  const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: 'strict' });
-  /** @type {any[]} */
-  let trace = [];
-  try { trace = run(t, row, history, []); } catch (e) {
-    if (e instanceof Broken) assert.fail(explain(t, e, row, history, []));
-    throw e;
+  // Under "prefer" too the cap keeps `a` out of both attempts.
+  for (const mode of ['strict', 'prefer']) {
+    const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: mode });
+    /** @type {any[]} */
+    let trace = [];
+    try { trace = run(t, row, history, []); } catch (e) {
+      if (e instanceof Broken) assert.fail(`${mode}: ${explain(t, e, row, history, [])}`);
+      throw e;
+    }
+    assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', 'c'], ['a', undefined]], `${mode}: the scenario did not route as built`);
   }
-  assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', 'c'], ['a', undefined]], 'the scenario did not route as built');
 });
 
 // The hold and removal tables' paths play under every row and are judged by
