@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closedPort } from '../test-helpers/spawn-server.js';
+import { childEnvWithoutProxy } from '../test-helpers/env.js';
 
 // `teamclaude routing` and `login --routing` drive the real CLI as a subprocess
 // against a throwaway TEAMCLAUDE_CONFIG, so the user's real config is never
@@ -40,7 +41,10 @@ async function writeConfig(accounts, { upstream = 'https://api.anthropic.com', u
 
 function runCli(configPath, cliArgs, { stdin } = {}) {
   const child = spawn(process.execPath, [cliPath, ...cliArgs], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+    // NO_PROXY cleared: an inherited one that matches api.anthropic.com would
+    // send the import's profile lookup to the real host, past the fleet proxy
+    // the tests point it at.
+    env: childEnvWithoutProxy({ TEAMCLAUDE_CONFIG: configPath, NO_PROXY: '', no_proxy: '' }),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   let stdout = '';
