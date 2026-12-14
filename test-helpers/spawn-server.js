@@ -65,11 +65,13 @@ function probe(host, port) {
  * and under parallel files that is often another test's stub, which then gets
  * the requests meant for nothing. The candidates above cannot be handed out
  * that way; the first one that refuses on both loopback addresses is used, so
- * calls return the same port while no candidate's listener changes. A test
- * that needs a second refusing port, or has a config whose own listener port
- * is a candidate, passes the ports it already uses as `exclude`: the server
- * drops a routing or upstream proxy that names its own listener, and the
- * request it was meant to stop then goes direct.
+ * calls return the same port while the exclusions and every probe's outcome
+ * stay the same. Since a probe that times out or fails another way skips its
+ * candidate, a caller that needs one port throughout looks it up once and
+ * keeps it. A test that needs a second refusing port, or has a config whose
+ * own listener port is a candidate, passes the ports it already uses as
+ * `exclude`: the server drops a routing or upstream proxy that names its own
+ * listener, and the request it was meant to stop then goes direct.
  *
  * It can throw, so call it before opening anything the test has to close.
  * @param {{ exclude?: number[] }} [opts]
