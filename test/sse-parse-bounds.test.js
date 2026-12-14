@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import { TextEncoder } from 'node:util';
 import { ReadableStream } from 'node:stream/web';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer, createSseLineScanner, streamResponse, SSE_MAX_LINE_CHARS } from '../src/server.js';
+import { createProxyServer, createSseLineScanner, sseDataPayload, streamResponse, SSE_MAX_LINE_CHARS } from '../src/server.js';
 import { withEnv } from '../test-helpers/env.js';
 
 // The SSE usage parser used to accumulate the whole relayed body into one
@@ -127,6 +127,40 @@ test('well-formed events still yield their usage line by line', async () => {
 
   assert.deepEqual(calls, [[12, 0], [0, 500]]);
   assert.deepEqual(recorded, [{ input_tokens: 12, output_tokens: 500 }]);
+});
+
+test('a data line without the space after the colon is read the same', async () => {
+  // Kimi's Anthropic-compatible endpoint writes `event:x` / `data:{…}`. The
+  // space is optional in the SSE format; without this its usage was never booked.
+  assert.equal(sseDataPayload('data: {"a":1}'), '{"a":1}');
+  assert.equal(sseDataPayload('data:{"a":1}'), '{"a":1}');
+  assert.equal(sseDataPayload('data:  x'), ' x', 'only one space is stripped');
+  assert.equal(sseDataPayload('event:message_start'), null);
+  assert.equal(sseDataPayload(''), null);
+
+  const res = {
+    destroyed: false, writableEnded: false, headersSent: true,
+    write() { return true; }, end() { this.writableEnded = true; },
+    once() {}, off() {}, on() {},
+  };
+  const calls = [];
+  const recorded = [];
+  const am = {
+    updateUsage(_i, input, output) { calls.push([input, output]); },
+    recordTokenUsage(_i, _s, _m, usage) { recorded.push(usage); },
+  };
+  const body = [
+    'event:message_start\ndata:{"type":"message_start","message":{"usage":{"input_tokens":91,"output_tokens":0}}}\n\n',
+    'event:message_delta\ndata:{"type":"message_delta","usage":{"output_tokens":42}}\n\n',
+    'event:message_stop\ndata:{"type":"message_stop"}\n\n',
+  ].join('');
+  let sent = false;
+  const stream = new ReadableStream({ pull(c) { if (!sent) { c.enqueue(new TextEncoder().encode(body)); sent = true; } else c.close(); } });
+
+  await streamResponse(stream, res, { index: 0 }, am, null, null, null, null);
+
+  assert.deepEqual(calls, [[91, 0], [0, 42]]);
+  assert.deepEqual(recorded, [{ input_tokens: 91, output_tokens: 42 }]);
 });
 
 // ── an answer that is not an event stream ────────────────────────────────────
