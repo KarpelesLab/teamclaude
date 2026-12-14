@@ -109,10 +109,12 @@ for (const [field, minutes] of [['unified7d', '10080'], ['unified5h', '300']]) {
       { id: 'id-a', provider: 'codex', accountId: 'w-a', userId: 'u-a', quota: { [field]: 'n/a', [`${field}Reset`]: start + H } },
       { id: 'id-b', provider: 'codex', accountId: 'w-b', userId: 'u-b', quota: { unified7d: 0.1, unified7dReset: start + 100 * H } },
     ]));
+    const a = am.accounts[0];
+    assert.equal(a.quota[`${field}Reset`], start + H, 'the damaged row was restored');
     t.mock.timers.tick(2 * H);
     assert.equal(am.getActiveAccount(null, null, null, null, 'codex')?.name, 'a');
+    assert.equal(a.quota[`${field}Reset`], null, 'selection cleared the passed reset');
     am.updateQuota(0, { 'x-codex-primary-used-percent': '99', 'x-codex-primary-window-minutes': minutes }, 'gpt-5.6-sol', 200);
-    const a = am.accounts[0];
     assert.equal(a.quota[field], 0.99);
     assert.equal(am.capExceeded(a), field);
     assert.equal(am.getActiveAccount(null, null, null, null, 'codex')?.name, 'b');
