@@ -221,6 +221,20 @@ Arguments after `--` go to `claude`:
 teamclaude run -- --model opus
 ```
 
+### Run the Codex CLI through the proxy
+
+```bash
+teamclaude run --codex
+teamclaude run --codex -- exec "Reply with exactly ok"
+```
+
+`--codex` launches `codex` instead of `claude`, on the pool's [Codex accounts](accounts.md#codex-accounts-experimental). It needs at least one (`teamclaude login --codex`) and is refused without. The mode, `--auto-fallback`, `TC_ACCT` and `NO_PROXY` work as they do for Claude Code, and nothing is written to `~/.codex/config.toml`:
+
+- **MITM** (the default): the proxy variables, plus the CA as `CODEX_CA_CERTIFICATE`, which is the variable the Codex CLI reads a root from (it does not read `NODE_EXTRA_CA_CERTS`). The CLI keeps its own provider and login; the proxy swaps in a pooled account on `/backend-api/codex/*` (see [what MITM covers for Codex](accounts.md#through-the-mitm-proxy-no-codex-config-needed)).
+- **`--no-mitm`**: `-c` overrides that define the [`model_providers` entry](accounts.md#codex-accounts-experimental) with `base_url = http://127.0.0.1:<port>/backend-api/codex`, for this launch only.
+
+Where the running proxy does not terminate `chatgpt.com` (`proxy.terminalOnly`, or a certificate that does not name that host until the proxy restarts), a MITM launch would run on the CLI's own login with nothing pooled. `run --codex` takes the `--no-mitm` route there instead and says so.
+
 **Claude Code still needs a login of its own.** In both modes the client checks its local login (`~/.claude/.credentials.json`, or the Keychain on macOS) before it sends anything, and the proxy only sees a request once that check passes. The pool's accounts do not stand in for it: they are what the proxy uses upstream, and the two expire independently. The exception is a pool account holding this same login, imported with `teamclaude import` or read through `importFrom`: the two then share it, and whichever renews first ends the other's copy (see [Import from Claude Code](accounts.md#import-from-claude-code)). So a `claude` that exits at once with `Failed to authenticate: OAuth session expired and could not be refreshed` is reporting its own login, not the pool — run `claude auth login` and launch again. `run` prints a hint to that effect when `claude` dies within seconds of launch and the local login is missing or past its expiry.
 
 ### Setting the environment yourself

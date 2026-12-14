@@ -425,7 +425,16 @@ CODEX_HOME=~/.codex-second codex login
   "importFrom": "~/.codex-second/auth.json" }
 ```
 
-Then tell Codex to reach TeamClaude instead of OpenAI, in `~/.codex/config.toml`:
+Then launch Codex through the proxy:
+
+```bash
+teamclaude run --codex              # arguments after -- go to codex
+```
+
+That sets up either route below for the one launch (see
+[Run the Codex CLI through the proxy](usage.md#run-the-codex-cli-through-the-proxy)).
+To have a plain `codex` reach TeamClaude instead of OpenAI, say so in
+`~/.codex/config.toml`:
 
 ```toml
 model_provider = "teamclaude"
@@ -442,8 +451,15 @@ MITM mode intercepts `chatgpt.com` as well as `api.anthropic.com`, so a Codex CL
 launched behind the proxy is pooled with no `~/.codex/config.toml` change at all:
 
 ```bash
+teamclaude run --codex
+```
+
+By hand, that is the proxy variables plus the CA under the name the Codex CLI
+reads it from (it does not read `NODE_EXTRA_CA_CERTS`):
+
+```bash
 eval "$(teamclaude env)"   # HTTPS_PROXY + NODE_EXTRA_CA_CERTS
-codex
+CODEX_CA_CERTIFICATE="$NODE_EXTRA_CA_CERTS" codex
 ```
 
 Two boundaries worth knowing:
