@@ -61,6 +61,9 @@ for (const window of ['session', 'weekly']) {
     am.applyUsageData(0, normalizeUsagePayload(session
       ? { five_hour: { utilization: 0, resets_at: null }, seven_day: { utilization: 50, resets_at: farIso } }
       : { five_hour: { utilization: 10, resets_at: farIso }, seven_day: { utilization: 50, resets_at: null } }));
+    // Read before any sweep: the saved reading alone would also reach the
+    // routing below if the probe were dropped.
+    assert.equal(am.accounts[0].quota[session ? 'unified5h' : 'unified7d'], session ? 0 : 0.5, 'the probe was applied');
     assert.equal(am.getActiveAccount()?.name, 'a');
     assert.equal(am.accounts[0].quota.unifiedStatus, null);
   });
@@ -81,9 +84,12 @@ for (const order of ['probe first', 'sweep first']) for (const u of [0.99, 'n/a'
     am.refreshExpiredQuotas();
     assert.equal(am.currentIndex, 1);
     t.mock.timers.tick(1);
-    const probe = () => am.applyUsageData(0, normalizeUsagePayload({
-      five_hour: { utilization: 0, resets_at: null }, seven_day: { utilization: 50, resets_at: new Date(start + 6 * H).toISOString() },
-    }));
+    const probe = () => {
+      am.applyUsageData(0, normalizeUsagePayload({
+        five_hour: { utilization: 0, resets_at: null }, seven_day: { utilization: 50, resets_at: new Date(start + 6 * H).toISOString() },
+      }));
+      assert.equal(am.accounts[0].quota.unified5h, 0, 'the probe was applied');
+    };
     if (order === 'probe first') probe();
     am.refreshExpiredQuotas();
     assert.equal(am.currentIndex, 0);
@@ -201,6 +207,7 @@ for (const probed of [false, true]) {
       am.applyUsageData(0, normalizeUsagePayload({
         five_hour: { utilization: 10, resets_at: new Date(start + 3 * H).toISOString() }, seven_day: { utilization: 0, resets_at: null },
       }));
+      assert.equal(am.accounts[0].quota.unified7d, 0, 'the probe was applied');
     }
     for (let i = 0; i < 2; i++) assert.equal(am.getActiveAccount(null, 'claude-opus-5')?.name, 'a', `call ${i + 1}`);
     assert.equal(am.accounts[0].quota.unifiedStatus, null);
