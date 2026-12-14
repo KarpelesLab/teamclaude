@@ -502,7 +502,7 @@ curl -X POST http://localhost:3456/teamclaude/undrain -H "x-api-key: $KEY"
 
 ## Status dashboard (browser)
 
-`GET /teamclaude/dashboard` serves a self-contained HTML page rendering the same data as `teamclaude status`, refreshed every few seconds. The sticky header shows the listener, uptime, version, current accounts, active sessions, requests completed in the last minute and the number waiting for pacing. Select the session count for individual assignments. A failed status check marks the last readings as stale. The browser cannot tell a stopped server apart from a broken connection.
+`GET /teamclaude/dashboard` serves a self-contained HTML page rendering the same data as `teamclaude status`, refreshed every few seconds. The header shows the listener, uptime, version, current accounts, active sessions, requests completed in the last minute and the number waiting for pacing. Select the session count for individual assignments. A failed status check marks the last readings as stale. The browser cannot tell a stopped server apart from a broken connection.
 
 | Page | What to look for |
 |---|---|
@@ -511,7 +511,7 @@ curl -X POST http://localhost:3456/teamclaude/undrain -H "x-api-key: $KEY"
 | Usage & Cost | Insights and OpenRouter |
 | Routing | Model rules, pacing and rotation history |
 | Diagnostics | Events and Problems |
-| Settings | Setup and Clients |
+| Settings | Setup, linked instances, Clients and T3 Code |
 
 A sidebar page goes back to the tab last open in it. A red count on a tab (Problems) also shows on its sidebar page; a plain count (accounts, active sessions) stays on the tab. Below 960 px wide the sidebar becomes a drawer: a top bar names the page, and its menu button opens the drawer, with a red dot while anything needs attention. The open tab is kept in the address's `#fragment` under its old page name (`#quota`, `#sessions`, `#problems`), so a reload or a bookmark from before comes back to it; `#home`, `#activity` and `#spend` open those sidebar pages. An address with no fragment opens Overview. The page is set in Archivo, embedded in the page like the icon, so it loads no font from anywhere. The dashboard uses the TeamRouter name and a mark of three red bars on a dark red tile in its sidebar and browser tab. The icon is embedded in the page and needs no asset request. Both `/teamclaude/dashboard` and `/teamrouter/dashboard` work.
 
@@ -519,13 +519,23 @@ A sidebar page goes back to the tab last open in it. A red count on a tab (Probl
 
 ### Home
 
-Overview shows the next reported reset and its local time. The account health bars show the percentage **used**. The five-hour filter picks accounts with at least 80% used by default. Change that level in Settings. Missing readings stay unknown.
+The [status guide](dashboard-status-audit.md) lists each reading and its source. **Settings → T3 Code** shows the current MCP mode when available, pacing and active conversations. It describes the control routes and read tools that an authorized agent can use. It cannot tell whether T3 Code is connected.
 
-API keys show token and request budgets when reported. Both share one reset time and neither counts toward the five-hour warning.
+Next resets lists every account in order of its next reported reset. Accounts without a time come last. The numbers on both timelines refer to the same rows. A ring shows the highest percentage used across that account’s current limits. Each bar shows one limit. Times use your browser’s clock. A low window that resets within an hour gets a warning. A recent reset stays marked for 30 minutes if the page saw its time. No recorded use means this proxy has counted no requests for the account.
+
+The small lines show daily token counts for the past seven days. The cost line estimates what recorded traffic would have cost at API rates. Both include today so far. Choose the 24-hour range in Insights for a heatmap of recorded requests per hour.
+
+Highest use by subscription compares enabled Claude and Codex sign-ins. Each bar shows the highest reported use for that window. The counts tell you how many accounts have a reading. The two peaks can belong to different accounts. A passed reset leaves the reading unknown until a new one arrives. **No limit** means that window does not apply. Accounts → Limits shows how much remains.
+
+![Overview with demo accounts](https://raw.githubusercontent.com/l0cky12/teamclaude/pr-assets/screenshots/dashboard-overhaul-hermes/dashboard-overview.png)
+
+The account health bars show the percentage **used**. The five-hour filter picks accounts with at least 80% used by default. Change that level in Settings. Missing readings stay unknown.
+
+API keys show token and request budgets when reported. Where a backend reports its own balance or plan instead, account health shows that reading. Token and request budgets on a key share one reset time. Neither counts toward the five-hour warning.
 
 The three bars count accounts expected back in the next 24 hours, 24 to 48 hours and 48 to 72 hours. An account counts once, after its last blocking shared window and any known cooldown. Disabled accounts, sign-in failures and accounts with no reliable return time do not count. A model reset can appear in Next resets without bringing back a whole account. These are estimates based on the current readings.
 
-Under the headline, a red alert names the one thing that needs you, with its action. A signed-out account comes first: *demo-c@example.com is signed out. It had 44% of its week left.*, with **Sign in again**, which starts the same sign-in as the Accounts page. Where the page may not start one, the button goes to Accounts. With no signed-out account, the alert shows the first problem from the Problems tab and **See problems**.
+Under the headline, a red alert names the one thing that needs you, with its action. A signed-out account comes first: *Demo C is signed out. It had 44% of its week left.*, with **Sign in again**, which starts the same sign-in as the Accounts page. Where the page may not start one, the button goes to Accounts. With no signed-out account, the alert shows the first problem from the Problems tab and **See problems**.
 
 Four cards follow. Each one links to the page with the details:
 
@@ -540,7 +550,7 @@ Four cards follow. Each one links to the page with the details:
 
 ### Quota
 
-Tabs across the top — **All**, **Claude**, **Codex**, and one per third-party backend (DeepSeek, z.ai, NanoGPT, or the backend's host name) — narrow the page to one group. Each group is a section: its name, one line (*20 accounts · 7 serving · current work@example.com*, with the free resets the Codex accounts hold between them and the account [drain mode](routing.md#drain-mode) is spending first when those apply), a strip of pools, and a table of its accounts.
+Tabs across the top — **All**, **Claude**, **Codex**, and one per third-party backend (DeepSeek, z.ai, NanoGPT, or the backend's host name) — narrow the page to one group. Each group is a section: its name, one line (*20 accounts · 7 serving · current Demo A*, with the free resets the Codex accounts hold between them and the account [drain mode](routing.md#drain-mode) is spending first when those apply), a strip of pools, and a table of its accounts.
 
 **Pools.** There is one pool per quota column. Its figure adds up what each account has left, so five accounts at 80% left read `4.0 / 5 left`; point at it for the plain-words version. With five or more accounts, a bar chart under it draws one bar per account, tallest first, so a few low or spent accounts stand out. With fewer, one bar shows the pooled share. The line under it says how many accounts are spent and when the first is back (*2 spent · next back in 1h 11m*), or *none spent*, and how many have no reading yet. A disabled account is left out. Healthy bars are grey; amber means a window is low (under 30% left) and red that it is nearly or fully spent.
 
@@ -569,7 +579,7 @@ The page opens with how many accounts there are and how many are serving, counte
 Each account is a card, in a grid that holds three across on a wide window and one on a phone. A card has:
 
 - The provider's badge and the account's name.
-- A line with its type and plan (`oauth · max`, `apikey`), its organization, and, when the account has been renamed away from its email, that email.
+- A line with its type and plan (`oauth · max`, `apikey`), its organization, and, when the account has been renamed away from its email, a masked email. The browser and event log replace email addresses and recognized account IDs with short labels. A masked name still targets the original account when you use a control.
 - Badges for its state: **current**, **cordoned** (the reason is on hover), **disabled**, **extra usage**, or **blocked** with the reason on the line under it.
 - **Recent requests**: how many of its requests in the event log succeeded and failed, a strip of its last 30, and the share that succeeded. The log is the one the **Logs** page shows. The page reads it only while Accounts or Logs is open. If the key may not read the log, the page says so once and draws no strips.
 - Its priority, conversations (active / known), requests, tokens and last request. A Codex card also has the resets left and when they expire.

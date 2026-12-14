@@ -83,7 +83,8 @@ test('a removal saves, records the id as removed, and lands on the event log', a
   // it from reading the removed row straight back in.
   assert.ok(removedAccountIds(config).has('id-c'), 'the removed id is remembered for the save');
   const events = accountManager.events.since(0).events;
-  assert.ok(events.some(e => e.type === 'account_removed' && e.account === 'c@example.com'));
+  assert.ok(events.some(e => e.type === 'account_removed' && e.account === 'c…@…1fcm1ej'));
+  assert.doesNotMatch(JSON.stringify(events), /@example\.com/);
 });
 
 test('an account a reload already removed is a 404, not a second removal', async () => {

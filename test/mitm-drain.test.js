@@ -208,9 +208,11 @@ test('a new request on an h2 session that has received GOAWAY cannot be made on 
   await open.firstData;
   f.drain.start();
   await goaway;
-  const refused = client.request({ ':method': 'POST', ':path': '/v1/messages' });
-  const [err] = await once(refused, 'error');
-  assert.equal(err.code, 'ERR_HTTP2_GOAWAY_SESSION');
+  // Node 20 and 22 throw here. Node 24 emits the same refusal on the stream.
+  await assert.rejects(async () => {
+    const refused = client.request({ ':method': 'POST', ':path': '/v1/messages' });
+    await once(refused, 'response');
+  }, { code: 'ERR_HTTP2_GOAWAY_SESSION' });
   f.held[0].finish.resolve();
   await open.ended;
 });

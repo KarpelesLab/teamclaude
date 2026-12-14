@@ -57,7 +57,8 @@ test('Remove takes the account out of the fleet and the config file, and leaves 
     assert.deepEqual((await status(port)).accounts.map(a => a.name), ['b@example.com']);
 
     const logs = await fetch(`http://127.0.0.1:${port}/teamclaude/logs`).then(r => r.json());
-    assert.ok(logs.events.some(e => e.type === 'account_removed' && e.account === 'a@example.com'), 'the removal is on the event log');
+    assert.ok(logs.events.some(e => e.type === 'account_removed' && e.account === 'a…@…nu131t'), 'the removal is on the event log');
+    assert.doesNotMatch(JSON.stringify(logs.events), /@example\.com/, 'the removal keeps both logins private');
 
     // The last one goes too: a server with none keeps running, so the
     // dashboard is still there to sign one in again.

@@ -78,6 +78,31 @@ function count(value) {
 }
 
 /**
+ * Mask before truncating a log line or drawing status from an older proxy.
+ * Keep a hint of the login so a renamed account can still be recognized.
+ * @param {string} value
+ */
+export function displayText(value) {
+  // A short stable label keeps similarly named logins separate in request
+  // histories. It is for display only, never for authorizing a request.
+  /** @param {string} name */
+  function tag(name) {
+    let hash = 2166136261;
+    for (let i = 0; i < name.length; i++) hash = Math.imul(hash ^ name.charCodeAt(i), 16777619);
+    return (hash >>> 0).toString(36);
+  }
+  return String(value)
+    .replace(/\b(?:(?:bearer|basic)\s+|(?:sk-|tc-(?!acct\/…)|ghp_|github_pat_))[\w.+/=-]+/gi, '[redacted]')
+    .replace(/\b(?:[\w-]*(?:api[_-]?key|token|password|secret|access[_-]?key)|authorization|key(?==)|code(?==)|account[_-]?id|org[_-]?id)["']?\s*[:=]\s*("[^"]*"|'[^']*'|[^\s&,;]+)/gi, '[redacted]')
+    .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[redacted]')
+    .replace(/(?<![^\s<>()@,;:"'…])[^\s<>()@,;:"'…]+@[^\s<>()@,;:"'…]+/gu, address => {
+      const name = address.replace(/\.$/, '');
+      return name[0] + '…@…' + tag(name) + address.slice(name.length);
+    })
+    .replace(/\b(?:[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}|[a-f\d]{32,}|(?:acct|org|user)[-_][a-z\d_-]{12,})\b/gi, id => '[private ' + tag(id) + ']');
+}
+
+/**
  * A sanitised single line, or null for an empty or absent value.
  * @param {unknown} value
  * @param {number} max
@@ -85,10 +110,7 @@ function count(value) {
  */
 function line(value, max) {
   if (value == null || value === '') return null;
-  // Redact before truncation so the length limit never cuts a key in half.
-  const clean = String(value)
-    .replace(/\b(?:bearer\s+|(?:sk-|tc-(?!acct\/…)|ghp_|github_pat_))[\w.+/=-]+/gi, '[redacted]')
-    .replace(/\b(?:[\w-]*(?:api[_-]?key|token|password|secret)|authorization)["']?\s*[:=]\s*("[^"]*"|'[^']*'|[^\s&,;]+)/gi, '[redacted]');
+  const clean = displayText(String(value));
   return safeLine(clean, max);
 }
 

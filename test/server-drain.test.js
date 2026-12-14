@@ -171,7 +171,10 @@ test('a client key, scoped or not, cannot drain or undrain, and the operator is 
       assert.equal(res.body.ok, false);
     }
   }
-  assert.equal((await f.control('/teamclaude/status', { method: 'GET' })).body.drain.draining, false);
+  // Drain closes idle sockets. Keep Node 20's fetch pool from handing the
+  // next permission check the status connection while its FIN is in flight.
+  const status = await f.control('/teamclaude/status', { method: 'GET', headers: { connection: 'close' } });
+  assert.equal(status.body.drain.draining, false);
 
   await f.control('/teamclaude/drain');
   const refusedUndrain = await f.control('/teamclaude/undrain', { key: LAPTOP_KEY });

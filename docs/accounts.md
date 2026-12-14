@@ -28,11 +28,11 @@ The server starts with no accounts, so a new install (a fresh Docker container, 
 
 The [web dashboard](usage.md#status-dashboard-browser)'s **Accounts** page has a **Sign in to Claude**, a **Sign in to Codex** and a **Sign in to Grok** button. Each one starts the same sign-in as `teamclaude login` (or `login --codex`, `login --grok`) inside the running server, and opens a panel:
 
-1. **Open sign-in page** opens the provider's page in a new tab. The link is also in a box beside the button, to copy to a browser on another device.
+1. **Open sign-in page** opens the provider's page in a new tab. Use Copy beside the masked link to open it on another device.
 2. Sign in, and approve. Then paste what the browser was left with into the field, and press **Finish sign-in**:
    - Claude: the page shows a code. Paste it.
    - Codex: OpenAI sends the browser to `http://localhost:1455/auth/callback?…`. On any machine but the proxy's, that page does not load. Copy its whole address from the address bar and paste it.
-   - Grok: nothing to paste. The panel shows a code; check xAI's page shows the same one and approve it, and the panel finishes by itself.
+   - For Grok, enter the code xAI shows in the masked field on the dashboard. Approve on xAI only when the dashboard says the codes match.
 
 When the dashboard is open on the proxy's own machine (at `localhost` or `127.0.0.1`), the sign-in finishes by itself once you approve: the browser reaches the listener on that machine, and there is nothing to paste. The panel says which case you are in. A paste that cannot be used, such as one from another attempt, is refused with the reason, and you can paste again.
 

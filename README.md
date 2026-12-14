@@ -13,7 +13,7 @@ You point [Claude Code](https://claude.com/product/claude-code), the [Codex CLI]
 
 You control it from a terminal UI, the command line, or a web dashboard that works from any machine on your network.
 
-![The TeamRouter web dashboard, Quota page: pooled quota for Claude and Codex, and each account's 7-day Fable, 5-hour and 7-day limits](screenshots/dashboard-quota.png)
+![Overview with Claude and Codex usage, upcoming resets and account health](https://raw.githubusercontent.com/l0cky12/teamclaude/pr-assets/screenshots/dashboard-overhaul-hermes/dashboard-overview.png)
 
 *Every screenshot in this README uses made-up demo accounts.*
 
@@ -106,7 +106,7 @@ You can also set a priority order, send certain models to certain accounts (`tea
 
 Open `http://localhost:3456/teamclaude/dashboard`, or run `teamclaude dashboard`. To use it from another machine, set `proxy.host` to `0.0.0.0` (or a Tailscale or LAN address), open the same page at that address, and sign in with the username and password set under **Settings**, **Dashboard password** (or enter the proxy key).
 
-The dashboard has six pages. Overview shows the next reset, accounts due back in the next 72 hours and a filter for low five-hour quota. The header keeps the proxy status and session count visible. Accounts includes Limits, Sign-ins and Sessions. Usage & Cost includes Insights and OpenRouter. Routing shows switches, pacing and model rules. Diagnostics holds Events and Problems. Settings includes Setup and Clients.
+The dashboard has six pages. Overview lists accounts in reset order. Match each account number to the 24-hour and seven-day timelines. See Claude and ChatGPT limits, Codex reset credits and the estimated number of accounts due back within 72 hours. The header keeps the proxy status and session count visible. Accounts includes Limits, Sign-ins and Sessions. Usage & Cost includes Insights and OpenRouter. Routing shows switches, pacing and model rules. Diagnostics holds Events and Problems. Settings includes Setup, Clients and T3 Code. The [status guide](docs/dashboard-status-audit.md) explains where each reading comes from and what agents can read.
 
 - **Quota:** how much is left on every account, as 5-hour, weekly and Fable bars with reset times. Tabs for Claude, Codex, Grok and each backend; each has pooled figures over a sortable table, and accounts that are out of quota fold into one line until you ask to see them. Click an account for its details. Enabled accounts whose quota can be read get a **Refresh quota** button, which checks it without spending any.
 - **Accounts:** **Sign in to Claude** and **Sign in to Codex** buttons add accounts from the browser, including from a phone or another computer. You can also sign an account in again, remove it, switch to it, disable it, or move it up or down the priority order.
@@ -121,16 +121,16 @@ The dashboard follows the system's light or dark setting, with a button to pick 
 
 <table>
   <tr>
-    <td width="50%"><img src="screenshots/dashboard-accounts.png" alt="Accounts page with Sign in to Claude and Sign in to Codex buttons, and Switch to, Disable, Prioritize and Remove on each account"><br><b>Accounts:</b> sign in to Claude or Codex from the browser, and switch, disable, reorder or remove any account.</td>
-    <td width="50%"><img src="screenshots/dashboard-logs.png" alt="Logs page listing requests with the client key, client program and prompt, plus sign-ins and settings changes"><br><b>Logs:</b> each request with the client that sent it and its prompt, plus sign-ins, switches and settings changes.</td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/l0cky12/teamclaude/pr-assets/screenshots/dashboard-overhaul-hermes/dashboard-accounts.png" alt="Accounts page with Sign in to Claude and Sign in to Codex buttons, and Switch to, Disable, Prioritize and Remove on each account"><br><b>Accounts:</b> sign in to Claude or Codex from the browser, and switch, disable, reorder or remove any account.</td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/l0cky12/teamclaude/pr-assets/screenshots/dashboard-overhaul-hermes/dashboard-logs.png" alt="Events with filters, response codes, latency and the client name"><br><b>Logs:</b> filter requests by account or provider and download a summary.</td>
   </tr>
   <tr>
-    <td width="50%"><img src="screenshots/dashboard-clients.png" alt="Clients page showing a client key with copyable settings for Claude Code and the Codex CLI"><br><b>Clients:</b> a key per machine or agent, with the settings to paste into Claude Code or the Codex CLI.</td>
-    <td width="50%"><img src="screenshots/dashboard-linked-instances.png" alt="Settings page with the switch threshold, quota refresh picker, and a linked instance shown as online"><br><b>Settings:</b> the switch threshold, how often quota refreshes, and your linked machines.</td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/l0cky12/teamclaude/pr-assets/screenshots/dashboard-overhaul-hermes/dashboard-clients.png" alt="Clients page showing tool connections, key names and usage"><br><b>Clients:</b> a key per machine or agent, with the settings to paste into Claude Code or the Codex CLI.</td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/l0cky12/teamclaude/pr-assets/screenshots/dashboard-overhaul-hermes/dashboard-linked-instances.png" alt="Settings page with linked machines and account sync"><br><b>Settings:</b> the switch threshold, how often quota refreshes, and your linked machines.</td>
   </tr>
   <tr>
-    <td width="50%"><img src="screenshots/dashboard-routing.png" alt="Routing page showing drain mode, the drain order for Claude and Codex, and which account each model family goes to"><br><b>Routing:</b> the distribution mode, the drain order, and which account each model goes to.</td>
-    <td width="50%" align="center"><img src="screenshots/dashboard-phone.png" alt="The Quota page on a phone-sized screen in dark mode" width="220"><br><b>On a phone:</b> the same dashboard on a narrow screen.</td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/l0cky12/teamclaude/pr-assets/screenshots/dashboard-overhaul-hermes/dashboard-routing.png" alt="Routing page with pacing, a model rule and rotation history"><br><b>Routing:</b> check pacing, review switches and edit model rules.</td>
+    <td width="50%" align="center"><img src="https://raw.githubusercontent.com/l0cky12/teamclaude/pr-assets/screenshots/dashboard-overhaul-hermes/dashboard-phone.png" alt="Overview on a phone-sized screen in dark mode" width="220"><br><b>On a phone:</b> the same dashboard on a narrow screen.</td>
   </tr>
 </table>
 
