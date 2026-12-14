@@ -4,7 +4,7 @@ import http from 'node:http';
 import { once } from 'node:events';
 import { createProxyRequestListener } from '../src/server.js';
 
-// Artifacts (/api/frame/* and the Artifact tool's MCP server /api/artifacts/mcp)
+// Artifacts (/api/frame/* and the Artifact tool's MCP server /api/artifacts/mcp, and /v1/pages/mcp in newer Claude Code)
 // belong to the client's user: a rotated account's token sees them as not
 // found. getActiveAccount throws, so a passing test proves the relay never
 // consulted the fleet for these paths.
@@ -70,6 +70,20 @@ test('a POST to the Artifact tool MCP server /api/artifacts/mcp keeps the client
   assert.equal(status, 200);
   assert.equal(seen.length, 1);
   assert.equal(seen[0].url, '/api/artifacts/mcp');
+  assert.equal(seen[0].authorization, 'Bearer client-own-token');
+  assert.equal(seen[0].body, body);
+});
+
+test('a POST to the Artifact tool MCP server /v1/pages/mcp keeps the client\'s own credential', async () => {
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_artifacts', arguments: { limit: 5 } } });
+  const { status, seen } = await through('/v1/pages/mcp', {
+    method: 'POST',
+    headers: { authorization: 'Bearer client-own-token', 'content-type': 'application/json' },
+    body,
+  });
+  assert.equal(status, 200);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, '/v1/pages/mcp');
   assert.equal(seen[0].authorization, 'Bearer client-own-token');
   assert.equal(seen[0].body, body);
 });

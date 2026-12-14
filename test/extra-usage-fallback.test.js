@@ -672,6 +672,153 @@ test('the cursor stays on the paid account while nothing else can serve', () => 
   assert.equal(am.getStatus().currentAccounts.anthropic, 'L');
 });
 
+// Entering the fallback and leaving it are each logged once per model scope,
+// on a line that names the scope.
+const scopeLines = (/** @type {string[]} */ lines) => lines.filter(l => l.includes(`"${OPUS}"`));
+
+function logged(fn) {
+  const lines = [];
+  const log = console.log;
+  console.log = (...args) => lines.push(args.join(' '));
+  try { return { result: fn(), lines }; } finally { console.log = log; }
+}
+
+// Each test sets deadlines off the clock (probe slot, hold, token expiry) a clock jump would lapse.
+function frozen(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2030, 0, 1) });
+}
+
+// A request nothing can serve ends the episode with nowhere to move the
+// cursor, so it is still on the paid account when headroom comes back.
+test('under session distribution the cursor leaves the paid account it was parked on once another can serve', t => {
+  frozen(t);
+  const am = new AccountManager([oauth('L', { allowExtraUsage: true }), oauth('R')], 0.98, { distributeSessions: true });
+  setQuota(am.accounts[0], { unified7d: 1.0 });
+  setQuota(am.accounts[1], { unified7d: 1.0 });
+  am._nextProbeAt = Date.now() + 60_000;
+  assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's1')).name, 'L');
+  assert.equal(am.onExtraUsage(0), true);
+  quietly(() => am.markRateLimited(0, 60));
+  assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's2')), null);
+  setQuota(am.accounts[1], { unified7d: 0.5 });
+  assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's3')).name, 'R');
+  assert.equal(am.getStatus().currentAccount, 'R');
+});
+
+test('under session distribution a cursor the fallback did not park stays where it is', t => {
+  frozen(t);
+  const am = new AccountManager([oauth('N'), oauth('R'), oauth('X', { allowExtraUsage: true })], 0.98, { distributeSessions: true });
+  setQuota(am.accounts[0], { unified7d: 1.0 });
+  assert.notEqual(quietly(() => am.getActiveAccount(null, OPUS, null, 's1')).name, 'N');
+  assert.equal(am.getStatus().currentAccount, 'N');
+});
+
+// The free episode outlives the opt-in that allowed it when that account is
+// removed, and still ends on the request that finds headroom.
+test('a free-quota episode ends on the request that finds headroom, which moves the cursor off it', t => {
+  frozen(t);
+  const am = new AccountManager([oauth('G'), oauth('F'), oauth('X', { allowExtraUsage: true })], 0.98, { distributeSessions: true });
+  setQuota(am.accounts[0], { unified7d: 1.0 });
+  setQuota(am.accounts[1], { unified7d: 0.99 });
+  setQuota(am.accounts[2], { unified7d: 1.0 });
+  am._nextProbeAt = Date.now() + 60 * 60_000;
+  assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's1')).name, 'F');
+  quietly(() => am.removeAccount(2));
+  setQuota(am.accounts[0], { unified7d: 0.5 });
+  const { result, lines } = logged(() => am.getActiveAccount(null, OPUS, null, 's2'));
+  assert.equal(result.name, 'G');
+  assert.equal(scopeLines(lines).length, 1, lines.join('\n'));
+  assert.equal(quietly(() => am.getStatus()).currentAccount, 'G');
+});
+
+// A preferred episode is kept while its account is held, and ends like any
+// other once that account can serve normally again.
+function preferredEpisode(t) {
+  frozen(t);
+  const am = new AccountManager([
+    { name: 'K', type: 'apikey', apiKey: 'k' },
+    oauth('P', { allowExtraUsage: true, preferExtraUsage: true }),
+  ], 0.98);
+  setQuota(am.accounts[1], { unified7d: 1.0 });
+  am._nextProbeAt = Date.now() + 60 * 60_000;
+  assert.equal(quietly(() => am.getActiveAccount(null, OPUS)).name, 'P');
+  assert.equal(am.onExtraUsage(1), true);
+  return am;
+}
+
+test('a preferred episode ends on the request that finds its own account back under the threshold', t => {
+  const am = preferredEpisode(t);
+  setQuota(am.accounts[1], { unified7d: 0.1 });
+  const { result, lines } = logged(() => am.getActiveAccount(null, OPUS));
+  assert.equal(result.name, 'P');
+  assert.equal(scopeLines(lines).length, 1, lines.join('\n'));
+  setQuota(am.accounts[1], { unified7d: 1.0 });
+  const again = logged(() => am.getActiveAccount(null, OPUS));
+  assert.equal(again.result.name, 'P');
+  assert.equal(scopeLines(again.lines).length, 1, again.lines.join('\n'));
+  assert.equal(am.onExtraUsage(1), true);
+});
+
+test('a preferred episode ends on a request nothing can serve', t => {
+  const am = preferredEpisode(t);
+  quietly(() => { am.setCordoned(1, true); am.setDisabled(0, true); });
+  assert.equal(quietly(() => am.getActiveAccount(null, OPUS)), null);
+  assert.equal(quietly(() => am.getStatus()).accounts[1].onExtraUsage, false);
+});
+
+test('a request in one scope ends an episode in another once that scope has headroom', t => {
+  frozen(t);
+  const am = spentFleet([oauth('A'), oauth('P', { allowExtraUsage: true })]);
+  assert.equal(quietly(() => am.getActiveAccount(null, FABLE)).name, 'P');
+  assert.equal(am.onExtraUsage(1), true);
+  setQuota(am.accounts[0], { unified7d: 0.5 });
+  assert.equal(quietly(() => am.getActiveAccount(null, OPUS)).name, 'A');
+  assert.equal(am.onExtraUsage(1), false);
+});
+
+// A route keeps Fable off the subscriptions, so the API key serves it normally
+// and the preference never runs for it. The cursor is weighed for general
+// traffic, which the preference would still spend on P1, though it would
+// pick P2 first.
+test('the cursor stays on a preferred account the preference would still spend on', t => {
+  frozen(t);
+  const am = new AccountManager([
+    oauth('P1', { allowExtraUsage: true, preferExtraUsage: true, priority: 2 }),
+    oauth('P2', { allowExtraUsage: true, preferExtraUsage: true, priority: 1 }),
+    { name: 'K', type: 'apikey', apiKey: 'k', priority: 3 },
+  ], 0.98, { distributeSessions: true, routes: [{ name: 'fable', match: ['*fable*'], accounts: ['K'] }] });
+  am.currentIndex = 0;
+  setQuota(am.accounts[0], { unified7d: 1.0 });
+  setQuota(am.accounts[1], { unified7d: 1.0 });
+  assert.equal(quietly(() => am.getActiveAccount(null, FABLE, null, 's1')).name, 'K');
+  assert.equal(am.getStatus().currentAccount, 'P1');
+});
+
+// Claude's cursor is its own entry while a Codex account holds the shared slot.
+test('the cursor leaves an opted-in account in its own provider\'s entry, not in the shared slot', t => {
+  frozen(t);
+  const am = new AccountManager([
+    oauth('C', { provider: 'codex', accountId: 'acct-C' }),
+    oauth('L', { allowExtraUsage: true }),
+    oauth('R'),
+  ], 0.98, { distributeSessions: true });
+  am.currentIndex = 0;
+  setQuota(am.accounts[1], { unified7d: 1.0 });
+  setQuota(am.accounts[2], { unified7d: 1.0 });
+  am._nextProbeAt = Date.now() + 60_000;
+  assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's1', 'anthropic')).name, 'L');
+  assert.equal(am.onExtraUsage(1), true);
+  assert.equal(am.getStatus().currentAccounts.anthropic, 'L');
+  setQuota(am.accounts[2], { unified7d: 0.5 });
+  assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's2', 'anthropic')).name, 'R');
+  // Read before status, since a status read re-seats a parked cursor.
+  assert.equal(am.currentIndexFor('anthropic'), 2);
+  assert.equal(am.currentIndex, 0);
+  const status = am.getStatus();
+  assert.equal(status.currentAccounts.anthropic, 'R');
+  assert.equal(status.currentAccount, 'C');
+});
+
 // ── dashboards ───────────────────────────────────────────────
 
 test('the status header names the opt-in even while it is unused', async () => {
