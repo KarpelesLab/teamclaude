@@ -1855,11 +1855,12 @@ async function envCommand() {
 
 // ── run ─────────────────────────────────────────────────────
 
-// The host a Codex subscription's inference goes to (provider.js).
-const CODEX_HOST = 'chatgpt.com';
-
 async function runCommand() {
   const config = await loadOrCreateConfig();
+  // The host a Codex subscription's inference goes to (provider.js). Declared
+  // here, not at module level: the command switch at the top of this file runs
+  // before any `const` below it is initialized.
+  const CODEX_HOST = 'chatgpt.com';
 
   // Args after 'run'. teamclaude flags (e.g. --no-mitm) are recognized only
   // before an optional `--` separator; everything after `--` goes verbatim to
