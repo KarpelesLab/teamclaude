@@ -248,20 +248,23 @@ test('uncordon keeps a token rotated meanwhile', async () => {
 // the tokens and a login has added an account, in a save that carries ids, as
 // every locked write does (so this run has no id left to write). Each row
 // sends its profile lookup through its own proxy, a closed local port, so the
-// command reaches no network.
+// command reaches no network. Each row's proxy carries its own user name, so
+// a status shows which row's lookup produced it.
+const proxyUser = (/** @type {string} */ name) => name.split('@')[0];
 const routeNowhere = (/** @type {number} */ port) => (/** @type {any} */ config) => {
-  for (const account of config.accounts) account.routing = `http://127.0.0.1:${port}`;
+  for (const account of config.accounts) account.routing = `http://${proxyUser(account.name)}@127.0.0.1:${port}`;
 };
 
-// Each listed account's status has to be the routing port's refusal. A lookup
+// Each listed account's status has to be its own routing's refusal. A lookup
 // that went anywhere else, such as direct to the real host after the routing
-// was dropped as a loop, leaves some other status.
+// was dropped as a loop, or one row's result reported for another, leaves some
+// other status.
 const assertRoutedNowhere = (/** @type {{ stdout: string }} */ res, /** @type {number} */ routingPort, /** @type {string[]} */ names) => {
   const listed = [...res.stdout.matchAll(/^ {2}\[\d+\] (\S+) \((.*)\)$/gm)];
   assert.deepEqual(listed.map(m => m[1]), names, 'it listed every account');
-  const refused = `(account routing proxy http://127.0.0.1:${routingPort}: connect ECONNREFUSED 127.0.0.1:${routingPort})`;
   for (const [, name, status] of listed) {
-    assert.ok(status.endsWith(refused), `${name}'s profile lookup was refused at the routing port: ${status}`);
+    const refused = `(account routing proxy http://${proxyUser(name)}@127.0.0.1:${routingPort}: connect ECONNREFUSED 127.0.0.1:${routingPort})`;
+    assert.ok(status.endsWith(refused), `${name}'s profile lookup was refused at its own routing: ${status}`);
   }
 };
 
