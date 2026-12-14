@@ -7,7 +7,7 @@ import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { closedPort } from '../test-helpers/spawn-server.js';
-import { PLUGIN_DIR, cmdQuote, configuredStatusLine, isTeamclaudeStatusLine, surfaceArgs } from '../src/claude-code-launch.js';
+import { PLUGIN_DIR, cmdQuote, configuredStatusLine, isTeamclaudeStatusLine, projectSetsStatusLine, surfaceArgs } from '../src/claude-code-launch.js';
 
 async function withDirs(fn) {
   const root = await mkdtemp(join(tmpdir(), 'teamclaude-launch-'));
@@ -34,13 +34,29 @@ test('the plugin ships a manifest, the switch skill and a Stop hook that runs th
   assert.ok(existsSync(join(PLUGIN_DIR, cli)), 'the hook names src/index.js next to the plugin');
 });
 
-test('the project settings win over the user settings, and invalid files are skipped', () => withDirs(async ({ userDir, project, env }) => {
-  assert.equal(configuredStatusLine(project, env), null);
+// A repository's settings files come with a clone. Claude Code runs a status
+// line they name only once the workspace is trusted, so teamclaude never runs
+// one itself: it chains the user's own, and adds nothing over a project's.
+test('only the user settings name a status line to chain, and a project that sets one is left to Claude Code', () => withDirs(async ({ userDir, project, env }) => {
+  assert.equal(configuredStatusLine(env), null);
+  assert.equal(projectSetsStatusLine(project, env), false);
   await writeFile(join(userDir, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'user-hud' } }));
-  assert.equal(configuredStatusLine(project, env).command, 'user-hud');
-  await writeFile(join(project, '.claude', 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'project-hud' } }));
+  assert.equal(configuredStatusLine(env).command, 'user-hud');
   await writeFile(join(project, '.claude', 'settings.local.json'), '{ not json');
-  assert.equal(configuredStatusLine(project, env).command, 'project-hud');
+  assert.equal(projectSetsStatusLine(project, env), false, 'an invalid file is skipped');
+  assert.match(settingsOf(surfaceArgs([], project, env, 'linux')).statusLine.command, / statusline --chain$/);
+  await writeFile(join(project, '.claude', 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'project-hud' } }));
+  assert.equal(configuredStatusLine(env).command, 'user-hud');
+  assert.equal(projectSetsStatusLine(project, env), true);
+  assert.deepEqual(surfaceArgs([], project, env, 'linux'), ['--plugin-dir', PLUGIN_DIR]);
+  assert.deepEqual(surfaceArgs([], project, env, 'win32'), ['--plugin-dir', `"${PLUGIN_DIR}"`]);
+}));
+
+test('launched from the directory that holds the user settings, they still count as the user\'s', () => withDirs(async ({ project }) => {
+  const env = { CLAUDE_CONFIG_DIR: join(project, '.claude') };
+  await writeFile(join(project, '.claude', 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'user-hud' } }));
+  assert.equal(projectSetsStatusLine(project, env), false);
+  assert.match(settingsOf(surfaceArgs([], project, env, 'linux')).statusLine.command, / statusline --chain$/);
 }));
 
 test('with no status line configured, run adds the plugin and teamclaude\'s status line', () => withDirs(async ({ project, env }) => {

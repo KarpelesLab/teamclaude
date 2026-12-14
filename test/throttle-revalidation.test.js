@@ -71,11 +71,17 @@ test('clearRateLimited is a no-op on accounts that are not throttled', () => {
   am.clearRateLimited(99); // out of range: must not throw
 });
 
-test('constructor floor option is honored', () => {
+// The clock is frozen: on a real clock a loaded machine can spend more than
+// 5 ms between the two calls, and the first assertion then fails with nothing
+// wrong.
+test('constructor floor option is honored', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const am = new AccountManager([oauth('a')], 0.98, { throttleProbeFloorMs: 5 });
   am.markRateLimited(0, 3600);
   assert.equal(am.getActiveAccount(), null, 'inside the tiny floor');
-  am.accounts[0].throttledAt = Date.now() - 6;
+  t.mock.timers.tick(4);
+  assert.equal(am.getActiveAccount(), null, 'still inside the tiny floor');
+  t.mock.timers.tick(2);
   assert.ok(am.getActiveAccount(), 'past the tiny floor');
 });
 

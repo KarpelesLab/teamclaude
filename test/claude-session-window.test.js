@@ -4,6 +4,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { normalizeUsagePayload } from '../src/oauth.js';
 import { renderStatus } from '../src/status-renderer.js';
 import { Warmer } from '../src/warmer.js';
+import * as qt from '../test-helpers/quota-table.js';
 
 // Anthropic is removing the 5-hour limit from its Ultra plan (the former Max
 // 20x), one verified account at a time, while the weekly limit stays (customer
@@ -518,4 +519,43 @@ test('a session reading expiring on a plan with no five-hour window fires the sw
   } finally {
     console.log = log;
   }
+});
+
+// What one Anthropic response stores. A 5-hour reading with no weekly one is a
+// Team seat, and only a utilization says either way
+// (docs/quota.md#accounts-without-a-5-hour-window). The weekly reading feeds
+// the burn-rate learner (docs/routing.md#adaptive-distribution). A fresh reset
+// must replace a lapsed one, or the expiry sweep would clear the new reading
+// at once.
+test('updateQuota: headers in, stored fields out', (t) => {
+  const h = (/** @type {Record<string, string>} */ o) =>
+    Object.fromEntries(Object.entries(o).map(([k, v]) => [`anthropic-ratelimit-unified-${k}`, v]));
+  const r5h = qt.NOW + 2 * qt.HOUR;
+  const r7d = qt.NOW + 3 * qt.DAY;
+  qt.quotaTable(t, {
+    config: qt.oauth,
+    read: (am, { model = null, status = 200, ...headers }) => am.updateQuota(0, headers, model, status),
+    rows: [
+      { row: 'both windows replace lapsed resets', quota: { unified5hReset: qt.NOW - qt.HOUR, unified7dReset: qt.NOW - qt.DAY }, input: h({ '5h-utilization': '0.2', '5h-reset': qt.secs(r5h), '7d-utilization': '0.4', '7d-reset': qt.secs(r7d) }),
+        want: { unified5h: 0.2, unified5hReset: r5h, unified7d: 0.4, unified7dReset: r7d, weeklyWindowStated: true, learned: [['unified7d', 0.4]] } },
+      { row: 'a 5-hour reading alone is a Team seat', quota: { weeklyWindowStated: true }, input: h({ '5h-utilization': '0.2' }),
+        want: { weeklyWindowStated: false, learned: [] } },
+      { row: 'a reset with no utilization says nothing', quota: { weeklyWindowStated: true }, input: h({ '7d-reset': qt.secs(r7d) }),
+        want: { weeklyWindowStated: true, unified7dReset: r7d } },
+      { row: 'learning the weekly reset ends probing', account: { probing: true, requalify: false }, input: h({ '7d-utilization': '0.4', '7d-reset': qt.secs(r7d) }),
+        want: { probing: false, requalify: true } },
+      { row: 'probing goes on without a weekly reset', account: { probing: true, requalify: false }, input: h({ '5h-utilization': '0.2' }),
+        want: { probing: true, requalify: false } },
+      { row: 'no status header keeps the stored verdict', quota: { unifiedStatus: 'rejected', unifiedStatusSeenAt: qt.NOW - 60_000 }, input: h({ '5h-utilization': '0.2' }),
+        want: { unifiedStatus: 'rejected', unifiedStatusSeenAt: qt.NOW - 60_000 } },
+      { row: 'a rejection the shared windows allowed is the family cap',
+        input: { ...h({ status: 'rejected', '5h-status': 'allowed', '5h-utilization': '0.01', '5h-reset': qt.secs(r5h),
+          '7d-status': 'allowed', '7d-utilization': '0.52', '7d-reset': qt.secs(r7d),
+          '7d_oi-status': 'rejected', '7d_oi-utilization': '1.01', '7d_oi-reset': qt.secs(r7d) }), model: 'claude-fable-5-1', status: 429 },
+        want: { unifiedStatus: 'allowed', unifiedStatusSeenAt: qt.NOW, unified7dFable: 1.01 } },
+      { row: 'a rejection the weekly status signed stands',
+        input: { ...h({ status: 'rejected', '5h-status': 'allowed', '7d-status': 'rejected' }), status: 429 },
+        want: { unifiedStatus: 'rejected' } },
+    ],
+  });
 });

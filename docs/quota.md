@@ -53,7 +53,7 @@ The probe is also the only source for the **Sonnet 7-day** bucket, when your pla
 
 It is likewise the only source for Claude's [banked usage-limit resets](accounts.md#claude-banked-usage-limit-resets), read from the same call.
 
-For Anthropic accounts the probe also reads the OAuth profile (`/api/oauth/profile`, also zero-spend): on every cycle while the account has no plan or tier on record, then on the first cycle at least an hour after the last read. A profile that stops showing the account's Max or Pro plan is reported in status; see [When a plan lapses](accounts.md#when-a-plan-lapses).
+For Anthropic accounts the probe also reads the OAuth profile (`/api/oauth/profile`, also zero-spend): on every cycle while the account has no plan or tier on record, then on the first cycle at least an hour after the last successful read; a failed or timed-out read is tried again on the next cycle. An on-demand probe (TUI `p`, `POST /teamclaude/probe`, the MCP `probe_quota` tool) reads it at once whatever the hour says, and a profile read that fails while the usage read succeeds shows in the account's probe status as `profile: <reason>`. A profile that stops showing the account's Max or Pro plan is reported in status; see [When a plan lapses](accounts.md#when-a-plan-lapses).
 
 ### Revalidating a spent family bucket
 
@@ -277,7 +277,7 @@ At the cap, that account receives **nothing**:
 
 A family reading (Fable, Sonnet) at or past the cap is kept until its window resets, or for a week when no reset time is known. An uncapped spent family reading is revalidated after 30 minutes instead, because only a request of that family can refresh it; for a capped one that request would go past the cap.
 
-With [expiry-pressure routing](routing.md#expiry-pressure-routing) on, a capped account's pressure is the room left under its cap, not under 100%: an account at 0.6 with a 0.7 cap has 0.1 to spend before its reset. For a family window the shared weekly cap also bounds that room, since family spend counts against both (by [how much](routing.md#model-aware-routing) was measured on one pool).
+With [expiry-pressure routing](routing.md#expiry-pressure-routing) on, a capped account's pressure is the room left under its cap, not under 100%: an account at 0.6 with a 0.7 cap has 0.1 to spend before its reset. For a family window the shared weekly cap also bounds that room, since family spend counts against both (by [how much](routing.md#model-aware-routing) was measured on one pool). While the shared weekly is unread, as after it resets, that bound is the shared weekly cap itself, the most room any reading could leave; a plan that meters no weekly window (a Team seat) has no such bound.
 
 Caps are model-scoped exactly like thresholds. `unified5h` and `unified7d` stop every model; `unified7dFable` stops only Fable, so the example above keeps serving Opus and Sonnet from the same account after Fable is done. A family with no field of its own that upstream meters with a scoped weekly bucket (`scoped:opus`) is held to the `unified7d` cap, as it is to the weekly threshold. The cap binds at the level you set (`>=`), and a window that has reset is never capped on the old reading.
 

@@ -18,6 +18,13 @@ import { providerOf } from './provider.js';
 export async function resolveAccounts(config) {
   const accounts = [];
   for (const acct of config.accounts) {
+    // Served by the managed local oxinfer instance (local-ai.js), whose key is
+    // made per launch: the entry carries no credential of its own, and is an
+    // API-key account to everything that asks.
+    if (acct.localAI === true) {
+      accounts.push(acct.type === 'apikey' ? acct : { ...acct, type: 'apikey' });
+      continue;
+    }
     if (acct.type === 'oauth') {
       // A Codex account defaults to the Codex CLI's own credentials file, so
       // `{ "name": "...", "type": "oauth", "provider": "codex" }` is enough to

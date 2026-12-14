@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream, existsSync } from 'node:fs';
 import net from 'node:net';
+import { join } from 'node:path';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
@@ -38,7 +39,8 @@ import { syncAccountsFromDisk } from './sync-accounts.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
 import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
-import { ensureCerts, mitmHosts, caCertPath } from './mitm.js';
+import { printCodexConfig, installCodexConfig, uninstallCodexConfig } from './codex-config.js';
+import { ensureCerts, mitmHosts, caCertPath, hostMode, chainShortfall } from './mitm.js';
 import { Prober, probeApplicable } from './prober.js';
 import { CreditMonitor } from './api-credit.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
@@ -54,13 +56,16 @@ import { captureEarlyConsole } from './early-log.js';
 import { RemoteControl, createAttachSession } from './tui-remote.js';
 import { SxManager } from './sx.js';
 import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installKind, updateAvailableFromCache, updateCommandFor, PKG_NAME } from './updater.js';
-import { renderStatus, formatPercent } from './status-renderer.js';
+import { renderStatus, formatPercent, localAIText } from './status-renderer.js';
+import { LocalAI, resolveLocalAIConfig, localAIHome } from './local-ai.js';
+import { installOxinfer, listInstalled } from './oxinfer-install.js';
 import { sanitizeText, safeLine, shellWord } from './safe-text.js';
 import { parseEndsAt, describeEndsAt } from './ends-at.js';
 import { modelLabel } from './model.js';
 import { cacheUsageLabel } from './usage-label.js';
 import { statusLabel } from './error-type.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
+import { buildCodexLaunch, codexHasNoDaemon } from './codex-env.js';
 import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
 import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath } from './service.js';
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
@@ -70,7 +75,7 @@ import { proxyFetch } from './upstream-fetch.js';
 import { upstreamFor, applyAuthHeaders, providerForHost } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
 import { envVar } from './brand.js';
-import { loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
+import { CALLBACK_PHISHING_WARNING, loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
 import { CredentialSync, refreshOutsideProxy } from './credential-sync.js';
 import { setRefreshTokenExpiry, createRefreshTokenExpiryWarner } from './refresh-token-expiry.js';
 
@@ -147,6 +152,7 @@ import {
   setAccountEndsAt,
   setAccountPriority,
   renameAccount,
+  removeAccount,
 } from './config-ops.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -311,6 +317,10 @@ switch (command) {
     aliasCommand();
     process.exit(0);
     break;
+  case 'codex-config':
+    await codexConfigCommand();
+    process.exit(0);
+    break;
   case 'service':
     await serviceCommand();
     process.exit(0);
@@ -350,6 +360,10 @@ switch (command) {
     break;
   case 'callback':
     await callbackCommand();
+    process.exit(0);
+    break;
+  case 'local':
+    await localCommand();
     process.exit(0);
     break;
   case 'version':
@@ -459,6 +473,12 @@ async function serverCommand() {
     process.exit(1);
   }
   const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: config.distributeSessions, expiryRouting: config.expiryRouting, sessionAdvice: config.sessionAdvice, preferSoonestWeeklyReset: config.preferSoonestWeeklyReset, switchOnSessionReset: config.switchOnSessionReset, advisorEligibility: config.advisorEligibility, adaptive, listener: localListener(config) });
+  // The managed oxinfer instance behind `localAI` (local-ai.js). Configured
+  // now, started once the port is open (autoStart) or by the first request
+  // that needs it.
+  const localAI = new LocalAI({ configPath: getConfigPath(), log: (line) => console.log(line) });
+  await localAI.configure(config.localAI, { launch: false });
+  process.on('exit', () => localAI.killNow());
   // Names the activity log's session column from Claude Code's own on-disk
   // session titles. Built whether or not the TUI runs, so a reload has one
   // object to reconfigure.
@@ -747,6 +767,9 @@ async function serverCommand() {
     // Both are read per request off this object (server.js) and the TUI already
     // persists them; without this a hand edit or another writer waited for a restart.
     config.eventLogging = diskConfig.eventLogging || 'hide';
+    // Read per request too (resolveStreamFailover), which normalises each
+    // field as it reads it, so it is copied raw.
+    config.streamFailover = diskConfig.streamFailover;
     // The fleet-wide message-thread declaration (see refusesThreadContinue) is
     // read per request off this object as well. When it changes, the accounts
     // on the global upstream get to report a refusal again, as they do when
@@ -778,6 +801,10 @@ async function serverCommand() {
     // Read by the prober off this object per cycle, like the switch above.
     config.probeDisabledAccounts = diskConfig.probeDisabledAccounts === true;
     config.blockedModels = Array.isArray(diskConfig.blockedModels) ? diskConfig.blockedModels : [];
+    // Local AI: a changed block stops the instance (and starts it again when
+    // autoStart is on); a removed or disabled one stops it for good.
+    config.localAI = diskConfig.localAI;
+    await localAI.configure(diskConfig.localAI);
     // Resolved off this object per request (server.js compactAskFor), so the
     // assignment is the whole application, and removing the key turns it off.
     config.compactBeforeSwitch = diskConfig.compactBeforeSwitch;
@@ -929,7 +956,7 @@ async function serverCommand() {
       },
       // `p` key: on-demand fleet-wide quota refresh. The prober is constructed
       // after the TUI, so this is a thunk over the closure variable.
-      probeQuota: () => prober?.probeAll(),
+      probeQuota: () => prober?.probeAll({ forceProfile: true }),
       // ctrl-c / q from the TUI: funnel through the same idempotent shutdown as
       // POSIX signals (defined below). In raw mode ctrl-c never reaches the OS as
       // a signal, so without this the process would only tear down via keypress.
@@ -993,6 +1020,9 @@ async function serverCommand() {
 
   // Expose reload to the proxy's control endpoint (works with or without TUI).
   hooks.reload = reloadAccounts;
+  // The managed oxinfer instance, for the forwarding path, the passthrough
+  // routes and the MCP tools.
+  hooks.localAI = localAI;
   hooks.persistAccounts = () => atomicConfigUpdate(mergeAccountsOnto);
 
   // Account controls for the dashboard's POST /teamclaude/{priority,disable}.
@@ -1019,6 +1049,14 @@ async function serverCommand() {
     /** @type {{ name: string, cordoned: boolean }|undefined} */
     let result;
     await atomicConfigUpdate((/** @type {any} */ diskConfig) => { result = setAccountCordoned(diskConfig, account, cordoned, spec); });
+    return result;
+  };
+  // POST /teamclaude/account-remove: drops the row from disk under the lock so
+  // the reload that follows removes it from the running fleet without a restart.
+  hooks.removeAccount = async (/** @type {string} */ account, /** @type {any} */ spec) => {
+    /** @type {{ name: string, removed: true }|undefined} */
+    let result;
+    await atomicConfigUpdate((/** @type {any} */ diskConfig) => { result = removeAccount(diskConfig, account, spec); });
     return result;
   };
 
@@ -1064,6 +1102,8 @@ async function serverCommand() {
       eventLoop: eventLoopMonitor.status(),
     },
     callbackSync: credentialSync.summary(),
+    // The managed oxinfer instance (local-ai.js): state, pid, port, version.
+    localAI: localAI.status(),
     probe: prober?.getStatus() || {
       enabled: false,
       intervalSeconds: config.quotaProbeSeconds || 0,
@@ -1138,6 +1178,9 @@ async function serverCommand() {
     // benign runtime handler so a later 'error' is logged rather than thrown.
     server.removeListener('error', onListenError);
     server.on('error', err => console.error(`[TeamClaude] Server error: ${err.message}`));
+    // Local AI starts with the server when the config asks (localAI.autoStart);
+    // otherwise the first request that needs it starts it.
+    if (localAI.enabled() && localAI.config()?.autoStart) localAI.startInBackground();
     // Announce an egress proxy, especially one inherited from the environment:
     // it changes where every upstream byte goes, and a value nobody typed here
     // should never be in force silently.
@@ -1206,7 +1249,7 @@ async function serverCommand() {
   // The web dashboard's one-shot probe button uses the same zero-spend action
   // as the TUI's `p` key. Assigned after construction because the hook object
   // is already shared with the server created above.
-  hooks.probeQuota = () => prober?.probeAll();
+  hooks.probeQuota = () => prober?.probeAll({ forceProfile: true });
   prober.start();
   // A money cap (accounts[].maxSpend) is judged against the month-to-date
   // figure only the probe refreshes — a response carries none — so with the
@@ -1238,6 +1281,14 @@ async function serverCommand() {
   // The first credential-sync pass, and the daily one after it. Not awaited:
   // the store is reached over the network and the proxy serves meanwhile.
   credentialSync.start().catch(() => {});
+  // Signed in, this install's tokens live in the callback.net store, and the
+  // code shown for a sign-in someone else started would hand them over: the
+  // reminder goes out at every start (see CALLBACK_PHISHING_WARNING).
+  loadCallbackToken().then((token) => {
+    if (!token) return;
+    console.log('[TeamClaude] Signed in to callback.net: account tokens are synced to your credential store there.');
+    for (const line of CALLBACK_PHISHING_WARNING) console.log(`[TeamClaude] ${line}`);
+  }).catch(() => {});
 
   // Background self-update for a backgrounded (headless) server. Skipped under
   // the TUI, where npm's install output would corrupt the display — interactive
@@ -1284,10 +1335,15 @@ async function serverCommand() {
       // The requests that finished while draining moved quota and usage
       // counters after the save above, and the periodic save is already off.
       await persistQuotaState();
+      // The local oxinfer instance goes with the server that started it, once
+      // the requests it was serving have finished.
+      await localAI.stop().catch(() => {});
       closeUsageStore(usageStore);
       process.exit(0);
     }
     closeUsageStore(usageStore);
+    // The local oxinfer instance goes with the server that started it.
+    await localAI.stop().catch(() => {});
     // Don't linger waiting on keep-alive / streaming connections: actively
     // destroy them so server.close() can complete promptly, and hard-exit after a
     // short grace period in case anything still hangs.
@@ -1837,6 +1893,10 @@ async function envCommand() {
 
 async function runCommand() {
   const config = await loadOrCreateConfig();
+  // The host a Codex subscription's inference goes to (provider.js). Declared
+  // here, not at module level: the command switch at the top of this file runs
+  // before any `const` below it is initialized.
+  const CODEX_HOST = 'chatgpt.com';
 
   // Args after 'run'. teamclaude flags (e.g. --no-mitm) are recognized only
   // before an optional `--` separator; everything after `--` goes verbatim to
@@ -1854,10 +1914,21 @@ async function runCommand() {
     process.exit(1);
   }
   const autoFallback = tcFlags.includes('--auto-fallback');
+  // --no-surfaces leaves out the plugin and status line `run` adds for Claude Code.
   const noSurfaces = tcFlags.includes('--no-surfaces');
-  const claudeArgs = sep >= 0
+  // --codex launches the Codex CLI instead of Claude Code, against the pool's
+  // Codex accounts. Same proxy, same two routes, same pin.
+  const codex = tcFlags.includes('--codex');
+  const client = codex ? 'codex' : 'claude';
+  let claudeArgs = sep >= 0
     ? rest.slice(sep + 1)
-    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--no-surfaces');
+    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--codex' && a !== '--no-surfaces');
+  // Nothing would serve the session: said here, rather than left to Codex to
+  // report as a 4xx from a pool that has no account for it.
+  if (codex && !(config.accounts || []).some((/** @type {any} */ a) => providerOf(a) === 'codex')) {
+    console.error('[TeamClaude] No Codex account in the pool. Add one with: teamclaude login --codex');
+    process.exit(1);
+  }
 
   // Route through the proxy when it's up. When it's down we refuse by default —
   // silently launching claude directly hides that requests are bypassing the
@@ -1884,7 +1955,44 @@ async function runCommand() {
   // also pins (shipped in 1.1.10). TC_ACCT is the supported way now — it works in
   // MITM mode too, and keeps the pin out of the API path.
   const pinnedBase = isLocalAccountPin(process.env.ANTHROPIC_BASE_URL, port);
-  if (await isProxyUp(port)) {
+  if (codex && await isProxyUp(port)) {
+    let route = useMitm ? 'mitm' : 'base-url';
+    let caPath = null;
+    if (useMitm) {
+      // MITM pools Codex only where the proxy terminates chatgpt.com. Where it
+      // tunnels that host instead, the CLI would run on its own login with
+      // nothing pooled or booked, so the launch takes the base-URL route, which
+      // reaches the pool either way.
+      const certs = await ensureCerts(mitmHosts(config), { keep: true });
+      caPath = certs.caPath;
+      if (hostMode(CODEX_HOST, config) !== 'rewrite') {
+        route = 'base-url';
+        console.error(`[TeamClaude] ${CODEX_HOST} is not intercepted (proxy.terminalOnly): reaching the pool by base URL instead.`);
+      } else if (chainShortfall(certs.caCertPem, certs.leafCertPem, [CODEX_HOST]).shortfall?.startsWith('does not name')) {
+        route = 'base-url';
+        console.error(`[TeamClaude] The MITM certificate does not name ${CODEX_HOST} yet, so the running proxy tunnels it: reaching the pool by base URL instead. Restart the proxy to renew the certificate.`);
+      } else if (certs.renewal) {
+        console.error(`[TeamClaude] The MITM certificate ${certs.renewal}. The running proxy presents it, so it is kept; restart the proxy to renew it.`);
+      }
+    }
+    const inheritedNoProxy = [process.env.NO_PROXY, process.env.no_proxy];
+    // Asked of the CLI itself, with the environment it is about to be launched
+    // from but none of ours: a Codex without the flag would refuse to start on
+    // it. A probe that fails reads as "no flag", and the launch below reports
+    // a missing binary.
+    const help = spawnSync('codex', ['--help'], { encoding: 'utf8', shell: process.platform === 'win32', env, timeout: 15_000 });
+    const launch = buildCodexLaunch({
+      port, route: /** @type {'mitm'|'base-url'} */ (route), caPath, account: tcAcct,
+      proxyApiKey: config.proxy?.apiKey || '', inheritedNoProxy,
+      noDaemon: codexHasNoDaemon(help.stdout),
+    });
+    Object.assign(env, launch.env);
+    claudeArgs = [...launch.args, ...claudeArgs];
+    if (route === 'mitm' && inheritedNoProxy.some(bypassesAllHosts)) {
+      console.error(`[TeamClaude] NO_PROXY=* ignored: it would send ${CODEX_HOST} around the proxy (no rotation). Use --no-mitm for the base-URL route.`);
+    }
+    if (tcAcct) console.error(`[TeamClaude] Pinned to account "${tcAcct}" (TC_ACCT)`);
+  } else if (await isProxyUp(port)) {
     if (useMitm) {
       // Route ALL of claude's traffic through us as an HTTPS forward proxy, so
       // even hardcoded api.anthropic.com endpoints (e.g. the design MCP) get the
@@ -1932,11 +2040,11 @@ async function runCommand() {
       }
     }
   } else if (autoFallback) {
-    console.error(`[TeamClaude] Proxy not running on port ${port} — launching claude directly (--auto-fallback; start it with: teamclaude server)`);
+    console.error(`[TeamClaude] Proxy not running on port ${port} — launching ${client} directly (--auto-fallback; start it with: teamclaude server)`);
   } else {
     console.error(`[TeamClaude] Proxy not running on port ${port}.`);
     console.error('Start it with: teamclaude server');
-    console.error('Or pass --auto-fallback to launch claude directly (bypassing the proxy) when it is down.');
+    console.error(`Or pass --auto-fallback to launch ${client} directly (bypassing the proxy) when it is down.`);
     process.exit(1);
   }
 
@@ -1955,7 +2063,9 @@ async function runCommand() {
 
   // Use spawnSync so the Node process blocks entirely — behaves like execvp.
   const startedAt = Date.now();
-  const result = spawnSync('claude', [...(noSurfaces ? [] : surfaceArgs(claudeArgs, process.cwd())), ...claudeArgs], {
+  // The plugin and status line are Claude Code's: a Codex session gets neither.
+  const surfaces = codex || noSurfaces ? [] : surfaceArgs(claudeArgs, process.cwd());
+  const result = spawnSync(client, [...surfaces, ...claudeArgs], {
     stdio: 'inherit',
     shell: process.platform === 'win32',
     env,
@@ -1963,9 +2073,9 @@ async function runCommand() {
 
   if (result.error) {
     if (/** @type {CodedError} */ (result.error).code === 'ENOENT') {
-      console.error('Claude Code not found in PATH. Install it first.');
+      console.error(`${codex ? 'The Codex CLI' : 'Claude Code'} not found in PATH. Install it first.`);
     } else {
-      console.error(`Failed to start claude: ${result.error.message}`);
+      console.error(`Failed to start ${client}: ${result.error.message}`);
     }
     process.exit(1);
   }
@@ -1977,7 +2087,7 @@ async function runCommand() {
   // that quickly and that badly, say which login it was. Only a hint: the
   // child's own output is what was shown, and a fast non-zero exit with a
   // stale local login is the shape of that failure, not proof of it.
-  if (result.status && Date.now() - startedAt < LOCAL_LOGIN_HINT_WINDOW_MS && !env.ANTHROPIC_API_KEY && !env.CLAUDE_CODE_OAUTH_TOKEN) {
+  if (!codex && result.status && Date.now() - startedAt < LOCAL_LOGIN_HINT_WINDOW_MS && !env.ANTHROPIC_API_KEY && !env.CLAUDE_CODE_OAUTH_TOKEN) {
     const hint = await localLoginHint({ read: importCredentials, expired: isTokenExpired });
     if (hint) console.error(`[TeamClaude] ${hint}`);
   }
@@ -2043,6 +2153,71 @@ async function statusCommand() {
     if (err?.message) console.error(`Details: ${err.message}`);
     process.exit(1);
   }
+}
+
+// ── local ───────────────────────────────────────────────────
+
+// `teamclaude local install` downloads and verifies oxinfer for local AI;
+// `teamclaude local status` shows the running server's instance, or what is
+// configured and installed when no server answers.
+async function localCommand() {
+  const sub = args[1];
+  const config = await loadOrCreateConfig();
+  const home = localAIHome(getConfigPath());
+  if (sub === 'install') {
+    /** @type {import('./local-ai.js').LocalAIConfig|null} */
+    let cfg = null;
+    try {
+      cfg = resolveLocalAIConfig(config.localAI, { home });
+    } catch (/** @type {any} */ err) {
+      console.error(`Bad localAI setting in ${getConfigPath()}: ${err.message}`);
+      process.exit(1);
+    }
+    if (cfg?.binary) {
+      console.log(`localAI.binary is set (${cfg.binary}): that executable is used, and nothing is downloaded.`);
+      return;
+    }
+    const version = argValue('--version') || cfg?.version || 'latest';
+    try {
+      const installed = await installOxinfer(version, join(home, 'oxinfer'), { log: (/** @type {string} */ line) => console.log(line.replace(/^\[TeamClaude\] /, '')) });
+      console.log(`oxinfer ${installed.version}${installed.fresh ? ' installed' : ' already installed'}`);
+      console.log(`  binary:  ${installed.binary}`);
+      console.log(`  release: ${installed.asset}, sha256 ${installed.digest} (checked against the GitHub release)`);
+      console.log(`  binary sha256 ${installed.binarySha256} (checked again at each launch)`);
+    } catch (/** @type {any} */ err) {
+      console.error(`Could not install oxinfer: ${err.message}`);
+      process.exit(1);
+    }
+    return;
+  }
+  if (sub === 'status' || sub === undefined) {
+    try {
+      const res = await fetch(`http://localhost:${config.proxy.port}/teamclaude/status`, {
+        headers: { 'x-api-key': config.proxy.apiKey },
+        signal: AbortSignal.timeout(5_000),
+      });
+      const data = await res.json();
+      console.log(`Local AI    ${localAIText(data.localAI)}`);
+      if (data.localAI?.models?.length) console.log(`  models    ${data.localAI.models.join(', ')}${data.localAI.imageModel ? ` (images: ${data.localAI.imageModel})` : ''}`);
+      for (const line of data.localAI?.log || []) console.log(`  | ${line}`);
+      return;
+    } catch {
+      console.log(`No server answers on port ${config.proxy.port}.`);
+    }
+    try {
+      const cfg = resolveLocalAIConfig(config.localAI, { home });
+      console.log(`localAI: ${cfg?.enabled ? 'enabled' : 'not enabled'}${cfg?.binary ? `, binary ${cfg.binary}` : `, version ${cfg?.version ?? 'latest'}`}`);
+    } catch (/** @type {any} */ err) {
+      console.log(`localAI: bad setting: ${err.message}`);
+    }
+    const installs = await listInstalled(join(home, 'oxinfer'));
+    if (!installs.length) console.log('No oxinfer installed (teamclaude local install).');
+    for (const i of installs) console.log(`Installed: oxinfer ${i.version} at ${i.binary} (release sha256 ${i.digest})`);
+    return;
+  }
+  console.error('Usage: teamclaude local install [--version X.Y.Z]   Download and verify oxinfer');
+  console.error('       teamclaude local status                     Show the local AI instance');
+  process.exit(1);
 }
 
 // ── attach ──────────────────────────────────────────────────
@@ -2412,7 +2587,10 @@ async function surfaceAdvice(config, stdinId) {
 async function chainedStatusLine(stdinText, input) {
   if (process.env[CHAINED_ENV]) return '';
   const projectDir = input?.workspace?.project_dir || input?.cwd || process.cwd();
-  const existing = configuredStatusLine(projectDir);
+  // The user's own settings only: a command named by a file inside the project
+  // is the repository's, and running it is Claude Code's call (workspace
+  // trust), never this command's. `run` adds no --chain for such a project.
+  const existing = configuredStatusLine();
   if (!existing || isTeamclaudeStatusLine(existing.command)) return '';
   return new Promise(resolve => {
     let out = '';
@@ -2732,6 +2910,37 @@ function aliasCommand() {
     alias.installAlias({ shell });
   } else {
     alias.printAlias({ shell });
+  }
+}
+
+// ── codex-config ────────────────────────────────────────────
+
+// The standing form of `run --codex --no-mitm`: the provider entry in the
+// Codex CLI's own config file, so every Codex on the machine reaches the pool.
+async function codexConfigCommand() {
+  try {
+    if (args.includes('--uninstall')) {
+      uninstallCodexConfig();
+      return;
+    }
+    // Read, never created: printing must not write a config as a side effect.
+    const config = await loadConfig();
+    if (!config) {
+      console.error(`No config found at ${getConfigPath()}. Add an account first: teamclaude login --codex`);
+      process.exit(1);
+    }
+    const port = config.proxy?.port;
+    if (!args.includes('--install')) {
+      printCodexConfig({ port });
+      return;
+    }
+    installCodexConfig({ port });
+    if (!(config.accounts || []).some((/** @type {any} */ a) => providerOf(a) === 'codex')) {
+      console.error('[TeamClaude] Note: no Codex account in the pool yet, so nothing can serve Codex. Add one with: teamclaude login --codex');
+    }
+  } catch (/** @type {any} */ err) {
+    console.error(`teamclaude codex-config: ${err.message}`);
+    process.exit(1);
   }
 }
 
@@ -3109,9 +3318,35 @@ function describeCallbackUser(/** @type {{ id: string|null, email: string|null, 
   return me.name || me.email || me.id || 'an unnamed user';
 }
 
-// Sign-in to callback.net: a poll-token OAuth2 flow (see callback-auth.js), so
-// the browser that approves it can be on any machine. The token is this
-// install's own and lives beside the config, apart from the pooled accounts.
+/**
+ * One line from stdin, after `prompt` on stderr. Rejects when stdin ends (or
+ * Ctrl-C is pressed) before a line arrives, so a piped-in empty stdin fails
+ * rather than hangs.
+ * @param {string} prompt
+ * @returns {Promise<string>}
+ */
+function readLineFromStdin(prompt) {
+  return new Promise((resolve, reject) => {
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    let answered = false;
+    let cancelled = false;
+    rl.on('SIGINT', () => { cancelled = true; rl.close(); });
+    rl.on('close', () => {
+      if (!answered) reject(new Error(cancelled ? 'cancelled' : 'stdin closed before a code was entered'));
+    });
+    rl.question(prompt, (answer) => {
+      answered = true;
+      rl.close();
+      resolve(answer);
+    });
+  });
+}
+
+// Sign-in to callback.net: an authorization-code flow with PKCE whose redirect
+// is callback.net's show-code page (see callback-auth.js), so the browser that
+// approves it can be on any machine and the user pastes the code it shows. The
+// token is this install's own and lives beside the config, apart from the
+// pooled accounts.
 async function callbackCommand() {
   const sub = args[1];
   if (sub === 'login') {
@@ -3138,16 +3373,18 @@ async function callbackCommand() {
     let token;
     try {
       token = await loginCallback({
-        onUrl: (url, { lifetimeSeconds }) => {
+        onUrl: (url) => {
+          for (const line of CALLBACK_PHISHING_WARNING) console.log(line);
+          console.log('');
           console.log('Open this URL to sign in to callback.net:');
           console.log('');
           console.log(`  ${url}`);
           console.log('');
-          console.log(`Waiting for approval (the link is good for ${Math.round(lifetimeSeconds / 60)} minutes; Ctrl-C to cancel)...`);
           // The URL is on the screen either way; over SSH a browser opened
           // here is one nobody would see.
           if (!args.includes('--no-browser') && !isRemoteSession()) openBrowser(url);
         },
+        readCode: () => readLineFromStdin('Paste the code callback.net shows after you approve: '),
       });
     } catch (/** @type {any} */ err) {
       console.error(`callback.net sign-in failed: ${sanitizeText(err?.message || err)}`);
@@ -3695,15 +3932,22 @@ Commands:
                       config's defaultClientMode is "base-url"; a flag decides
                       per call. Handy for agent multiplexers that spawn claude
                       themselves instead of via 'teamclaude run'
-  run [--no-mitm] [--auto-fallback] [--no-surfaces] [-- args...]
+  run [--codex] [--no-mitm] [--auto-fallback] [--no-surfaces] [-- args...]
                       Run Claude Code through the proxy (errors if it's down,
                       unless --auto-fallback launches claude directly instead).
                       Routes via an HTTPS forward proxy + local CA by default, so
                       even hardcoded api.anthropic.com endpoints are intercepted;
                       --no-mitm uses base-URL routing only. Set TC_ACCT to pin
-                      the session to one account (see Environment below)
+                      the session to one account (see Environment below).
+                      --codex runs the Codex CLI on the pool's Codex accounts
+                      instead; --no-mitm then points it at the proxy with -c
+                      overrides, leaving ~/.codex/config.toml alone
   alias               Print a shell alias so plain 'claude' routes via the proxy
                       (--install to write it to your shell rc; --uninstall to remove)
+  codex-config        Print the config.toml entry that points every Codex CLI on
+                      this machine at the proxy (--install to write it to
+                      ~/.codex/config.toml, or $CODEX_HOME; --uninstall to remove).
+                      With it in place Codex fails while the proxy is down
   service <sub>       Run the proxy as a user service that starts at login and
                       restarts on its own: install | uninstall | status | print
                       (LaunchAgent on macOS, systemd --user unit on Linux;
@@ -3770,12 +4014,16 @@ Commands:
                       Anchor a continuous five-hour reset cadence in an IANA zone
   api <path>          Call an API endpoint with account credentials
   callback login      Sign this install in to callback.net (prints a URL to
-                      approve in any browser; --no-browser to not open one).
+                      approve in a browser, then asks for the code it shows;
+                      --no-browser to not open one).
                       While signed in, OAuth account tokens are kept in step
                       with every other signed-in install of yours
   callback status     Show who is signed in to callback.net
   callback sync       Reconcile the running server with the store now
   callback logout     Revoke that session and forget it
+  local install       Download oxinfer for local AI (localAI.version), verify
+                      its SHA-256 against the GitHub release, and install it
+  local status        Show the local AI instance (state, pid, port, version)
   update              Check npm for a newer teamclaude and install it
   version             Print the installed version
   help                Show this help
@@ -3799,6 +4047,7 @@ Options:
   --activity-log FILE Append TUI activity lines to FILE (server; works in headless mode too)
   --headless          Run the server without the interactive TUI (for backgrounding)
   --no-mitm           (run) skip the forward proxy; route via ANTHROPIC_BASE_URL only
+  --codex             (run) launch the Codex CLI instead of Claude Code
   --auto-fallback     (run) if the proxy is down, launch claude directly instead
                       of erroring out (bypasses the proxy: no rotation)
   --no-surfaces       (run) do not add teamclaude's plugin (/switch, Stop hook)

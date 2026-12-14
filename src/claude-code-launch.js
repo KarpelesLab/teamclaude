@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const PLUGIN_DIR = fileURLToPath(new URL('../claude-code', import.meta.url));
@@ -15,36 +15,63 @@ const CLI_PATH = fileURLToPath(new URL('./index.js', import.meta.url));
 export const CHAINED_ENV = 'TEAMCLAUDE_STATUSLINE_CHAINED';
 
 /**
- * Claude Code's settings files that can hold a statusLine, lowest precedence first.
- * @param {string} projectDir
+ * Claude Code's user settings file.
  * @param {NodeJS.ProcessEnv} env
  */
-export function settingsFiles(projectDir, env = process.env) {
-  const userDir = env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+export function userSettingsFile(env = process.env) {
+  return join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json');
+}
+
+/**
+ * The settings files a project directory carries. They belong to the
+ * repository, not to the user: a clone brings them along.
+ * @param {string} projectDir
+ */
+export function projectSettingsFiles(projectDir) {
   return [
-    join(userDir, 'settings.json'),
     join(projectDir, '.claude', 'settings.json'),
     join(projectDir, '.claude', 'settings.local.json'),
   ];
 }
 
 /**
- * The statusLine the settings files configure, or null. An unreadable or invalid file is skipped.
- * @param {string} projectDir
+ * The statusLine one settings file configures, or null. An unreadable or invalid file is skipped.
+ * @param {string} file
+ * @returns {{ command: string, [key: string]: unknown } | null}
+ */
+function statusLineOf(file) {
+  try {
+    const line = JSON.parse(readFileSync(file, 'utf8'))?.statusLine;
+    return line && typeof line.command === 'string' && line.command.trim() ? line : null;
+  } catch {
+    // Missing or invalid: Claude Code ignores it too.
+    return null;
+  }
+}
+
+/**
+ * The statusLine the user's own settings configure, or null: the one command
+ * `statusline --chain` runs. A project's settings are never read for a command
+ * to run. Claude Code runs a repository's status line only once the workspace
+ * is trusted, and a command teamclaude ran on its behalf would skip that.
  * @param {NodeJS.ProcessEnv} env
  * @returns {{ command: string, [key: string]: unknown } | null}
  */
-export function configuredStatusLine(projectDir, env = process.env) {
-  let found = null;
-  for (const file of settingsFiles(projectDir, env)) {
-    try {
-      const line = JSON.parse(readFileSync(file, 'utf8'))?.statusLine;
-      if (line && typeof line.command === 'string' && line.command.trim()) found = line;
-    } catch {
-      // Missing or invalid: Claude Code ignores it too.
-    }
-  }
-  return found;
+export function configuredStatusLine(env = process.env) {
+  return statusLineOf(userSettingsFile(env));
+}
+
+/**
+ * Whether the project's own settings files configure a status line. `run` then
+ * adds none: `--settings` would outrank the project's, and chaining it would
+ * mean running a command the repository names (see configuredStatusLine).
+ * @param {string} projectDir
+ * @param {NodeJS.ProcessEnv} env
+ */
+export function projectSetsStatusLine(projectDir, env = process.env) {
+  // Launched from the home directory, the user's file is `.claude/settings.json` there.
+  const user = resolve(userSettingsFile(env));
+  return projectSettingsFiles(projectDir).some(file => resolve(file) !== user && statusLineOf(file) != null);
 }
 
 /** Whether a status line command already runs teamclaude's own status line. */
@@ -90,7 +117,8 @@ export function settingsFile(json) {
 
 /**
  * The arguments `teamclaude run` puts before the user's own: the plugin, and a
- * session-only statusLine unless the user passes --settings or already shows ours.
+ * session-only statusLine unless the user passes --settings, already shows ours,
+ * or the project's settings configure one.
  * @param {string[]} claudeArgs
  * @param {string} projectDir
  * @param {NodeJS.ProcessEnv} env
@@ -104,7 +132,9 @@ export function surfaceArgs(claudeArgs, projectDir, env = process.env, platform 
   if (!pluginDir) return [];
   const out = ['--plugin-dir', pluginDir];
   if (claudeArgs.some(a => a === '--settings' || a.startsWith('--settings='))) return out;
-  const existing = configuredStatusLine(projectDir, env);
+  // A status line the project configures stays Claude Code's to run.
+  if (projectSetsStatusLine(projectDir, env)) return out;
+  const existing = configuredStatusLine(env);
   if (existing && isTeamclaudeStatusLine(existing.command)) return out;
   const statusLine = { ...existing, type: 'command', command: cliCommand(existing ? 'statusline --chain' : 'statusline', platform) };
   const json = JSON.stringify({ statusLine });

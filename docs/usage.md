@@ -118,9 +118,11 @@ curl -X POST http://localhost:3456/teamclaude/priority \
   -H 'content-type: application/json' -d '{"account": "me@example.com", "place": "first"}'
 curl -X POST http://localhost:3456/teamclaude/account-cordon \
   -H 'content-type: application/json' -d '{"account": "me@example.com", "cordoned": true}'
+curl -X POST http://localhost:3456/teamclaude/account-remove \
+  -H 'content-type: application/json' -d '{"account": "me@example.com"}'
 ```
 
-`POST /teamclaude/priority` takes `{"account", "place": "first" | "last"}` or `{"account", "priority": <integer>}`; `POST /teamclaude/disable` takes `{"account", "disabled": true | false}`. Both accept an optional `"org"` (name or uuid) for an email that holds accounts in several orgs — an ambiguous name is refused rather than guessed. Unlike `switch`, these are config **writes**: the change is saved to the config file under the same lock the TUI uses, and the server reloads itself afterwards, so it survives a restart. `place` is relative — `first` lands one below the lowest priority in the fleet, `last` one above the highest — and the reply carries the account as it now stands (`{"ok": true, "name": ..., "priority": ...}` or `{"ok": true, "name": ..., "disabled": ...}`), so a caller learns the number it did not choose. `POST /teamclaude/account-cordon` takes `{"account", "cordoned": true | false}` (see [Cordoning one account](#cordoning-one-account)) and answers the same way, plus `remaining`, the conversations still on the account, and `inService`, how many other accounts of its provider are neither disabled nor cordoned. An unknown or ambiguous account, or a priority that is not an integer, is a `400` with the reason; a write that landed but whose reload failed is a `500` that says so, since the file did change. A request authenticated with a `proxy.clientKeys` entry is refused with `403`: a client key is for using the fleet, not for changing which accounts it contains. Use the shared proxy key, or call from the proxy's own machine.
+`POST /teamclaude/priority` takes `{"account", "place": "first" | "last"}` or `{"account", "priority": <integer>}`; `POST /teamclaude/disable` takes `{"account", "disabled": true | false}`; `POST /teamclaude/account-remove` takes `{"account"}` and deletes that entry from the config file (credentials included, with no undo) before reloading the running fleet, like `teamclaude remove`. All of them accept an optional `"org"` (name or uuid) for an email that holds accounts in several orgs — an ambiguous name is refused rather than guessed. Unlike `switch`, these are config **writes**: the change is saved to the config file under the same lock the TUI uses, and the server reloads itself afterwards, so it survives a restart. `place` is relative — `first` lands one below the lowest priority in the fleet, `last` one above the highest — and the reply carries the account as it now stands (`{"ok": true, "name": ..., "priority": ...}`, `{"ok": true, "name": ..., "disabled": ...}`, or `{"ok": true, "name": ..., "removed": true}`), so a caller learns the number it did not choose. `POST /teamclaude/account-cordon` takes `{"account", "cordoned": true | false}` (see [Cordoning one account](#cordoning-one-account)) and answers the same way, plus `remaining`, the conversations still on the account, and `inService`, how many other accounts of its provider are neither disabled nor cordoned. An unknown or ambiguous account, or a priority that is not an integer, is a `400` with the reason; a write that landed but whose reload failed is a `500` that says so, since the file did change. A request authenticated with a `proxy.clientKeys` entry is refused with `403`: a client key is for using the fleet, not for changing which accounts it contains. Use the shared proxy key, or call from the proxy's own machine. (`POST /teamclaude/account-remove` also refuses an unauthenticated non-loopback caller when no proxy key is set.)
 
 ### Claude Code status line and Stop hook
 
@@ -136,10 +138,10 @@ The session id is stdin's `session_id`; when the proxy does not know it, `$CLAUD
 `teamclaude run` (and so the `claude` alias) wires all three up for the session it launches, with nothing written to Claude Code's settings files. `teamclaude run --no-surfaces` launches `claude` without them:
 
 - `--plugin-dir <package>/claude-code` loads the plugin there: the skill, as `/teamclaude:switch`, and the Stop hook, which runs `src/index.js stop-hook` of the same install with `node`. Plugin hooks add to the user's own.
-- `--settings '{"statusLine": …}'` sets the status line for that session only. When the settings files already configure one, teamclaude's runs as `statusline --chain`: it runs that command with the same stdin and prints its output, then its own line. The other fields of that `statusLine` (`padding`, `refreshInterval`) are kept. Nothing is added when the configured status line is already teamclaude's, or when the arguments for `claude` include `--settings`.
+- `--settings '{"statusLine": …}'` sets the status line for that session only. When the user's settings already configure one, teamclaude's runs as `statusline --chain`: it runs that command with the same stdin and prints its output, then its own line. The other fields of that `statusLine` (`padding`, `refreshInterval`) are kept. Nothing is added when the configured status line is already teamclaude's, or when the arguments for `claude` include `--settings`.
 - On Windows, where `run` starts `claude` through `cmd.exe`, the plugin path is passed in double quotes, and the settings go in a file, `teamclaude-run/settings-<hash>.json` under the temp directory, named by its content so concurrent runs share it. The status line command names `node` and `src/index.js` with `/` separators. Nothing is added for a path that holds `%`, which `cmd.exe` would expand.
 
-The settings files read are `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`), then `.claude/settings.json` and `.claude/settings.local.json` in the project directory, the last that sets `statusLine` winning. Managed settings outrank `--settings`, so a managed `statusLine` stays.
+The status line chained is the one in the user's own settings, `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`). When `.claude/settings.json` or `.claude/settings.local.json` in the project directory configures a `statusLine`, `run` adds none and that one shows as it would without teamclaude: those files come with the repository, Claude Code runs a command they name only once the workspace is trusted, and teamclaude never runs one itself. Managed settings outrank `--settings`, so a managed `statusLine` stays. A session started with `teamclaude run --codex` gets neither the plugin nor the status line, which are Claude Code's.
 
 The advice they show needs `sessionAdvice` on in the server (step 4 below). To wire them up for a `claude` launched without `teamclaude run`:
 
@@ -227,6 +229,22 @@ Arguments after `--` go to `claude`:
 teamclaude run -- --model opus
 ```
 
+### Run the Codex CLI through the proxy
+
+```bash
+teamclaude run --codex
+teamclaude run --codex -- exec "Reply with exactly ok"
+```
+
+`--codex` launches `codex` instead of `claude`, on the pool's [Codex accounts](accounts.md#codex-accounts-experimental). It needs at least one (`teamclaude login --codex`) and is refused without. The mode, `--auto-fallback`, `TC_ACCT` and `NO_PROXY` work as they do for Claude Code, and nothing is written to `~/.codex/config.toml`:
+
+- **MITM** (the default): the proxy variables, plus the CA as `CODEX_CA_CERTIFICATE`, which is the variable the Codex CLI reads a root from (it does not read `NODE_EXTRA_CA_CERTS`). The CLI keeps its own provider and login; the proxy swaps in a pooled account on `/backend-api/codex/*` (see [what MITM covers for Codex](accounts.md#through-the-mitm-proxy-no-codex-config-needed)).
+- **`--no-mitm`**: `-c` overrides that define the [`model_providers` entry](accounts.md#codex-accounts-experimental) with `base_url = http://127.0.0.1:<port>/backend-api/codex`, for this launch only.
+
+Either way the CLI is started with `--no-daemon` when it has that flag (0.177 does). An interactive Codex is otherwise a client of its shared background server, which sends the model requests itself, from the environment it was started in: nothing set up for the launch reaches a request, and the session runs on the CLI's own login. For the same reason a plain `codex` in a shell set up with `eval "$(teamclaude env)"` is pooled only with `--no-daemon`, or once that server has been restarted from such a shell (`codex app-server daemon restart`).
+
+Where the running proxy does not terminate `chatgpt.com` (`proxy.terminalOnly`, or a certificate that does not name that host until the proxy restarts), a MITM launch would run on the CLI's own login with nothing pooled. `run --codex` takes the `--no-mitm` route there instead and says so.
+
 **Claude Code still needs a login of its own.** In both modes the client checks its local login (`~/.claude/.credentials.json`, or the Keychain on macOS) before it sends anything, and the proxy only sees a request once that check passes. The pool's accounts do not stand in for it: they are what the proxy uses upstream, and the two expire independently. The exception is a pool account holding this same login, imported with `teamclaude import` or read through `importFrom`: the two then share it, and whichever renews first ends the other's copy (see [Import from Claude Code](accounts.md#import-from-claude-code)). So a `claude` that exits at once with `Failed to authenticate: OAuth session expired and could not be refreshed` is reporting its own login, not the pool — run `claude auth login` and launch again. `run` prints a hint to that effect when `claude` dies within seconds of launch and the local login is missing or past its expiry.
 
 ### Setting the environment yourself
@@ -261,6 +279,19 @@ This is an interactive-shell alias — it affects `claude` typed at a prompt, no
 
 The Claude Code extension for VS Code starts `claude` itself in its chat panel, so neither the alias nor `run` reaches it there. It takes the proxy settings from its own setting instead: see [VS Code extension](vscode.md). In terminal mode (`claudeCode.useTerminal`) on macOS and Linux, and on Windows in a Git Bash or WSL terminal, it types `claude` into an integrated terminal, where the alias does apply.
 
+### Routing plain `codex` automatically
+
+`run --codex` routes one launch. To route every Codex on the machine, write the [`model_providers` entry](accounts.md#codex-accounts-experimental) into the Codex CLI's own config:
+
+```bash
+teamclaude codex-config              # print the entry
+teamclaude codex-config --install    # or write it to ~/.codex/config.toml (--uninstall to remove)
+```
+
+It goes to `$CODEX_HOME/config.toml` when `CODEX_HOME` is set. The entry is two marked blocks, `model_provider = "teamclaude"` above the first table and the `[model_providers.teamclaude]` table at the end; nothing else in the file is touched, `--install` again rewrites them (after a port change, say), and `--uninstall` removes exactly them. A file that already sets `model_provider`, or defines a `teamclaude` provider of its own, is left unchanged and the command says which line is in the way.
+
+Unlike the `claude` alias, this reaches Codex however it is started, its shared background server included, since that server reads the same file. It also means Codex has no other route while the entry is there: with the proxy down, every Codex session fails until it is back or the entry is removed. Sessions already open keep the config they started with; restart them, and the background server (`codex app-server daemon restart`), to move them.
+
 ## Command reference
 
 ```bash
@@ -270,6 +301,7 @@ teamclaude server            # Start the proxy (--headless for plain logs)
 teamclaude run               # Run Claude Code through the proxy
 teamclaude env               # Print export lines for routing claude yourself
 teamclaude alias             # Print/install a `claude` alias that routes via the proxy
+teamclaude codex-config      # Print/install the Codex config entry that routes codex via the proxy
 teamclaude accounts          # List accounts with subscription tier and token status
 teamclaude status            # Show live proxy status (requires running server)
 teamclaude attach            # Open the live dashboard against a running server

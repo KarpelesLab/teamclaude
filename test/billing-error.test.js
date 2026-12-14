@@ -130,3 +130,56 @@ for (const body of [
     });
   });
 }
+
+// Any completion success clears the hold, including one already in flight when
+// the hold was set. An API-key account under a billing hold is not probed, so
+// without the clear the account sits out the whole cooldown.
+test('a success already in flight lifts a billing hold set while it was out', async () => {
+  let held = null;
+  let arrived;
+  const first = new Promise(resolve => { arrived = resolve; });
+  await withProxy([apikey('repaired')], (_req, res) => {
+    if (!held) {
+      held = res;
+      arrived();
+      return;
+    }
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(LOW_CREDIT));
+  }, async ({ am, post, seen }) => {
+    const served = post();
+    await first;
+    assert.equal((await post()).status, 402);
+    assert.equal(am.unavailableReason(am.accounts[0]), 'billing');
+
+    held.writeHead(200, { 'content-type': 'application/json' });
+    held.end(JSON.stringify({ ok: true }));
+    assert.deepEqual(await served, { status: 200, body: { ok: true } });
+    assert.deepEqual({ reason: am.unavailableReason(am.accounts[0]), until: am.accounts[0].billingRejectedUntil },
+      { reason: null, until: null });
+    assert.deepEqual(seen, ['key-repaired', 'key-repaired']);
+  });
+});
+
+// A pin to one account still sends there under a billing hold (only a pin's
+// list walks past billing), so its success is a second way the hold lifts.
+test('a pinned request served under a billing hold lifts the hold', async () => {
+  let depleted = true;
+  await withProxy([apikey('repaired')], (_req, res) => {
+    res.writeHead(depleted ? 400 : 200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(depleted ? LOW_CREDIT : { ok: true }));
+  }, async ({ am, post, seen, port }) => {
+    assert.equal((await post()).status, 402);
+    assert.equal(am.unavailableReason(am.accounts[0]), 'billing');
+    depleted = false;
+
+    const res = await fetch(`http://127.0.0.1:${port}/tc-acct/repaired/v1/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-opus-5', max_tokens: 1, messages: [] }),
+    });
+    assert.deepEqual({ status: res.status, body: await res.json() }, { status: 200, body: { ok: true } });
+    assert.deepEqual({ reason: am.unavailableReason(am.accounts[0]), until: am.accounts[0].billingRejectedUntil },
+      { reason: null, until: null });
+    assert.deepEqual(seen, ['key-repaired', 'key-repaired']);
+  });
+});

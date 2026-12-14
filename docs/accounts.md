@@ -162,13 +162,15 @@ A rename keeps quota readings, and an account removed and added back as a new en
 A pooled OAuth token lives a few days, and then has to be signed in again — on every machine that holds a copy. Sign each install in to [callback.net](https://www.callback.net/) instead, and they keep each other's tokens:
 
 ```bash
-teamclaude callback login      # prints a URL to approve in any browser (--no-browser to not open one)
+teamclaude callback login      # prints a URL to approve, then asks for the code callback.net shows (--no-browser to not open one)
 teamclaude callback status     # who this install is signed in as
 teamclaude callback sync       # reconcile the running server with the store now
 teamclaude callback logout     # revoke the session and stop syncing
 ```
 
-The sign-in is a poll-token OAuth2 flow: the URL can be opened on any machine, so it works over SSH and in a container, and no local port is listened on. The session token is this install's own and lives beside the config (`<config>.callback.json`, mode `0600`), never in the config itself. Being signed in is the whole opt-in; there is no config key. `logout` turns it off.
+The sign-in is an OAuth2 authorization-code flow with PKCE whose redirect is callback.net's show-code page: you open the URL in any browser, on any machine, approve, and paste the code callback.net then shows into the `callback login` prompt. So it still works over SSH and in a container, and no local port is listened on. The code is useless without the PKCE verifier, which only the `callback login` that printed the URL holds. The session token is this install's own and lives beside the config (`<config>.callback.json`, mode `0600`), never in the config itself. Being signed in is the whole opt-in; there is no config key. `logout` turns it off.
+
+**Beware of phishing.** The code callback.net shows after you approve a sign-in is what finishes it, and it finishes the sign-in of whoever started it. Someone who sends you a callback.net link, in a chat, an email, an issue or on a website, and asks for the code it shows has started a sign-in on their own machine: giving them that code gives them your credential store, with every account token synced in it. Only start a callback.net sign-in yourself, from this app (`teamclaude callback login`), and paste the code callback.net shows only into that same teamclaude prompt on your own machine. Never give that code to anyone, and never approve a callback.net link someone sent you. `callback login` says so above the URL it prints, and the server repeats it at every start while the install is signed in. If you gave a code away, run `teamclaude callback logout` and sign out of your other sessions on callback.net.
 
 **What callback.net does with the data.** It stores your tokens and nothing else: the rows are the account's identity and its access and refresh tokens, encrypted in transit (TLS) and at rest, readable only with your callback.net login, and never used by the service itself — it holds them so your other installs can read them. The service is provided free of charge, as a convenience for exactly this: syncing your own tokens between your own computers. Use it for that and nothing else; in particular, it is not a place to share accounts with other people, and the pool's per-client keys and routing are the tools for sharing a proxy.
 
@@ -423,7 +425,18 @@ CODEX_HOME=~/.codex-second codex login
   "importFrom": "~/.codex-second/auth.json" }
 ```
 
-Then tell Codex to reach TeamClaude instead of OpenAI, in `~/.codex/config.toml`:
+Then launch Codex through the proxy:
+
+```bash
+teamclaude run --codex              # arguments after -- go to codex
+```
+
+That sets up either route below for the one launch (see
+[Run the Codex CLI through the proxy](usage.md#run-the-codex-cli-through-the-proxy)).
+To have a plain `codex` reach TeamClaude instead of OpenAI, say so in
+`~/.codex/config.toml`. `teamclaude codex-config --install` writes this entry
+for you, and `--uninstall` removes it (see
+[Routing plain `codex` automatically](usage.md#routing-plain-codex-automatically)):
 
 ```toml
 model_provider = "teamclaude"
@@ -440,9 +453,21 @@ MITM mode intercepts `chatgpt.com` as well as `api.anthropic.com`, so a Codex CL
 launched behind the proxy is pooled with no `~/.codex/config.toml` change at all:
 
 ```bash
-eval "$(teamclaude env)"   # HTTPS_PROXY + NODE_EXTRA_CA_CERTS
-codex
+teamclaude run --codex
 ```
+
+By hand, that is the proxy variables plus the CA under the name the Codex CLI
+reads it from (it does not read `NODE_EXTRA_CA_CERTS`):
+
+```bash
+eval "$(teamclaude env)"   # HTTPS_PROXY + NODE_EXTRA_CA_CERTS
+CODEX_CA_CERTIFICATE="$NODE_EXTRA_CA_CERTS" codex --no-daemon
+```
+
+`--no-daemon` matters on a Codex that has it (0.177 does): without it an
+interactive `codex` hands its turns to a shared background server, which was
+started earlier with an environment of its own, and the session runs on the
+CLI's own login with nothing pooled.
 
 Two boundaries worth knowing:
 
@@ -929,6 +954,40 @@ credits now spends Claude resets too; exempt an account with
 yours to spend with **r** in the local TUI, on the claude.ai usage page, or with
 `/limit-reset`.
 
+### A last resort after the resets
+
+A third-party backend with budget can always serve, so a pool that contains one
+never runs dry, and the redeemer above never runs: its `priority` decides only
+the order among accounts that can serve, and the backend serves before any
+banked reset is spent. Mark such an account `"afterResets": true` to keep it
+for after the resets:
+
+```json
+{
+  "name": "bedrock",
+  "type": "apikey",
+  "apiKey": "...",
+  "upstream": "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic",
+  "priority": 100,
+  "afterResets": true
+}
+```
+
+Automatic selection leaves the account out while any other account can serve
+the request. When none can, the redeemer runs first, as above. The reserve
+serves the request only if that does not bring an account back into service:
+no reset is held, `autoRedeemResets` is off, the policy declines, the pool is
+holding off after a reset, or a reset landed and still left no account
+selectable. Once a reset lands and an account can serve, traffic goes back to
+it and the reserve sits idle again. Before a [hold](quota.md#hold-on-exhaustion) or an inline
+wait the reserve is offered first, so a request is not held while it can
+serve.
+
+A pinned request (`TC_ACCT`, `/tc-acct/<name>/`) reaches the account directly.
+The flag works on any account, not only a backend, and with several marked
+accounts they compete among themselves by the usual rules. `teamclaude status`
+shows `after resets` next to the account. Applied live on reload.
+
 ## Third-party backend accounts
 
 Any Anthropic-compatible API can be added as an account alongside your Claude accounts. Give it a higher `priority` value (lower = preferred, so use e.g. `100`) and it will be used as a fallback when all Claude accounts are exhausted.
@@ -993,6 +1052,23 @@ A [Z.ai GLM Coding Plan](https://docs.z.ai/devpack/tool/claude) is the same shap
 
 Its 5-hour and weekly windows show up in `teamclaude status` (see [third-party backend quota](quota.md#third-party-backend-quota)). `priority: 100` makes it a fallback once the Claude accounts are spent — and then the `modelMap` above rewrites the Claude names onto GLM. A [route](routing.md#model-routes) matching `glm-*` sends a session to it on purpose, but a route only restricts who serves the models it matches; it does not keep the account out of ordinary rotation for the rest, so keep the priority high either way.
 
+[Amazon Bedrock](https://docs.aws.amazon.com/bedrock/)'s Anthropic route takes a Bedrock API key in `x-api-key`, so it is an `apikey` account with its regional `upstream` and the Bedrock model IDs in `modelMap`. Two things Claude Code sends must be stripped, or it fails on the first request: Bedrock checks `metadata.user_id` against a pattern Claude Code's value does not match, and it does not support the advisor tool (`400 tool type 'advisor_20260301' is not supported`). `tools.advisor` drops the tool along with its history and beta token, and selection then treats the account as one that cannot run the advisor (see [`stripRequestFields`](configuration.md#fields)):
+
+```json
+{
+  "name": "bedrock",
+  "type": "apikey",
+  "apiKey": "your-bedrock-api-key",
+  "upstream": "https://bedrock-runtime.us-west-2.amazonaws.com/anthropic",
+  "priority": 100,
+  "stripRequestFields": ["metadata", "tools.advisor"],
+  "modelMap": {
+    "claude-opus-5-5": "global.anthropic.claude-opus-5-5",
+    "claude-haiku-5-5": "global.anthropic.claude-haiku-5-5"
+  }
+}
+```
+
 Reserve the backend for sessions that explicitly ask for its models with a [route](routing.md#model-routes):
 
 ```json
@@ -1007,6 +1083,8 @@ claude --model 'deepseek-v4-pro[1m]'
 ```
 
 Model names with brackets (e.g. `deepseek-v4-pro[1m]`) must be quoted in the shell.
+
+To run a model on your own machine instead, see [Local AI](local-ai.md): TeamClaude launches oxinfer, and an account with `"localAI": true` routes to it.
 
 ### Message threads
 
