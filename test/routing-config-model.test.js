@@ -740,10 +740,14 @@ test('O25: a billing failover reads a cursor its first attempt left at the advis
   // Under "prefer" admission then sends the failover to `a`; under "strict"
   // the cap would bar it there and nothing would be sent. `a` then rolls, and
   // once the hold is over that reading moves the next request to `b`.
+  // The daemon starts on `a` before its weekly window is reported, as
+  // startup selection does, so the failover's reading fills an observation
+  // that already names `a` rather than creating one.
   const history = {
     seed: 0, start, fableRoute: null,
-    accounts: [{ ...acct('a', 30 * H), maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H)],
+    accounts: [{ ...acct('a', 30 * H), hidden7d: true, maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H)],
     steps: [
+      { at: start, op: 'idle', restart: true },
       { at: start + MIN, op: 'usage', id: 'a', u7d: 0.1, f: 0.6 },
       { at: start + 2 * MIN, op: 'request', c: 'c0', model: OPUS, advisor: FABLE },
       { at: start + 3 * MIN, op: 'fault', kind: 'billing', c: 'c1', model: OPUS, advisor: FABLE },
@@ -777,8 +781,9 @@ test('O2: a cursor the cap keeps off both attempts of a billing failover is not 
   // and the next plain request stays on `a`.
   const history = {
     seed: 0, start, fableRoute: null,
-    accounts: [{ ...acct('a', 30 * H), maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H), acct('c', 50 * H)],
+    accounts: [{ ...acct('a', 30 * H), hidden7d: true, maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H), acct('c', 50 * H)],
     steps: [
+      { at: start, op: 'idle', restart: true },
       { at: start + MIN, op: 'usage', id: 'a', u7d: 0.1, f: 0.6 },
       { at: start + 2 * MIN, op: 'fault', kind: 'billing', c: 'c1', model: OPUS, advisor: FABLE },
       { at: start + 3 * MIN, op: 'roll', id: 'a', fable: false },
