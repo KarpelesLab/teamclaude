@@ -60,7 +60,7 @@ import { modelLabel } from './model.js';
 import { cacheUsageLabel } from './usage-label.js';
 import { statusLabel } from './error-type.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
-import { buildCodexLaunch } from './codex-env.js';
+import { buildCodexLaunch, codexHasNoDaemon } from './codex-env.js';
 import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
 import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath } from './service.js';
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
@@ -1938,9 +1938,15 @@ async function runCommand() {
       }
     }
     const inheritedNoProxy = [process.env.NO_PROXY, process.env.no_proxy];
+    // Asked of the CLI itself, with the environment it is about to be launched
+    // from but none of ours: a Codex without the flag would refuse to start on
+    // it. A probe that fails reads as "no flag", and the launch below reports
+    // a missing binary.
+    const help = spawnSync('codex', ['--help'], { encoding: 'utf8', shell: process.platform === 'win32', env, timeout: 15_000 });
     const launch = buildCodexLaunch({
       port, route: /** @type {'mitm'|'base-url'} */ (route), caPath, account: tcAcct,
       proxyApiKey: config.proxy?.apiKey || '', inheritedNoProxy,
+      noDaemon: codexHasNoDaemon(help.stdout),
     });
     Object.assign(env, launch.env);
     claudeArgs = [...launch.args, ...claudeArgs];

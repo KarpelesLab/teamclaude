@@ -20,6 +20,14 @@ export const CODEX_PROVIDER_ID = 'teamclaude';
  *   on disk changes. OPENAI_BASE_URL is not an option: a ChatGPT-authenticated
  *   Codex ignores it. The pin is the `/tc-acct/` prefix.
  *
+ * `noDaemon` puts `--no-daemon` first on either route. An interactive Codex
+ * (0.177) is a client of a shared background app-server, which makes the
+ * model requests itself, in the environment it was started in, often days
+ * earlier: launched as its client, nothing set up here reached a request, and
+ * the session ran on the CLI's own login. The caller passes it only for a
+ * Codex that has the flag (codexHasNoDaemon), since one that lacks it would
+ * refuse to start.
+ *
  * The override values are bare, not TOML-quoted: Codex reads a `-c` value that
  * does not parse as TOML as a literal string, which a URL and these two words
  * never do, and a bare value survives the Windows shell that quotes would not.
@@ -31,13 +39,15 @@ export const CODEX_PROVIDER_ID = 'teamclaude';
  * @param {string|null} [opts.account]  the TC_ACCT pin
  * @param {string} [opts.proxyApiKey]
  * @param {Array<string|null|undefined>} [opts.inheritedNoProxy]
+ * @param {boolean} [opts.noDaemon]
  * @returns {{ args: string[], env: Record<string, string> }}
  *   `args` go before the caller's own Codex arguments; `env` is merged over the
  *   child's environment
  */
-export function buildCodexLaunch({ port, route, caPath = null, account = null, proxyApiKey = '', inheritedNoProxy = [] }) {
+export function buildCodexLaunch({ port, route, caPath = null, account = null, proxyApiKey = '', inheritedNoProxy = [], noDaemon = false }) {
   port = validPort(port);
   const pin = (account || '').trim();
+  const first = noDaemon ? ['--no-daemon'] : [];
 
   if (route === 'mitm') {
     const userinfo = pin ? `${encodePinComponent(pin)}:${encodePinComponent(proxyApiKey || '')}@` : '';
@@ -53,13 +63,14 @@ export function buildCodexLaunch({ port, route, caPath = null, account = null, p
       // For the Node tools Codex spawns, which follow the same proxy variables.
       env.NODE_EXTRA_CA_CERTS = caPath;
     }
-    return { args: [], env };
+    return { args: first, env };
   }
 
   const prefix = pin ? `/tc-acct/${encodePinComponent(pin)}` : '';
   const p = `model_providers.${CODEX_PROVIDER_ID}`;
   return {
     args: [
+      ...first,
       '-c', `${p}.name=${CODEX_PROVIDER_ID}`,
       '-c', `${p}.base_url=http://127.0.0.1:${port}${prefix}/backend-api/codex`,
       '-c', `${p}.wire_api=responses`,
@@ -67,4 +78,12 @@ export function buildCodexLaunch({ port, route, caPath = null, account = null, p
     ],
     env: {},
   };
+}
+
+/**
+ * Whether this Codex takes `--no-daemon`, read from its `--help`.
+ * @param {string|null|undefined} helpText
+ */
+export function codexHasNoDaemon(helpText) {
+  return /(^|\s)--no-daemon(\s|$)/.test(String(helpText ?? ''));
 }

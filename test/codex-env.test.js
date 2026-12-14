@@ -6,7 +6,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildCodexLaunch } from '../src/codex-env.js';
+import { buildCodexLaunch, codexHasNoDaemon } from '../src/codex-env.js';
 
 const run = promisify(execFile);
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -53,6 +53,22 @@ test('the base-URL route defines the provider with -c overrides and touches no e
 test('the base-URL route carries the pin as a /tc-acct/ prefix ahead of the Codex path', () => {
   const { args } = buildCodexLaunch({ port: '8080', route: 'base-url', account: ' work (Acme) ' });
   assert.ok(args.includes('model_providers.teamclaude.base_url=http://127.0.0.1:8080/tc-acct/work%20%28Acme%29/backend-api/codex'), args.join(' '));
+});
+
+// An interactive Codex hands its turns to a shared background server that has
+// its own, older environment; without the flag nothing set here reaches a request.
+test('noDaemon puts --no-daemon first on either route, ahead of the overrides', () => {
+  assert.deepEqual(buildCodexLaunch({ port: 3456, route: 'mitm', noDaemon: true }).args, ['--no-daemon']);
+  const { args } = buildCodexLaunch({ port: 3456, route: 'base-url', noDaemon: true });
+  assert.deepEqual(args.slice(0, 2), ['--no-daemon', '-c']);
+  assert.equal(args.length, 9);
+});
+
+test('codexHasNoDaemon reads the flag from --help, and only as a whole word', () => {
+  assert.equal(codexHasNoDaemon('Options:\n      --no-daemon\n          Run without the shared background server\n'), true);
+  assert.equal(codexHasNoDaemon('      --no-daemon-updates\n'), false);
+  assert.equal(codexHasNoDaemon('  -c, --config <key=value>\n'), false);
+  for (const nothing of ['', null, undefined]) assert.equal(codexHasNoDaemon(nothing), false);
 });
 
 test('a port that is not a port is refused on either route', () => {

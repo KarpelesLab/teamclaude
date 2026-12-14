@@ -459,8 +459,13 @@ reads it from (it does not read `NODE_EXTRA_CA_CERTS`):
 
 ```bash
 eval "$(teamclaude env)"   # HTTPS_PROXY + NODE_EXTRA_CA_CERTS
-CODEX_CA_CERTIFICATE="$NODE_EXTRA_CA_CERTS" codex
+CODEX_CA_CERTIFICATE="$NODE_EXTRA_CA_CERTS" codex --no-daemon
 ```
+
+`--no-daemon` matters on a Codex that has it (0.177 does): without it an
+interactive `codex` hands its turns to a shared background server, which was
+started earlier with an environment of its own, and the session runs on the
+CLI's own login with nothing pooled.
 
 Two boundaries worth knowing:
 
