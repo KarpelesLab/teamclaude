@@ -98,6 +98,8 @@ function runCli({ configPath, racePath }, cliArgs) {
       // `accounts` looks up every profile at once, and a pool limit inherited
       // from the shell can refuse a lookup before it reaches its routing.
       TEAMCLAUDE_UPSTREAM_MAX_SOCKETS: '', TEAMCLAUDE_UPSTREAM_MAX_QUEUE: '', TEAMCLAUDE_UPSTREAM_QUEUE_TIMEOUT_MS: '',
+      // A short inherited proxy timeout can end the CONNECT before the refusal.
+      TEAMCLAUDE_ROUTING_TIMEOUT_MS: '',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
