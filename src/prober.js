@@ -15,6 +15,7 @@ import { providerOf } from './provider.js';
 import { fetchCodexUsage } from './codex-usage.js';
 import { fetchGrokUsage } from './grok-usage.js';
 import { fetchResetCreditDetails, creditDetailsDue, CREDIT_DETAILS_RETRY_MS } from './codex-reset-credits.js';
+import { freshestReading, PEER_READINGS_TTL_MS, SHARED_READING_FRESH_MS } from './usage-share.js';
 
 // Node's timers take a 32-bit signed delay: anything above 2^31-1 ms is
 // coerced to 1 ms, so an interval large enough to mean "practically never"
@@ -107,7 +108,7 @@ export class Prober {
   // `config` is the SHARED config object, not a snapshot: `probeDisabledAccounts`
   // is read off it per cycle, so a TUI toggle or a reload applies on the next
   // probe without a reschedule.
-  constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, codexProbeFn = fetchCodexUsage, grokProbeFn = fetchGrokUsage, codexCreditsFn = fetchResetCreditDetails, profileFn = null, profileIntervalMs = PROFILE_RECHECK_MS, backendFn = fetchBackendQuota, timeoutMs = 10_000, jitterMs = () => Math.random() * PROBE_JITTER_MS, config = null, now = Date.now, log = (/** @type {string} */ line) => console.log(line) } = {}) {
+  constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, codexProbeFn = fetchCodexUsage, grokProbeFn = fetchGrokUsage, codexCreditsFn = fetchResetCreditDetails, peerReadingsFn = /** @type {() => Promise<import('./usage-share.js').PeerReading[]>} */ (async () => []), profileFn = null, profileIntervalMs = PROFILE_RECHECK_MS, backendFn = fetchBackendQuota, timeoutMs = 10_000, jitterMs = () => Math.random() * PROBE_JITTER_MS, config = null, now = Date.now, log = (/** @type {string} */ line) => console.log(line) } = {}) {
     this.am = accountManager;
     // The clock the usage-endpoint backoff is judged against; tests pin it.
     this.now = now;
@@ -116,6 +117,11 @@ export class Prober {
     // account object, as _creditReadFailedAt is: names are not unique.
     /** @type {WeakMap<object, { until: number, step: number }>} */
     this._usageBackoff = new WeakMap();
+    /** @type {WeakMap<object, { usage: any, readAt: number, peer: string|null }>} */
+    this._readings = new WeakMap();
+    this.peerReadingsFn = peerReadingsFn;
+    /** @type {{ at: number, readings: Promise<import('./usage-share.js').PeerReading[]> } | null} */
+    this._peerAsk = null;
     /** @type {{ probeDisabledAccounts?: boolean } | null} */
     this.config = config;
     this.intervalMs = clampInterval(intervalMs);
@@ -189,9 +195,9 @@ export class Prober {
     try {
       // Which accounts this cycle reads: in rotation, with a quota the probe
       // can read, and not waiting out a 429.
-      const eligible = (/** @type {any} */ account) =>
-        this._probeable(account) && probeApplicable(account) && this.usageRetryAt(account) == null;
-      const accounts = this.am.accounts.filter(eligible);
+      const tracked = (/** @type {any} */ account) => this._probeable(account) && probeApplicable(account);
+      const readsUpstream = (/** @type {any} */ account) => tracked(account) && this.usageRetryAt(account) == null;
+      const accounts = this.am.accounts.filter(tracked);
       // A few workers draw from one queue, so at most PROBE_CONCURRENCY reads
       // are open at once. Each read still goes through probeAccount, so a card's
       // refresh of the same account joins it rather than doubling it.
@@ -199,11 +205,15 @@ export class Prober {
       const worker = async () => {
         while (next < accounts.length) {
           const account = accounts[next++];
+          if (!readsUpstream(account)) {
+            if (tracked(account)) await this._usePeerReading(account);
+            continue;
+          }
           const wait = this.jitterMs();
           if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
           // The queue can take a while, so ask again: an account disabled, whose
           // sign-in was rejected, or rate limited while it waited is not read.
-          if (!eligible(account)) continue;
+          if (!readsUpstream(account)) continue;
           await this.probeAccount(account);
         }
       };
@@ -273,7 +283,11 @@ export class Prober {
     if (account.disabled) return { probed: false, reason: 'the account is disabled' };
     if (!this._probeable(account)) return { probed: false, reason: 'upstream rejected its refresh token; sign in again' };
     const retryAt = this.usageRetryAt(account);
-    if (retryAt != null) return { probed: false, reason: `rate limited; try again at ${retryClock(retryAt)}` };
+    if (retryAt != null) {
+      const shared = await this._usePeerReading(account);
+      if (shared) return { probed: true, status: shared };
+      return { probed: false, reason: `rate limited; try again at ${retryClock(retryAt)}` };
+    }
     // The probe's own record, not accountStatus: that map is keyed by name,
     // and a namesake (a Claude and a Codex account on one email) probed at the
     // same moment would overwrite it before this read.
@@ -322,7 +336,7 @@ export class Prober {
 
   async _probeAccount(account) {
     const startedAt = Date.now();
-    this._recordAccount(account, { status: 'running', startedAt });
+    this._recordAccount(account, { status: 'running', startedAt, from: null });
     // A third-party backend has no Anthropic usage to read; it publishes its own
     // figure, or none. Same schedule, same status row, different source.
     if (this._isBackendTarget(account)) return this._probeBackend(account, startedAt);
@@ -330,6 +344,11 @@ export class Prober {
     if (isGrokProbeTarget(account)) return this._probePlanUsage(account, startedAt, this.grokProbeFn);
     try {
       await this.am.ensureTokenFresh(account.index);
+      const shared = await this._usePeerReading(account, startedAt);
+      if (shared) {
+        await this._readProfile(account);
+        return shared;
+      }
       const readOptions = {
         onPayload: (/** @type {any} */ data) => rememberResetReading(account, 'claude', { reset: parseResetStatus(data?.cedar_ember) }),
       };
@@ -363,6 +382,7 @@ export class Prober {
       }
 
       this._usageBackoff.delete(account);
+      this._readings.set(account, { usage, readAt: this.now(), peer: null });
       this.am.applyUsageData(account.index, usage);
       await this._readProfile(account);
       const finishedAt = Date.now();
@@ -383,6 +403,83 @@ export class Prober {
         durationMs: finishedAt - startedAt,
       });
     }
+  }
+
+  /**
+   * The linked machines' readings, asked at most once per
+   * PEER_READINGS_TTL_MS.
+   * @returns {Promise<import('./usage-share.js').PeerReading[]>}
+   */
+  _peerReadings() {
+    const now = this.now();
+    if (!this._peerAsk || now - this._peerAsk.at >= PEER_READINGS_TTL_MS) {
+      this._peerAsk = { at: now, readings: this.peerReadingsFn().catch(() => []) };
+    }
+    return this._peerAsk.readings;
+  }
+
+  /**
+   * Stand in for an upstream read of this Anthropic account with a linked
+   * machine's reading, when there is a fresh one. Returns the account's status
+   * row when the read is not needed, or null when the probe should read.
+   *
+   * Two cases make the read unnecessary. A linked machine holds a reading
+   * newer than ours and under SHARED_READING_FRESH_MS old: it is applied. Or
+   * the reading we hold came from a linked machine and is still that fresh:
+   * nothing newer exists to read without taking that machine's turn at the
+   * endpoint, which would only earn one of us a 429.
+   * @param {any} account
+   * @param {number} [startedAt]
+   */
+  async _usePeerReading(account, startedAt = Date.now()) {
+    if (!this._isProbeTarget(account)) return null;
+    const readings = await this._peerReadings();
+    const now = this.now();
+    const held = this._readings.get(account);
+    const peer = freshestReading(readings, account, { since: held?.readAt ?? 0, now });
+    if (peer) {
+      this._readings.set(account, { usage: peer.usage, readAt: peer.readAt, peer: peer.peer });
+      // A peer clock a little ahead of ours dates the bars no later than now.
+      // applyUsageData keeps any bucket a header has moved on since.
+      this.am.applyUsageData(account.index, peer.usage, Math.min(peer.readAt, now));
+    } else if (!held?.peer || now - held.readAt >= SHARED_READING_FRESH_MS) {
+      return null;
+    }
+    // Any 429 backoff stays: it still dates this machine's next own read once
+    // the copy goes stale. _coveredByPeer hides it from status meanwhile.
+    const finishedAt = Date.now();
+    return this._recordAccount(account, {
+      status: 'ok', error: null, from: peer?.peer ?? held?.peer,
+      startedAt, finishedAt, durationMs: finishedAt - startedAt,
+    });
+  }
+
+  /**
+   * Whether a linked machine's reading, still fresh, stands in for this
+   * account's own read. A 429 wait (or a Retry-After the banked-resets reader
+   * kept) then only delays a read nobody needs, so it is not shown.
+   * @param {any} account
+   */
+  _coveredByPeer(account) {
+    const held = this._readings.get(account);
+    return !!held?.peer && this.now() - held.readAt < SHARED_READING_FRESH_MS;
+  }
+
+  /**
+   * The readings this probe holds for each Anthropic account it can name, for
+   * GET /teamclaude/usage-readings. An account without an accountUuid and an
+   * orgUuid has no name another machine could match, so it is left out.
+   * @returns {import('./usage-share.js').SharedReading[]}
+   */
+  sharedReadings() {
+    /** @type {import('./usage-share.js').SharedReading[]} */
+    const out = [];
+    for (const account of this.am.accounts) {
+      const held = this._readings.get(account);
+      if (!held || !account.accountUuid || !account.orgUuid || !this._isProbeTarget(account)) continue;
+      out.push({ accountUuid: account.accountUuid, orgUuid: account.orgUuid, readAt: held.readAt, usage: held.usage });
+    }
+    return out;
   }
 
   /** @param {Record<string, any>} account */
@@ -483,9 +580,13 @@ export class Prober {
           startedAt: iso(status?.startedAt),
           durationMs: status?.durationMs ?? null,
           error: status?.error || null,
+          // The linked machine this reading came from, or null when this
+          // proxy read it itself (usage-share.js).
+          from: status?.from ?? null,
           // When an Anthropic account rate limited by the usage endpoint may be
-          // read again (epoch ms), or null when it is not held back.
-          retryAt: this.usageRetryAt(account),
+          // read again (epoch ms), or null when it is not held back or a
+          // linked machine's fresh reading covers it.
+          retryAt: this._coveredByPeer(account) ? null : this.usageRetryAt(account),
         };
       }),
     };

@@ -1600,6 +1600,20 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         return;
       }
 
+      // Linked machines' probes read this instead of the usage endpoint
+      // (usage-share.js). A client key is refused: the reply names every
+      // account's ids.
+      if (req.method === 'GET' && req.url === '/teamclaude/usage-readings') {
+        if (req.tcClient) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'a client key cannot read the usage readings' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify({ readings: hooks.sharedUsageReadings?.() ?? [] }));
+        return;
+      }
+
       // Reload endpoint — re-sync accounts from config without a restart. This
       // is the headless equivalent of pressing 'R' in the TUI. Local control
       // only (no upstream calls); the auth gate above already applies.

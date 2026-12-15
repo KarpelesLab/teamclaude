@@ -82,6 +82,7 @@ import { accountSyncMode, createSyncTransport, peerStoreApi, storeLabel, INSTANC
 import { createSyncStore } from './sync-store.js';
 import { ClusterMonitor } from './sync-cluster.js';
 import { configuredPeers, instanceName } from './peers.js';
+import { readPeerUsage } from './usage-share.js';
 import { accountLimitReached, assertAccountLimit, admitUnderCap, AccountLimitError } from './account-limit.js';
 import { collectExportAccounts, createBundle, openBundle, isEncryptedBundle, checkBundle, mergeImportedAccounts, changedSinceExport, writePrivateFile, TransferError } from './account-transfer.js';
 
@@ -1427,8 +1428,10 @@ async function serverCommand() {
   prober = new Prober(accountManager, {
     intervalMs: (config.quotaProbeSeconds || 0) * 1000,
     profileFn: fetchProfile,
+    peerReadingsFn: () => readPeerUsage(configuredPeers(config)),
     config,
   });
+  hooks.sharedUsageReadings = () => prober?.sharedReadings() ?? [];
   // The web dashboard's one-shot probe button uses the same zero-spend action
   // as the TUI's `p` key. Assigned after construction because the hook object
   // is already shared with the server created above.

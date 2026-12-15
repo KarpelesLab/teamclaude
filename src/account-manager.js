@@ -245,8 +245,8 @@ const PERSISTED_QUOTA_FIELDS = [
 // only trusted while it is fresh, because nothing but a request of that family
 // can refresh it.
 const FAMILY_WEEKLY_BUCKETS = [
-  { key: 'unified7dFable', label: 'Fable', usageKey: 'sevenDayFable' },
-  { key: 'unified7dSonnet', label: 'Sonnet', usageKey: 'sevenDaySonnet' },
+  { key: 'unified7dFable', label: 'Fable', usageKey: 'sevenDayFable', family: 'fable' },
+  { key: 'unified7dSonnet', label: 'Sonnet', usageKey: 'sevenDaySonnet', family: 'sonnet' },
 ];
 
 // How long a family reading at its account's `maxUsage` cap is kept when no
@@ -7300,18 +7300,32 @@ export class AccountManager {
    * Apply quota learned from the OAuth usage endpoint (the background probe).
    * Updates utilization/reset for the 5h, 7d, Sonnet-7d, and Fable-7d buckets WITHOUT
    * touching usage counters — a probe is not real client traffic.
+   *
+   * `readAt` is when the reading was taken upstream. It is now for the probe's
+   * own read, and earlier for one a linked machine shared (usage-share.js), so
+   * the page says how old the bars really are.
+   * @param {number} accountIndex
+   * @param {any} usage
+   * @param {number} [readAt]
    */
-  applyUsageData(accountIndex, usage) {
+  applyUsageData(accountIndex, usage, readAt = Date.now()) {
     const account = this.accounts[accountIndex];
     // A failed probe carries no readings. Treating one as data would let a
     // transient HTTP error clear a bucket below.
     if (!account || !usage || usage.error) return;
     const q = account.quota;
     const observed = new Set();
-    const now = Date.now();
+    const now = readAt;
+    // A linked machine's reading can predate a header this proxy saw since.
+    // The newer figure stands bucket by bucket, and an older payload draws no
+    // window inference and feeds no learner: a 5-hour bucket skipped here
+    // would otherwise read as the session window being gone.
+    const stale5h = (q.unified5hSeenAt ?? 0) > now;
+    const stale7d = (q.unified7dSeenAt ?? 0) > now;
+    const older = stale5h || stale7d;
 
     let fresh5h = false;
-    if (usage.fiveHour) {
+    if (usage.fiveHour && !stale5h) {
       if (usage.fiveHour.utilization != null) {
         q.unified5h = usage.fiveHour.utilization;
         q.unified5hSeenAt = now;
@@ -7319,7 +7333,7 @@ export class AccountManager {
       }
       if (usage.fiveHour.resetAt != null) q.unified5hReset = usage.fiveHour.resetAt;
     }
-    if (usage.sevenDay) {
+    if (usage.sevenDay && !stale7d) {
       if (usage.sevenDay.utilization != null) {
         q.unified7d = usage.sevenDay.utilization;
         q.unified7dSeenAt = now;
@@ -7328,8 +7342,10 @@ export class AccountManager {
       if (usage.sevenDay.resetAt != null) q.unified7dReset = usage.sevenDay.resetAt;
     }
     // The same facts the header path records, from the whole payload at once.
-    if (usage.sevenDay?.utilization != null) q.weeklyWindowStated = true;
-    else if (usage.fiveHour?.utilization != null) q.weeklyWindowStated = false;
+    if (!older) {
+      if (usage.sevenDay?.utilization != null) q.weeklyWindowStated = true;
+      else if (usage.fiveHour?.utilization != null) q.weeklyWindowStated = false;
+    }
     // Keyed on the utilization, not on the bucket being there: `five_hour`
     // with a null utilization normalizes to a bucket object that holds no
     // reading. A weekly reading beside no 5-hour one is how an Ultra plan
@@ -7365,6 +7381,8 @@ export class AccountManager {
     // has no reset, and keeping a stale one (copied from the shared weekly
     // bucket by the header path) both misdates the bar and misranks the account.
     for (const { key, label, usageKey } of FAMILY_WEEKLY_BUCKETS) {
+      // Older than this family's last header: see stale5h above.
+      if ((q[`${key}SeenAt`] ?? 0) > now) continue;
       const bucket = usage[usageKey];
       const wasSpent = q[key] != null && q[key] >= this.thresholdFor(key, account);
       if (bucket && bucket.utilization != null) {
@@ -7389,9 +7407,22 @@ export class AccountManager {
     // applies, and keeping a remembered copy would gate on a limit that upstream
     // has stopped reporting.
     if (usage.scopedWeekly) {
-      q.scopedWeekly = { ...usage.scopedWeekly };
+      /** @type {Record<string, unknown>} */
+      const before = q.scopedWeekly ?? {};
+      /** @type {Record<string, unknown>} */
+      const merged = { ...usage.scopedWeekly };
+      /** @type {Record<string, any>} */
+      const stamps = q;
+      // The dashboard shows this list ahead of the dedicated fields, so a
+      // family the loop above kept from an older payload keeps its row too.
+      for (const { key, family } of FAMILY_WEEKLY_BUCKETS) {
+        if (!((stamps[`${key}SeenAt`] ?? 0) > now)) continue;
+        if (before[family]) merged[family] = before[family];
+        else delete merged[family];
+      }
+      q.scopedWeekly = merged;
       for (const [family, bucket] of Object.entries(usage.scopedWeekly)) {
-        if (bucket?.utilization != null) observed.add(`scoped:${family}`);
+        if (q.scopedWeekly[family] === bucket && bucket?.utilization != null) observed.add(`scoped:${family}`);
       }
     }
     // A cleared reading that was holding the account out of rotation returns
@@ -7399,28 +7430,31 @@ export class AccountManager {
     // the expiry sweep raises when such a reading runs out at its reset (see
     // _clearExpiredQuotas). Without it, a probe landing before that reset
     // would bring the account back with no switch rule to move traffic there.
-    const sessionGating = this._sessionReadingGates(account);
-    noteSessionWindow(q, {
-      session: usage.fiveHour?.utilization != null,
-      weekly: usage.sevenDay?.utilization != null && !namesSession,
-      clear: true,
-      rejectionExplained: this._weeklyExplainsRejection(account),
-    });
-    // Typed loosely as at the sweep's own write: the field is set on the
-    // account object at runtime, not declared on its shape.
-    if (sessionGating && q.unified5h == null) /** @type {any} */ (account).sessionResetPending = true;
-    // A probe provides fresh utilization points without spending quota itself.
-    // Feed only the windows actually present in this payload.
-    this._observeBurnRate(account, this._withSessionWindow(observed, fresh5h));
-    this._observeOutsideSpend(account, observed);
+    if (!older) {
+      const sessionGating = this._sessionReadingGates(account);
+      noteSessionWindow(q, {
+        session: usage.fiveHour?.utilization != null,
+        weekly: usage.sevenDay?.utilization != null && !namesSession,
+        clear: true,
+        rejectionExplained: this._weeklyExplainsRejection(account),
+      });
+      // Typed loosely as at the sweep's own write: the field is set on the
+      // account object at runtime, not declared on its shape.
+      if (sessionGating && q.unified5h == null) /** @type {any} */ (account).sessionResetPending = true;
+      // A probe provides fresh utilization points without spending quota itself.
+      // Feed only the windows actually present in this payload.
+      this._observeBurnRate(account, this._withSessionWindow(observed, fresh5h));
+      this._observeOutsideSpend(account, observed);
+    }
 
     // Banked usage-limit resets (issue #493), stamped exactly as the Codex
     // path stamps its reset credits: a payload with no usable reset block
     // leaves the last reading alone, so its age is what says how much it is
     // still worth. Typed through CodexLearnedQuota, which declares the field
     // for both providers; the empty-quota shape does not seed it.
-    if (usage.resetCredits) {
-      /** @type {typeof q & CodexLearnedQuota} */ (q).resetCredits = { ...usage.resetCredits, seenAt: now };
+    const credits = /** @type {typeof q & CodexLearnedQuota} */ (q);
+    if (usage.resetCredits && !((credits.resetCredits?.seenAt ?? 0) > now)) {
+      credits.resetCredits = { ...usage.resetCredits, seenAt: now };
     }
 
     // Paid overage. Replaced wholesale like the buckets above, and announced
