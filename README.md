@@ -86,6 +86,7 @@ You can add up to 20 accounts of each kind (Claude, Codex, Grok, API keys, and e
 - **Knows a spent limit from a short burst limit.** A per-minute rate limit doesn't make it switch accounts for good. The request tries one other idle account at most, then waits, so a burst isn't passed down the whole pool and prompt caches stay warm.
 - **Can wait instead of failing.** With `holdSeconds` set, a request that arrives when every account is spent is held open until an account resets (up to that many seconds) instead of failing. An unattended run then finishes on its own. Off by default.
 - **Can fall back to paid extra usage.** With `allowExtraUsage` on, Anthropic's paid extra usage is used only after every account's free quota is gone, and stops as soon as a window resets. Off by default, because it costs money.
+- **Can prefer a subscription's credits over API keys.** With `preferExtraUsage` on as well, that subscription's remaining included quota, then its paid usage credits, are used before API accounts and backends that still have room. Off by default. See [docs/quota.md](docs/quota.md#extra-usage-fallback).
 - **Refreshes sign-ins by itself**, before they expire, and saves the new tokens.
 
 ### Chooses accounts the way you want

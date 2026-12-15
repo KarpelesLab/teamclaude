@@ -63,6 +63,8 @@
       "orgName": "Acme",
       "email": "user@example.com",
       "priority": 0,
+      "allowExtraUsage": false,
+      "preferExtraUsage": false,
       "accessToken": "sk-ant-oat01-your-access-token",
       "refreshToken": "sk-ant-ort01-your-refresh-token"
     },
