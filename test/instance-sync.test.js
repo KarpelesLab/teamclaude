@@ -80,6 +80,40 @@ test('each call goes to the store the transport is pinned to, and a config chang
   await assert.rejects(transport.api('GET', 'User/Credential'), /no linked instance named gone/);
 });
 
+// A pending removal is tied to the session the sync reads (credential-sync.js).
+// On a store of your own, that is the store, so a callback.net sign-in made
+// meanwhile does not give the removal up, and a change of store does.
+test('the session names the store pinned, and callback.net\'s sign-in only while sync is off', async () => {
+  const config = {};
+  let callbackSession = null;
+  const transport = createSyncTransport({
+    getConfig: () => config,
+    store: { call: async () => 'local' },
+    callback: async () => 'cb',
+    callbackSignedIn: async () => callbackSession !== null,
+    callbackSession: async () => callbackSession,
+  });
+  assert.equal(await transport.session(), null, 'off and signed out');
+  callbackSession = '1000';
+  assert.equal(await transport.session(), '1000', 'off: the callback.net sign-in');
+
+  config.accountSync = { mode: 'host' };
+  transport.pin(config);
+  const host = await transport.session();
+  assert.ok(host);
+  callbackSession = '2000';
+  assert.equal(await transport.session(), host, 'a callback.net sign-in does not change a store of your own');
+  callbackSession = null;
+  assert.equal(await transport.session(), host, 'nor does a callback.net sign-out');
+
+  config.peers = [{ name: 'hub', url: 'http://127.0.0.1:9', apiKey: 'tc-hub' }];
+  config.accountSync = { mode: 'follow', peer: 'hub' };
+  transport.pin(config);
+  const follow = await transport.session();
+  assert.notEqual(follow, host, 'another store is another session');
+  assert.notEqual(follow, null);
+});
+
 test('a host refusal reaches the sync with its token, as callback.net reports one', async () => {
   const peer = { name: 'hub', url: 'http://127.0.0.1:9', apiKey: 'k' };
   const answer = (status, json) => peerStoreApi(peer, { request: async () => ({ status, body: Buffer.from(JSON.stringify(json)) }) });
