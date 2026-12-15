@@ -675,7 +675,8 @@ test('the cursor stays on the paid account while nothing else can serve', () => 
 // One account's fallback episode logs its entry and its exit once each, on a
 // line that names the model scope; a scope holds a separate episode for each
 // preferred account. An episode ends without an exit line when a request
-// nothing can serve ends it or when its account is removed.
+// nothing can serve ends it, when its account is removed, or, if it is not
+// preferred, when another account's episode replaces it.
 const scopeLines = (/** @type {string[]} */ lines) => lines.filter(l => l.includes(`"${OPUS}"`));
 
 function logged(fn) {
