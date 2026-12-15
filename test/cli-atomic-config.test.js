@@ -35,7 +35,8 @@ const racePreload = new URL('../test-helpers/config-race.js', import.meta.url).h
 // no port.
 /** @type {Promise<number>|undefined} */
 let listenerLookup;
-const listenerPort = () => (listenerLookup ??= closedPort());
+// A failed lookup is not kept, so a probe error is the failing test's alone.
+const listenerPort = () => (listenerLookup ??= closedPort().catch(err => { listenerLookup = undefined; throw err; }));
 
 const baseConfig = (port) => ({
   proxy: { port, apiKey: 'tc-test' },

@@ -30,7 +30,8 @@ const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 // the file from registering.
 /** @type {Promise<number>|undefined} */
 let listenerLookup;
-const listenerPort = () => (listenerLookup ??= closedPort());
+// A failed lookup is not kept, so a probe error is the failing test's alone.
+const listenerPort = () => (listenerLookup ??= closedPort().catch(err => { listenerLookup = undefined; throw err; }));
 
 async function writeConfig(accounts, { upstream = 'https://api.anthropic.com', upstreamProxy = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-routing-'));
