@@ -291,7 +291,12 @@ test('the session-reset switch runs at the 5h reset of a damaged row that a head
   ]));
   am.currentIndex = 1;
   am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-reset': secs(start + H) }, null, 200);
-  t.mock.timers.tick(H);
+  assert.equal(am.accounts[0].quota.unified5hReset, start + H);
+  // The header's sweep runs at once, so a reset it ended early shows only here.
+  t.mock.timers.tick(H - 1);
+  am.refreshExpiredQuotas();
+  assert.equal(am.currentIndex, 1);
+  t.mock.timers.tick(1);
   am.refreshExpiredQuotas();
   assert.equal(am.currentIndex, 0);
 });
