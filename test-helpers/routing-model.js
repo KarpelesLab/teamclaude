@@ -1401,6 +1401,12 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
     if (alt) {
       am.recordSession(c, alt.index, model);
       if (sighted) firstSight(sighted, /** @type {Fed} */ (fed.get(alt.id)), fed, step);
+      // Opt-in: the weekly window rolls between the failover's selection and
+      // its response, so only the response reports the new window.
+      if (/** @type {any} */ (h.steps[ctx.i])?.rollOnServe) {
+        const x = /** @type {PoolAccount} */ (truth.get(alt.id));
+        x.r7d += WEEK; x.u7d = 0;
+      }
       serve(alt, model, true, ctx.tagged ? c : null);
       am.confirmStay(alt, carried, c, 'anthropic');
     }

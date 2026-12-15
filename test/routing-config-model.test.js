@@ -779,6 +779,15 @@ test('O25: a billing failover reads a cursor its first attempt left at the advis
   assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', undefined], ['b', 'a'], ['b', undefined]], 'the scenario did not route as built');
   assert.deepEqual(cursors, [[2, 'a'], [3, 'a']], 'a first attempt moved the cursor off `a`');
   assert.deepEqual(bars, [null], 'admission would refuse the failover on `a`');
+  // The roll can instead land between the failover's selection and its
+  // response, which reports it: only a reading taken at selection sees the
+  // window move.
+  const served = { ...history, steps: history.steps.filter(s => s.op !== 'roll').map(s => (s.op === 'fault' ? { ...s, rollOnServe: true } : s)) };
+  try { trace = run(t, row, served, []); } catch (e) {
+    if (e instanceof Broken) assert.fail(explain(t, e, row, served, []));
+    throw e;
+  }
+  assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', undefined], ['b', 'a'], ['b', undefined]], 'a roll the failover\'s response reported did not move the next request');
 });
 
 // Built by hand to catch a manager that reads a cursor its exclusions keep it
