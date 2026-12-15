@@ -109,6 +109,7 @@ function cliSyncOptions() {
   return {
     api: transport.api,
     isSignedIn: transport.isSignedIn,
+    session: transport.session,
     where: transport.where,
     seedsAll: transport.ownStore,
   };
@@ -626,6 +627,7 @@ async function serverCommand() {
     accountManager, addAccount: admitAccount, evictAccount,
     api: syncTransport.api,
     isSignedIn: syncTransport.isSignedIn,
+    session: syncTransport.session,
     where: syncTransport.where,
     seedsAll: syncTransport.ownStore,
   });

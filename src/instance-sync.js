@@ -21,7 +21,7 @@
 // callback.net session: an install syncs with one store, never two.
 
 import { configuredPeers, instanceName, peerRequest } from './peers.js';
-import { callbackCall, loadCallbackToken } from './callback-auth.js';
+import { callbackCall, callbackSessionOf, loadCallbackToken } from './callback-auth.js';
 import { safeLine } from './safe-text.js';
 import { parseMembers, askMember } from './sync-cluster.js';
 
@@ -147,7 +147,7 @@ export async function findClusterMaster(config, { request = peerRequest } = {}) 
 }
 
 /**
- * The `api`, `isSignedIn` and `where` the account sync is built with.
+ * The `api`, `isSignedIn`, `session` and `where` the account sync is built with.
  *
  * Every call goes to the store the transport is PINNED to, not to whatever
  * the config says at that moment: a renewal that locked a row in one store
@@ -162,10 +162,11 @@ export async function findClusterMaster(config, { request = peerRequest } = {}) 
  * @param {{ call: Api }} opts.store  this machine's own store (sync-store.js)
  * @param {Api} [opts.callback]
  * @param {() => Promise<boolean>} [opts.callbackSignedIn]
+ * @param {() => Promise<string|null>} [opts.callbackSession]
  * @param {typeof peerRequest} [opts.request]
  * @param {ClusterView|null} [opts.cluster]  the running election, with a master and backups
  */
-export function createSyncTransport({ getConfig, store, callback = callbackCall, callbackSignedIn = async () => !!(await loadCallbackToken()), request = peerRequest, cluster = null }) {
+export function createSyncTransport({ getConfig, store, callback = callbackCall, callbackSignedIn = async () => !!(await loadCallbackToken()), callbackSession = async () => callbackSessionOf(await loadCallbackToken()), request = peerRequest, cluster = null }) {
   /** @type {ReturnType<typeof storeTarget> | null} */
   let pinned = null;
   // A one-shot command has no election running: it asks the members who is
@@ -209,6 +210,14 @@ export function createSyncTransport({ getConfig, store, callback = callbackCall,
     async isSignedIn() {
       const { mode } = await target();
       return mode.mode !== 'off' || callbackSignedIn();
+    },
+    // The session a pending removal is tied to (CredentialSync). A store of
+    // your own is named by its mode, so a callback.net sign-in or sign-out
+    // does not give up a removal meant for it, and a change of store does.
+    // A new cluster master is the same store, so it is not a change.
+    async session() {
+      const { mode } = await target();
+      return mode.mode === 'off' ? callbackSession() : `store:${JSON.stringify(mode)}`;
     },
     where() {
       if (pinned?.mode.mode === 'cluster') {

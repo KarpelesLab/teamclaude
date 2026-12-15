@@ -569,6 +569,7 @@ jobs:
     needs: [node, package, container, windows-installer, windows-smoke, windows-portable-smoke, secrets, workflows, links, nix]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check job results
         env:
