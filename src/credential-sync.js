@@ -97,6 +97,7 @@ import { providerOf } from './provider.js';
 import { sameIdentity } from './identity.js';
 import { safeLine } from './safe-text.js';
 import { setRefreshTokenExpiry, withFamilyExpiry } from './refresh-token-expiry.js';
+import { isLongLived } from './long-lived.js';
 
 /** Rows this proxy owns start with this; anything else in the store is left alone. */
 export const KEY_PREFIX = 'teamrouter.';
@@ -169,7 +170,11 @@ function segment(/** @type {unknown} */ v) {
  * @param {Record<string, any>|null|undefined} a
  */
 export function isSyncable(a) {
-  if (!a || a.type !== 'oauth' || a.upstream) return false;
+  // A long-lived token is this install's own: never stored for the others, and
+  // never replaced by a refreshing login stored by another install. The mark
+  // is read as everywhere else (isLongLived): on an entry that names an
+  // `importFrom` file it means nothing, and that account refreshes and syncs.
+  if (!a || a.type !== 'oauth' || a.upstream || isLongLived(a)) return false;
   const provider = providerOf(a);
   if (provider === 'codex') return !!a.accountId;
   if (provider === 'grok') return !!a.userId;
@@ -186,7 +191,8 @@ export function isSyncable(a) {
  * @returns {string|null}
  */
 export function unsyncableReason(a) {
-  if (!a || a.type !== 'oauth' || a.upstream || isSyncable(a)) return null;
+  // A long-lived token is kept off the store on purpose, not for want of an id.
+  if (!a || a.type !== 'oauth' || a.upstream || isLongLived(a) || isSyncable(a)) return null;
   const provider = providerOf(a);
   if (provider === 'codex') return 'it has no ChatGPT account id; sign in again with teamclaude login --codex';
   if (provider === 'grok') return 'it has no xAI user id; sign in again with teamclaude login --grok (or the dashboard\'s Sign in to Grok)';

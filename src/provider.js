@@ -14,6 +14,7 @@
 // exactly the fidelity loss this proxy exists to avoid.
 
 import { classificationPath } from './classification-path.js';
+import { isLongLived } from './long-lived.js';
 
 /** Providers keyed by the value used in an account's `provider` field. */
 export const PROVIDERS = {
@@ -306,7 +307,11 @@ export function applyAuthHeaders(headers, account) {
  * @returns {string}
  */
 export function loginCommandFor(account) {
-  return /** @type {Record<string, any>} */ (PROVIDERS[providerOf(account)]).loginCommand || 'teamclaude login';
+  const command = /** @type {Record<string, any>} */ (PROVIDERS[providerOf(account)]).loginCommand;
+  if (command) return command;
+  // A plain `teamclaude login` would turn a long-lived account back into a
+  // refreshing one, so it names the login that made it.
+  return isLongLived(account) ? 'teamclaude login --long-lived' : 'teamclaude login';
 }
 
 /**
