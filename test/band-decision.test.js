@@ -64,6 +64,17 @@ test('a malformed utilization is absent, never clamped into a perfect score', ()
   assert.deepEqual(pressureOf(acct(0, Infinity, 10), NOW), { kind: 'absent', reason: 'utilization-not-finite' });
 });
 
+test('a malformed utilization is absent whether the reset is missing, passed or ahead', () => {
+  // Except NaN at a future reset, only the utilization check catches these:
+  // clamping makes ±Infinity finite, and -Infinity would read as unspent.
+  for (const used of [NaN, Infinity, -Infinity]) {
+    for (const hours of [null, -1, 0, 10]) {
+      assert.deepEqual(pressureOf(acct(0, used, hours), NOW),
+        { kind: 'absent', reason: 'utilization-not-finite' }, `${used} at ${hours}`);
+    }
+  }
+});
+
 test('a window whose reset has passed is a known pressure of zero, not an absence', () => {
   // Only an absence earns a top-band place, so the two must not collapse.
   assert.deepEqual(pressureOf(acct(0, 0.2, -1), NOW), { kind: 'known', value: 0 });
