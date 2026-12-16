@@ -120,9 +120,9 @@ for (const [what, arm, extra] of [
 // and that weekly reset have both passed since: upstream's verdict, still
 // fresh, keeps every normal path off it. With the revalidation probe spent as
 // well, only this fallback brings it back, on the lapsed weekly reset. Every
-// account after the first is set up as `reset` is, its weekly reset 5 s before
-// that of the account listed ahead of it.
-function fallbackFleet(t, accounts = [oauth('busy'), oauth('reset')], options = {}, logs = []) {
+// account after the first is set up as `reset` is, its weekly reset `resetIn(i)`
+// seconds out, all of them lapsed by the tick.
+function fallbackFleet(t, accounts = [oauth('busy'), oauth('reset')], options = {}, logs = [], resetIn = i => 95 - 5 * i) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2030, 0, 1) });
   const log = console.log;
   console.log = (...args) => { logs.push(args.join(' ')); };
@@ -134,7 +134,7 @@ function fallbackFleet(t, accounts = [oauth('busy'), oauth('reset')], options = 
     am.updateQuota(i, {
       'anthropic-ratelimit-unified-status': 'rejected',
       'anthropic-ratelimit-unified-7d-status': 'rejected',
-      'anthropic-ratelimit-unified-7d-reset': String(Date.now() / 1000 + 95 - 5 * i),
+      'anthropic-ratelimit-unified-7d-reset': String(Date.now() / 1000 + resetIn(i)),
     }, null, 429);
     am.markRateLimited(i, 60);
   }
@@ -143,9 +143,15 @@ function fallbackFleet(t, accounts = [oauth('busy'), oauth('reset')], options = 
   return am;
 }
 
+// Normal selection would pick the same account if it stopped seeing the
+// rejection, so only the fallback's own line shows the fallback picked it.
+const revivedByFallback = (/** @type {string[]} */ logs, /** @type {string} */ name) => logs.some(l => l.includes(`Account "${name}" reset, switching to it`));
+
 test('the soonest-reset fallback moves the cursor to the account it revives and begins its ramp', t => {
-  const am = fallbackFleet(t);
+  const logs = [];
+  const am = fallbackFleet(t, undefined, {}, logs);
   assert.equal(am.getActiveAccount()?.name, 'reset');
+  assert.ok(revivedByFallback(logs, 'reset'));
   assert.equal(am.getStatus().currentAccount, 'reset');
   assert.equal(am.accounts[1].rampStartedAt, Date.now());
 });
@@ -166,10 +172,21 @@ for (const [what, bar, exclude] of [
 const fableOnBusy = [{ name: 'fable', match: ['*fable*'], accounts: ['busy'] }];
 
 test('the soonest-reset fallback asks the route of the request model', t => {
-  const am = fallbackFleet(t, undefined, { routes: fableOnBusy });
+  const logs = [];
+  const am = fallbackFleet(t, undefined, { routes: fableOnBusy }, logs);
   assert.notEqual(am.getActiveAccount(null, 'claude-fable-5-1')?.name, 'reset');
   assert.equal(am.accounts[1].rampStartedAt ?? null, null);
   assert.equal(am.getActiveAccount(null, 'claude-opus-5')?.name, 'reset');
+  assert.ok(revivedByFallback(logs, 'reset'));
+  // Opus matches no route, so a fallback that refused every routed request
+  // would pass the lines above: a route that allows `reset` must revive it.
+  am.setRoutes([{ ...fableOnBusy[0], accounts: ['reset'] }]);
+  // The Opus request left the cursor on `reset`; back on `busy`, the revival
+  // cannot come from the current account alone.
+  am.currentIndex = 0;
+  logs.length = 0;
+  assert.equal(am.getActiveAccount(null, 'claude-fable-5-1')?.name, 'reset');
+  assert.ok(revivedByFallback(logs, 'reset'));
 });
 
 // The request-model pass that follows revives the same account either way, so
@@ -180,6 +197,7 @@ test('an account the advisor model\'s route bars is revived only once selection 
   const logs = [];
   const am = fallbackFleet(t, undefined, { routes: fableOnBusy }, logs);
   assert.equal(am.getActiveAccount(null, 'claude-opus-5', 'claude-fable-5-1')?.name, 'reset');
+  assert.ok(revivedByFallback(logs, 'reset'));
   assert.ok(advisorGivenUp(logs, 'claude-fable-5-1'));
 });
 
@@ -188,6 +206,7 @@ test('the soonest-reset fallback revives an account the advisor model\'s route a
   const sonnetOnReset = { name: 'sonnet', match: ['*sonnet*'], accounts: ['reset'] };
   const am = fallbackFleet(t, undefined, { routes: [...fableOnBusy, sonnetOnReset] }, logs);
   assert.equal(am.getActiveAccount(null, 'claude-opus-5', 'claude-sonnet-4-6')?.name, 'reset');
+  assert.ok(revivedByFallback(logs, 'reset'));
   assert.ok(!advisorGivenUp(logs, 'claude-sonnet-4-6'));
 });
 
@@ -195,9 +214,23 @@ test('the soonest-reset fallback revives an account the advisor model\'s route a
 for (const [advisor, revived] of [[null, 'early'], ['claude-sonnet-4-6', 'late']]) {
   test(`the soonest-reset fallback revives the earliest reset ${advisor ? 'the advisor model\'s route allows' : 'for a request with no advisor'}`, t => {
     const logs = [];
-    const sonnetOnLate = { name: 'sonnet', match: ['*sonnet*'], accounts: ['late'] };
-    const am = fallbackFleet(t, [oauth('busy'), oauth('late'), oauth('early')], { routes: [sonnetOnLate] }, logs);
+    const sonnetOnLater = { name: 'sonnet', match: ['*sonnet*'], accounts: ['later', 'late'] };
+    const am = fallbackFleet(t, [oauth('busy'), oauth('later'), oauth('late'), oauth('early')], { routes: [sonnetOnLater] }, logs);
     assert.equal(am.getActiveAccount(null, 'claude-opus-5', advisor)?.name, revived);
+    assert.ok(revivedByFallback(logs, revived));
+    if (advisor) assert.ok(!advisorGivenUp(logs, advisor));
+  });
+}
+
+// The earliest eligible reset is listed ahead of another lapsed one here. A
+// fallback that takes the last eligible account fails these tests.
+for (const [advisor, revived] of [[null, 'first'], ['claude-sonnet-4-6', 'early']]) {
+  test(`the soonest-reset fallback revives the earliest reset ahead of a later one ${advisor ? 'the advisor model\'s route allows' : 'for a request with no advisor'}`, t => {
+    const logs = [];
+    const sonnetOnBoth = { name: 'sonnet', match: ['*sonnet*'], accounts: ['early', 'late'] };
+    const am = fallbackFleet(t, [oauth('busy'), oauth('first'), oauth('early'), oauth('late')], { routes: [sonnetOnBoth] }, logs, i => 75 + 5 * i);
+    assert.equal(am.getActiveAccount(null, 'claude-opus-5', advisor)?.name, revived);
+    assert.ok(revivedByFallback(logs, revived));
     if (advisor) assert.ok(!advisorGivenUp(logs, advisor));
   });
 }
