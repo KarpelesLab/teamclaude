@@ -1535,16 +1535,8 @@ export class TUI {
       enter: () => this._cycleEventLogging(+1),
     });
 
-    fields.push({
-      id: 'clientMode',
-      label: 'Client mode',
-      hint: '←→ toggle',
-      value: () => (this.config.defaultClientMode === 'base-url' ? yellow('base-url') : green('mitm')),
-      left: () => this._toggleClientMode(),
-      right: () => this._toggleClientMode(),
-      enter: () => this._toggleClientMode(),
-    });
-
+    // In the order _renderSettings draws them: ↑↓ step through this list, so a
+    // field out of place here sends the cursor past its neighbour and back.
     if (this.sessionTitles) {
       fields.push({
         id: 'sessionTitles',
@@ -1556,6 +1548,16 @@ export class TUI {
         enter: () => this._toggleSessionTitles(),
       });
     }
+
+    fields.push({
+      id: 'clientMode',
+      label: 'Client mode',
+      hint: '←→ toggle',
+      value: () => (this.config.defaultClientMode === 'base-url' ? yellow('base-url') : green('mitm')),
+      left: () => this._toggleClientMode(),
+      right: () => this._toggleClientMode(),
+      enter: () => this._toggleClientMode(),
+    });
 
     fields.push({
       id: 'routes',
