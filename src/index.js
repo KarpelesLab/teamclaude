@@ -45,7 +45,7 @@ import { Prober, probeApplicable } from './prober.js';
 import { CreditMonitor } from './api-credit.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { redeemPolicyWarnings } from './codex-reset-policy.js';
-import { ClaudeResetRedeemer } from './claude-resets.js';
+import { ClaudeResetRedeemer, expiringWindowWarning } from './claude-resets.js';
 import { createResetActions } from './reset-actions.js';
 import { createDashboardLogin, WrongAccountError } from './dashboard-login.js';
 import { Warmer, warmApplicable } from './warmer.js';
@@ -540,6 +540,8 @@ async function serverCommand() {
   };
   /** @type {ReturnType<typeof setInterval>|null} */
   let quotaSeriesInterval = null;
+  /** @type {ReturnType<typeof setInterval>|null} */
+  let expiringResetInterval = null;
   // On that minute tick too: one line a day for an account whose refresh token
   // is known to lapse within days, so the re-login is planned, not discovered.
   const warnRefreshTokenExpiry = createRefreshTokenExpiryWarner();
@@ -800,6 +802,10 @@ async function serverCommand() {
     config.autoRedeemMaxShare = diskConfig.autoRedeemMaxShare;
     config.autoRedeemMaxPerDay = diskConfig.autoRedeemMaxPerDay;
     for (const line of redeemPolicyWarnings(config)) console.error(line);
+    // Read by the Claude redeemer's timed pass off this object per tick.
+    config.autoRedeemExpiringMinutes = diskConfig.autoRedeemExpiringMinutes;
+    const expiringOff = expiringWindowWarning(config);
+    if (expiringOff) console.error(expiringOff);
     // Read by the prober off this object per cycle, like the switch above.
     config.probeDisabledAccounts = diskConfig.probeDisabledAccounts === true;
     config.blockedModels = Array.isArray(diskConfig.blockedModels) ? diskConfig.blockedModels : [];
@@ -892,6 +898,8 @@ async function serverCommand() {
   // cannot read is off, and nothing else would say so.
   for (const line of redeemPolicyWarnings(config)) console.error(line);
   const claudeRedeemer = new ClaudeResetRedeemer(accountManager, { config, log: redeemerLog });
+  const expiringWarning = expiringWindowWarning(config);
+  if (expiringWarning) console.error(expiringWarning);
   const resetActions = createResetActions({ accountManager, claudeRedeemer, codexRedeemer: redeemer });
 
   let tui = null;
@@ -1239,6 +1247,10 @@ async function serverCommand() {
     warnRefreshTokenExpiry(accountManager.accounts);
   }, 60_000);
   quotaSeriesInterval.unref?.();
+  // A banked Claude reset about to expire (autoRedeemExpiringMinutes): a
+  // no-op tick unless that and autoRedeemResets are both set, read live.
+  expiringResetInterval = setInterval(() => { claudeRedeemer.redeemExpiring().catch(() => {}); }, 60_000);
+  expiringResetInterval.unref?.();
   // WAL checkpoint + retention sweep; a no-op timer when the store is disabled.
   startTicks(usageStore);
 
@@ -1320,6 +1332,7 @@ async function serverCommand() {
     eventLoopMonitor.stop();
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);
     if (quotaSeriesInterval) clearInterval(quotaSeriesInterval);
+    if (expiringResetInterval) clearInterval(expiringResetInterval);
     await persistQuotaState();
     // Opt-in (proxy.drainTimeoutSeconds): stop taking requests, let the ones in flight
     // finish, and exit when they have or when the window runs out. A second signal

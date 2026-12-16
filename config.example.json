@@ -42,6 +42,7 @@
   "autoRedeemMinDaysToReset": 0,
   "autoRedeemMaxShare": 1,
   "autoRedeemMaxPerDay": 0,
+  "autoRedeemExpiringMinutes": 0,
   "expiryRouting": {
     "enabled": false,
     "tolerance": 1.5,
