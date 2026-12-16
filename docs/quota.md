@@ -337,7 +337,7 @@ Without `preferExtraUsage`, automatic selection follows these rules:
 - **Needs the whole partition spent.** An account that never reports quota — a third-party backend or an API key with no limits — always counts as able to serve, so with one configured an opted-in account is never billed.
 - **After the free probe.** The fallback runs where the proxy would otherwise have nothing: after the normal walk, and after the free revalidation probe, which still goes first when it is due because headroom it finds costs nothing. If that probe is refused, the same request retries through the fallback rather than returning 429. The 429/5xx failover hops reach it too, but only when nothing in the fleet is under its threshold — a hop off an account that is merely rate-limited for a minute waits that out as before rather than spending quota, free or paid.
 - **It goes back on its own.** As soon as any account's window resets — the paid one's included — selection returns to normal, and the "billing" mark clears even if no request for that model has come in since.
-- **Only the quota verdicts are overridden** — the switch threshold (a spent Fable bucket included, for Fable requests only) and, for the paid tier, a remembered upstream `rejected` status. Everything else still binds: `disabled`, `maxUsage`, `maxSpend`, a live upstream 429 hold, an entitlement cooldown, an error state, routes and model ownership, and the Claude/Codex partition. An account whose usage probe reports overage switched off upstream is skipped, since it would only 429; with no probe data, upstream decides.
+- **Only the quota verdicts are overridden** — the switch threshold (a spent Fable bucket included, for Fable requests only) and, for the paid tier, a remembered upstream `rejected` status. Everything else still binds: `disabled`, `maxUsage`, `maxSpend`, a live upstream 429 hold, an entitlement cooldown, an error state, routes and model ownership, and the Claude/Codex partition. An account whose usage probe reports overage switched off upstream is skipped, since it would only 429; with no probe data, upstream decides. The same goes for a Codex account whose last credits reading says it holds none.
 
 A temporary rate-limit throttle prevents requests to a fallback account while the throttle is active. It does not end the existing fallback episode by itself: status continues to report that episode, and when no request arrives during the throttle, requests resume without a new fallback announcement or ramp once it expires. A request that arrives while the throttle leaves no account able to serve it does end the episode, quietly, so the first request after the throttle announces the account and ramps onto it again.
 
@@ -351,7 +351,7 @@ To prefer a subscription's capacity before API fallback, also set `accounts[].pr
 }
 ```
 
-Both settings require literal `true`. The preference is off by default, so existing `allowExtraUsage` configurations keep their spending order. Neither setting enables billing upstream, purchases credits or applies to API keys, third-party backends or Codex subscriptions.
+Both settings require literal `true`. The preference is off by default, so existing `allowExtraUsage` configurations keep their spending order. Neither setting enables billing upstream, purchases credits or applies to API keys or third-party backends. On a Codex subscription they draw on its [ChatGPT credits](#chatgpt-credits-on-a-codex-account).
 
 Normal subscription selection runs first. When only API accounts or backends have normal capacity, subscriptions with `preferExtraUsage: true` can use their remaining included quota up to 100% before API fallback. Subscriptions without that setting keep their normal switch thresholds and fallback order. Their remaining included quota still prevents preferred paid spending: if only unpreferred subscriptions have included quota past their thresholds, selection follows the default order, using available API capacity before legacy fallback. Within each fallback tier, account priority and then utilisation decide. An API account with a strictly lower priority number still takes precedence over the selected subscription. The hard restrictions described above still apply.
 
@@ -386,9 +386,32 @@ An account past its switch threshold that is not billing can still have fallback
   Fallback subscription usage credits available (fallback after normal rotation)
 ```
 
-The first is an account between its threshold and 100%. The second is an opted-in account at 100%, and is shown only when the usage probe has reported overage enabled upstream; with no probe data the line stays `Blocked  local switch threshold reached`, since nothing shows the credits exist. With `preferExtraUsage: true` on the account the parenthesis reads `(extra-usage preference enabled)`. The status payload also includes `preferExtraUsage` and `fallbackTier` (`"free"`, `"paid"`, or `null`); `fallbackTier` is `"paid"` whenever nothing says overage is off, probe data or not. Disabled accounts, billing cooldowns and usage or spend caps continue to report `Blocked`. The `Models` row continues to describe included quota.
+The first is an account between its threshold and 100%. The second is an opted-in account at 100% (`ChatGPT credits available` on a Codex account), and is shown only when the usage probe has reported overage enabled upstream, or a Codex account's credits reading says it holds some; with no probe data the line stays `Blocked  local switch threshold reached`, since nothing shows the credits exist. With `preferExtraUsage: true` on the account the parenthesis reads `(extra-usage preference enabled)`. The status payload also includes `preferExtraUsage` and `fallbackTier` (`"free"`, `"paid"`, or `null`); `fallbackTier` is `"paid"` whenever nothing says overage is off, probe data or not. Disabled accounts, billing cooldowns and usage or spend caps continue to report `Blocked`. The `Models` row continues to describe included quota.
 
 Edits apply live on config reload — turning it off stops the spending immediately.
+
+### ChatGPT credits on a Codex account
+
+A ChatGPT subscription can hold **credits**: a prepaid balance that upstream bills once a plan window is spent, where a subscription without any answers 429. They are the Codex counterpart of Anthropic's extra usage, and the same two settings govern them. Without `allowExtraUsage: true` a Codex account at 100% is out of rotation whatever its balance, as it always was; with it, the account serves on its credits under the rules above: only once no Codex account is under its threshold, and only after every Codex account's included quota is used up. The Claude/Codex partition holds, so Codex credits are never spent on a Claude request, nor extra usage on a Codex one.
+
+```json
+{
+  "name": "me@example.com",
+  "provider": "codex",
+  "allowExtraUsage": true
+}
+```
+
+The balance is read from each Codex response (`x-codex-credits-*`) and from the usage probe, and is kept across restarts. `teamclaude status` shows it on a `ChatGPT` line, with whether the proxy may draw on it, and the status payload carries it as `quota.codexCredits` (`{ hasCredits, unlimited, balance, seenAt }`):
+
+```
+  ChatGPT  2,500 credits — billed past plan limits, as of 4m ago
+  ChatGPT  2,500 credits — not used past plan limits (allowExtraUsage is off), as of 4m ago
+```
+
+An account whose last reading says it holds no credits is not a paid candidate for an hour after that reading; after that, or with no reading yet, upstream decides, and a refusal holds it like any other spent account. So credits bought while an account is spent are picked up within the hour, or at once with the quota probe on.
+
+**Nothing here caps the spend.** A Codex window stops counting at 100%, so `maxUsage` above 1.0 does not bound credit use, and `maxSpend` is a money cap on Anthropic's extra usage and does not apply. An opted-in Codex account serves on its credits until the balance is gone, a window resets, or you turn `allowExtraUsage` off. [Reset credits](accounts.md#free-rate-limit-reset-credits) are a separate thing and keep their own rules.
 
 Removing `preferExtraUsage` restores the default fallback-only spending order on config reload.
 
