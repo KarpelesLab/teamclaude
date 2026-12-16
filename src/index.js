@@ -1918,13 +1918,16 @@ async function runCommand() {
   const autoFallback = tcFlags.includes('--auto-fallback');
   // --no-surfaces leaves out the plugin and status line `run` adds for Claude Code.
   const noSurfaces = tcFlags.includes('--no-surfaces');
+  // The status line is added only when asked for: `runStatusLine` in the
+  // config, or --statusline for this launch.
+  const statusLine = config.runStatusLine === true || tcFlags.includes('--statusline');
   // --codex launches the Codex CLI instead of Claude Code, against the pool's
   // Codex accounts. Same proxy, same two routes, same pin.
   const codex = tcFlags.includes('--codex');
   const client = codex ? 'codex' : 'claude';
   let claudeArgs = sep >= 0
     ? rest.slice(sep + 1)
-    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--codex' && a !== '--no-surfaces');
+    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--codex' && a !== '--no-surfaces' && a !== '--statusline');
   // Nothing would serve the session: said here, rather than left to Codex to
   // report as a 4xx from a pool that has no account for it.
   if (codex && !(config.accounts || []).some((/** @type {any} */ a) => providerOf(a) === 'codex')) {
@@ -2066,7 +2069,7 @@ async function runCommand() {
   // Use spawnSync so the Node process blocks entirely — behaves like execvp.
   const startedAt = Date.now();
   // The plugin and status line are Claude Code's: a Codex session gets neither.
-  const surfaces = codex || noSurfaces ? [] : surfaceArgs(claudeArgs, process.cwd());
+  const surfaces = codex || noSurfaces ? [] : surfaceArgs(claudeArgs, process.cwd(), process.env, process.platform, { statusLine });
   const result = spawnSync(client, [...surfaces, ...claudeArgs], {
     stdio: 'inherit',
     shell: process.platform === 'win32',
@@ -3934,7 +3937,7 @@ Commands:
                       config's defaultClientMode is "base-url"; a flag decides
                       per call. Handy for agent multiplexers that spawn claude
                       themselves instead of via 'teamclaude run'
-  run [--codex] [--no-mitm] [--auto-fallback] [--no-surfaces] [-- args...]
+  run [--codex] [--no-mitm] [--auto-fallback] [--no-surfaces] [--statusline] [-- args...]
                       Run Claude Code through the proxy (errors if it's down,
                       unless --auto-fallback launches claude directly instead).
                       Routes via an HTTPS forward proxy + local CA by default, so
@@ -4054,6 +4057,9 @@ Options:
                       of erroring out (bypasses the proxy: no rotation)
   --no-surfaces       (run) do not add teamclaude's plugin (/switch, Stop hook)
                       or status line to the claude session
+  --statusline        (run) add teamclaude's status line (the session's account,
+                      every account's usage) to the claude session; the
+                      config's runStatusLine: true does it for every run
 
 Environment:
   TC_ACCT             Pin a session to ONE account, bypassing rotation. Works in
