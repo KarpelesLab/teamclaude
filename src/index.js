@@ -6,6 +6,7 @@ import { createWriteStream, existsSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
+import { prepareKey } from './config-secrets.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
@@ -413,7 +414,9 @@ async function serverCommand() {
 
   // Token writes below pair rows by entry id against a re-read of the file, so
   // the ids have to be on disk before the first refresh, not just in memory.
-  const config = await loadConfigWithIdsOnDisk();
+  // The server is also what brings the file to the form `encryption.enabled`
+  // asks for: run here, a key command that fails stops the start.
+  const config = await loadConfigWithIdsOnDisk({ convertSecrets: true });
   const persistSessionAffinity = config.persistSessionAffinity === true;
 
   // --log-to <dir>
@@ -694,7 +697,7 @@ async function serverCommand() {
   const doReload = async () => {
     // With any id the file lacked written back: an account picked up here keeps
     // its entry's id, and its token writes find their row by it (#564).
-    const diskConfig = await loadConfigPersistingIds();
+    const diskConfig = await loadConfigPersistingIds({ convertSecrets: true });
     if (!diskConfig) return { added: 0, removed: 0 };
     const { added, removed } = await syncAccountsFromDisk(diskConfig, config, accountManager);
     // `teamclaude callback login` notifies through a reload, so this is where a
@@ -2686,6 +2689,9 @@ async function accountsCommand() {
   // Refresh expired tokens before fetching profiles. Each call goes by the
   // account's own routing when it has one — this is that account's traffic.
   const refreshed = [];
+  // A renewal retires the old token, so the key that saving the new one may
+  // need is fetched first: failing here loses nothing.
+  if (config.accounts.some((/** @type {Record<string, any>} */ a) => isClaudeLogin(a) && a.refreshToken && isTokenExpiringSoon(a.expiresAt))) await prepareKey(config);
   await Promise.all(config.accounts.map(async (a) => {
     if (!isClaudeLogin(a) || !a.refreshToken) return;
     if (!isTokenExpiringSoon(a.expiresAt)) return;
@@ -4203,8 +4209,14 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
   // so one other installs hold too.
   /** @type {{ creds: Record<string, any>, profile: Record<string, any> }} */
   const identified = longLived ? { creds, profile: { error: 'a long-lived token cannot read its profile', status: null } } : await profileForCredentials(creds, routing, {
-    renew: (c) => refreshOutsideProxy({ name: name || 'imported account', type: 'oauth', accessToken: c.accessToken, refreshToken: c.refreshToken, expiresAt: c.expiresAt, refreshTokenExpiresAt: c.refreshTokenExpiresAt }, (o) => refreshAccessToken(c.refreshToken, undefined, routing, o), { force: true })
-      .then((t) => t ?? Promise.reject(new Error('token not renewed'))),
+    // A renewal retires the token being imported, so the key the save may need
+    // is fetched before it: a key command that fails then loses nothing.
+    renew: async (c) => {
+      await prepareKey(await loadConfig({ applyProxy: false }));
+      const renewed = await refreshOutsideProxy({ name: name || 'imported account', type: 'oauth', accessToken: c.accessToken, refreshToken: c.refreshToken, expiresAt: c.expiresAt, refreshTokenExpiresAt: c.refreshTokenExpiresAt }, (o) => refreshAccessToken(c.refreshToken, undefined, routing, o), { force: true });
+      if (!renewed) throw new Error('token not renewed');
+      return renewed;
+    },
   });
   creds = identified.creds;
   const profile = identified.profile;
@@ -4406,11 +4418,12 @@ function findConfigAccount(diskConfig, account) {
  * read outside the lock, over the whole file, and whatever another writer had
  * saved since that read was lost: a refresh token the running server had
  * rotated went back to its old, dead value.
+ * @param {{ convertSecrets?: boolean }} [opts]
  */
-async function loadConfigWithIdsOnDisk() {
+async function loadConfigWithIdsOnDisk(opts) {
   // null when there is no file: the one created then has no accounts, so no
   // id to write.
-  return (await loadConfigEnsuringIds()) ?? await loadOrCreateConfig();
+  return (await loadConfigEnsuringIds(opts)) ?? await loadOrCreateConfig();
 }
 
 // ── helpers ─────────────────────────────────────────────────
