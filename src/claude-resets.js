@@ -314,6 +314,7 @@ export class ClaudeResetRedeemer {
     this.inFlightModel = null;
     /** @type {string|null} */
     this.inFlightKey = null;
+    this.inFlightFamilyOnly = false;
     // The account an attempt's answer is about, when it is about one (a reset
     // that landed, or `available`); see maybeRedeemForPool.
     /** @type {WeakMap<object, Record<string, any>>} */
@@ -393,14 +394,20 @@ export class ClaudeResetRedeemer {
    * again once the attempt has run. Bounded, unlike the model name a client
    * sends.
    *
+   * An attempt narrowed to the family's own reset (`familyOnly`) has a key
+   * apart from the unrestricted one for the same model: it passes over an
+   * account for want of that one kind of reset, which is no verdict on the
+   * account's other resets.
+   *
    * @param {string|null} model
+   * @param {boolean} [familyOnly]
    */
-  _modelKey(model) {
+  _modelKey(model, familyOnly = false) {
     const bucket = this.am._weeklyBucketFor?.(model) ?? '';
     const family = modelFamily(model);
     const scoped = bucket === 'unified7d' && family !== 'other'
       && (this.am.accounts || []).some((/** @type {Record<string, any>} */ a) => a.quota?.scopedWeekly?.[family]);
-    return scoped ? `${bucket}:${family}` : bucket;
+    return `${scoped ? `${bucket}:${family}` : bucket}${familyOnly ? '|family-only' : ''}`;
   }
 
   /**
@@ -450,12 +457,22 @@ export class ClaudeResetRedeemer {
    * `model` is the refused request's: it decides which weekly bucket governs,
    * and so whether the switch threshold is what parked an account.
    *
+   * `familyOnly` narrows the attempt to a reset that clears the model's own
+   * family bucket and not the shared weekly (a Fable reset, claudeGrantKind):
+   * the offer a `modelFallback` rule with `resetFirst` makes before a request
+   * moves to its fallback model, while the weekly reset is kept for a pool
+   * that is dry on that model too. Such an attempt has a key of its own, so
+   * what it passes over says nothing to the unrestricted one that may follow.
+   *
    * @param {Record<string, any>[]} accounts
-   * @param {{ model?: string|null }} [opts]
+   * @param {{ model?: string|null, familyOnly?: boolean }} [opts]
    * @returns {Promise<ClaudeRedeemResult>}
    */
-  async maybeRedeemForPool(accounts, { model = null } = {}) {
+  async maybeRedeemForPool(accounts, { model = null, familyOnly = false } = {}) {
+    familyOnly = familyOnly === true;
     if (this.config?.autoRedeemResets !== true) return { redeemed: false, reason: 'auto-redeem is switched off' };
+    // Only the Fable weekly has a reset of its own (LIMIT_FOR_BUCKET).
+    if (familyOnly && modelFamily(model) !== 'fable') return { redeemed: false, reason: 'no reset clears this model\'s family alone' };
     if (!accounts?.length) return { redeemed: false, reason: 'no candidate accounts' };
     if (this.manualInFlight) return { redeemed: false, reason: 'a manual reset is in progress' };
     if (this.inFlight) {
@@ -475,27 +492,30 @@ export class ClaudeResetRedeemer {
       // follows the request's route and the key does not. Any other refusal
       // makes its own attempt.
       const joined = this.inFlightModel; // the attempt clears it as it ends
-      const keyedAlike = this.inFlightKey === this._modelKey(model);
+      const joinedFamilyOnly = this.inFlightFamilyOnly;
+      const keyedAlike = this.inFlightKey === this._modelKey(model, familyOnly);
       const earlier = await this.inFlight;
-      const sameKey = keyedAlike && this._modelKey(joined) === this._modelKey(model);
+      const sameKey = keyedAlike && this._modelKey(joined, joinedFamilyOnly) === this._modelKey(model, familyOnly);
       const about = this.answeredFor.get(earlier);
       const offered = about != null && accounts.includes(about);
       if (sameKey ? (!about || offered) : (earlier.redeemed && offered)) return earlier;
-      return this.maybeRedeemForPool(accounts, { model });
+      return this.maybeRedeemForPool(accounts, { model, familyOnly });
     }
-    const key = this._modelKey(model);
-    const attempt = this._attempt(accounts, model).finally(() => { this.inFlight = null; this.inFlightModel = null; this.inFlightKey = null; });
+    const key = this._modelKey(model, familyOnly);
+    const attempt = this._attempt(accounts, model, familyOnly).finally(() => { this.inFlight = null; this.inFlightModel = null; this.inFlightKey = null; this.inFlightFamilyOnly = false; });
     this.inFlight = attempt;
     this.inFlightModel = model;
     this.inFlightKey = key;
+    this.inFlightFamilyOnly = familyOnly;
     return attempt;
   }
 
   /**
    * @param {Record<string, any>[]} accounts
    * @param {string|null} model
+   * @param {boolean} [familyOnly]
    */
-  async _attempt(accounts, model) {
+  async _attempt(accounts, model, familyOnly = false) {
     const now = this.now();
     if (now < this.fleetHoldUntil) return { redeemed: false, reason: 'holding off after a recent Claude reset attempt' };
     // An account another attempt has just re-read (one this refusal waited on)
@@ -508,7 +528,7 @@ export class ClaudeResetRedeemer {
       return r;
     }
     const deadline = now + this.timeoutMs;
-    const key = this._modelKey(model);
+    const key = this._modelKey(model, familyOnly);
     // Ranked on the readings that bar this account for the refused model, each
     // against the threshold selection holds it to (the account's own, the
     // bucket's or the fleet's): the 5-hour window against its own, the shared
@@ -530,12 +550,17 @@ export class ClaudeResetRedeemer {
       // spent" and hold the resets of every other account.
       .filter(a => this._isClaude(a) && a.orgUuid && !a.disabled && !a.cordoned && a.autoRedeemReset !== false && a.longLived !== true)
       .filter(a => a.quota?.resetCredits?.available !== 0)
+      // Narrowed to the family's own reset, only an account whose last reading
+      // shows one: this attempt is made as requests arrive, not at a dry pool,
+      // and an account with none is not worth a status read each time.
+      .filter(a => !familyOnly || (a.quota?.resetCredits?.fable > 0
+        && !(a.quota.resetCredits.fableExpiresAt != null && a.quota.resetCredits.fableExpiresAt <= now)))
       .filter(a => now >= this._stateFor(a).cooldownUntil && now >= (this._stateFor(a).declined.get(key) ?? 0))
       .sort((a, b) => until(b) - until(a));
-    let reason = 'no Claude account holds a usable reset';
+    let reason = familyOnly ? 'no Claude account holds a usable reset for the family alone' : 'no Claude account holds a usable reset';
     for (const account of candidates) {
       if (this.now() >= deadline) { reason = 'ran out of the redeem budget'; break; }
-      const r = await this._redeem(account, deadline, model);
+      const r = await this._redeem(account, deadline, model, familyOnly);
       if (r.redeemed || r.available) { this.answeredFor.set(r, account); return r; }
       reason = r.reason;
       if (this.now() < this.fleetHoldUntil) break;
@@ -593,9 +618,10 @@ export class ClaudeResetRedeemer {
    * @param {Record<string, any>} account
    * @param {number} deadline
    * @param {string|null} [model]
+   * @param {boolean} [familyOnly]  spend only a reset for the model's family alone
    * @returns {Promise<ClaudeRedeemResult>}
    */
-  async _redeem(account, deadline, model = null) {
+  async _redeem(account, deadline, model = null, familyOnly = false) {
     const name = safeLine(account.name, 64);
     const state = this._stateFor(account);
     const now = this.now();
@@ -613,20 +639,34 @@ export class ClaudeResetRedeemer {
     // The passes below that turn on the model are kept for this key alone. It
     // is taken after the read, which can teach the fleet a scoped bucket that
     // gives the model a key of its own.
-    const key = this._modelKey(model);
+    const key = this._modelKey(model, familyOnly);
     // Stale enough that it can serve this request after all: the pool is not
     // dry, so the walk ends without spending and the server selects again.
     if (this.am.unavailableReason?.(account, model) === null) {
       return { redeemed: false, available: true, account: name, reason: 'its fresh quota reading can serve the request' };
     }
-    const status = read.reset;
-    if (!status || !status.eligible) {
+    const fresh = read.reset;
+    if (!fresh || !fresh.eligible) {
       state.cooldownUntil = now + NOTHING_COOLDOWN_MS;
-      return { redeemed: false, account: name, reason: `not eligible for resets${status?.ineligibleReason ? ` (${status.ineligibleReason})` : ''}` };
+      return { redeemed: false, account: name, reason: `not eligible for resets${fresh?.ineligibleReason ? ` (${fresh.ineligibleReason})` : ''}` };
     }
-    if (!status.grants.some((/** @type {ResetGrant} */ g) => usableGrant(g, now))) {
+    if (!fresh.grants.some((/** @type {ResetGrant} */ g) => usableGrant(g, now))) {
       state.cooldownUntil = now + NOTHING_COOLDOWN_MS;
       return { redeemed: false, account: name, reason: 'holds no usable reset' };
+    }
+    // Narrowed to the family's own reset, the other grants are not this
+    // attempt's to spend: it judges the account as though it held only those.
+    // Whatever it passes over, it does so under its own key: the account may
+    // still hold a reset the unrestricted attempt can spend.
+    /** @type {ResetStatus} */
+    const status = familyOnly
+      ? { ...fresh, grants: fresh.grants.filter((/** @type {ResetGrant} */ g) => claudeGrantKind(g) === 'fable') }
+      : fresh;
+    if (familyOnly && !status.grants.some((/** @type {ResetGrant} */ g) => usableGrant(g, now))) {
+      // Said once per cooldown by the reading this attempt started from, not
+      // logged: most accounts hold no such reset, which is no event.
+      state.declined.set(key, now + DECLINED_COOLDOWN_MS);
+      return { redeemed: false, account: name, reason: 'holds no usable reset for the family alone' };
     }
     // What the proxy itself holds the account out on for this model, at its
     // weekly switch threshold. A reset that leaves one of those standing does
@@ -658,7 +698,7 @@ export class ClaudeResetRedeemer {
       // would answer `not_limited`.
       const grants = atLimit ? status.grants : status.grants.filter((/** @type {ResetGrant} */ g) => g.useRequiresLimit !== true);
       if (!grants.some((/** @type {ResetGrant} */ g) => usableGrant(g, now))) {
-        return this._decline(account, now + DECLINED_COOLDOWN_MS, 'its reset can only be used at the upstream limit');
+        return this._decline(account, now + DECLINED_COOLDOWN_MS, 'its reset can only be used at the upstream limit', familyOnly ? key : null);
       }
       wall = { ...status, grants, exhausted: [...new Set([...parked.limits, ...status.exhausted])] };
     } else if (parked) {
@@ -674,7 +714,7 @@ export class ClaudeResetRedeemer {
       // or the whole wall when separate grants only cover parts of it.
       const uncovered = wall.exhausted.filter((/** @type {string} */ limit) => !wall.grants.some((/** @type {ResetGrant} */ g) => usableGrant(g, now) && g.clears.includes(limit)));
       return this._decline(account, now + DECLINED_COOLDOWN_MS, `its reset does not clear ${(uncovered.length ? uncovered : wall.exhausted).join(', ')}`,
-        wall === status ? null : key);
+        wall === status && !familyOnly ? null : key);
     }
     // Upstream already says a claim now would answer `cooldown`: save the POST.
     if (status.cooldownUntil != null && status.cooldownUntil > now) {

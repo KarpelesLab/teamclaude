@@ -4,8 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer } from '../src/server.js';
-import { resolveModelFallback, modelFallbackFor, modelFallbackHeader, ModelFallbackState, DEFAULT_RETURN_BELOW } from '../src/model-fallback.js';
+import { createProxyServer, bindThinking } from '../src/server.js';
+import { resolveModelFallback, modelFallbackFor, modelFallbackHeader, modelFallbackStatus, fallbackBody, bindingBody, lastResortKeepsOwnModel, ModelFallbackState, DEFAULT_RETURN_BELOW, THINKING_BINDING_BETA } from '../src/model-fallback.js';
 
 const H = 3600_000, DAY = 24 * H;
 const FABLE = 'claude-fable-5-2';
@@ -25,19 +25,38 @@ function weeklySpent(account) {
 /**
  * One Fable request through a proxy whose accounts all point at one mock
  * upstream, which records the credential and the model of what it was sent.
- * `prepare` sets the accounts' quota before the request.
- * @param {{ accounts?: Record<string, any>[], modelFallback?: any, prepare?: (am: Record<string, any>) => void, hooks?: Record<string, any>, path?: string, body?: Record<string, any> }} opts
+ * `prepare` sets the accounts' quota before the request. `refuse` names the
+ * attempts the upstream turns away as a spent weekly window (by credential and
+ * model); those are recorded in `refused`, not in `served`.
+ * @param {{ accounts?: Record<string, any>[], modelFallback?: any, prepare?: (am: Record<string, any>) => void, hooks?: Record<string, any>, path?: string, body?: Record<string, any>, refuse?: (by: string, model: string) => boolean }} opts
  */
-async function oneRequest({ accounts, modelFallback, prepare, hooks = {}, path = '/v1/messages', body }) {
+async function oneRequest({ accounts, modelFallback, prepare, hooks = {}, path = '/v1/messages', body, refuse }) {
   /** @type {{ by: string, model: string }[]} */
   const served = [];
+  /** @type {{ by: string, model: string }[]} */
+  const refused = [];
   const upstream = http.createServer((req, res) => {
     /** @type {Buffer[]} */
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('end', () => {
       const sent = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      served.push({ by: String(req.headers['x-api-key'] || req.headers.authorization || '').replace(/^Bearer /, ''), model: sent.model });
+      const by = String(req.headers['x-api-key'] || req.headers.authorization || '').replace(/^Bearer /, '');
+      if (refuse?.(by, sent.model)) {
+        refused.push({ by, model: sent.model });
+        const reset = String(Math.floor((Date.now() + 3 * DAY) / 1000));
+        res.writeHead(429, {
+          'content-type': 'application/json',
+          'anthropic-ratelimit-unified-status': 'rejected',
+          'anthropic-ratelimit-unified-7d-status': 'rejected',
+          'anthropic-ratelimit-unified-7d-utilization': '1',
+          'anthropic-ratelimit-unified-7d-reset': reset,
+          'anthropic-ratelimit-unified-reset': reset,
+        });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'weekly limit reached' } }));
+        return;
+      }
+      served.push({ by, model: sent.model });
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, sent }));
     });
@@ -56,7 +75,7 @@ async function oneRequest({ accounts, modelFallback, prepare, hooks = {}, path =
       body: JSON.stringify(body ?? { model: FABLE, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'advisor_20260301', name: 'advisor', model: FABLE }] }),
     });
     const text = await res.text();
-    return { status: res.status, served, header: res.headers.get('x-teamclaude-model-fallback'), retryAfter: res.headers.get('retry-after'), text };
+    return { status: res.status, served, refused, header: res.headers.get('x-teamclaude-model-fallback'), retryAfter: res.headers.get('retry-after'), text };
   } finally { proxy.close(); upstream.close(); }
 }
 
@@ -64,8 +83,9 @@ const bothFableSpent = (/** @type {Record<string, any>} */ am) => { for (const a
 
 test('modelFallback entries are read as a model id or { to, maxPriority, returnBelow }', () => {
   const rules = resolveModelFallback({ modelFallback: { Fable: OPUS, sonnet: { to: 'claude-haiku-5-5', maxPriority: 0, returnBelow: 0.2 }, opus: 'claude-opus-5', haiku: { maxPriority: 1 }, other: 42 } });
-  assert.deepEqual(rules.get('fable'), { to: OPUS, maxPriority: null, returnBelow: DEFAULT_RETURN_BELOW });
-  assert.deepEqual(rules.get('sonnet'), { to: 'claude-haiku-5-5', maxPriority: 0, returnBelow: 0.2 });
+  const off = { resetFirst: false, ownOnLastResort: false, advisor: false };
+  assert.deepEqual(rules.get('fable'), { to: OPUS, maxPriority: null, returnBelow: DEFAULT_RETURN_BELOW, ...off });
+  assert.deepEqual(rules.get('sonnet'), { to: 'claude-haiku-5-5', maxPriority: 0, returnBelow: 0.2, ...off });
   assert.equal(rules.has('opus'), false, 'a fallback inside the same family moves nothing');
   assert.equal(rules.has('haiku'), false);
   assert.equal(rules.has('other'), false);
@@ -228,4 +248,220 @@ test('the response header carries only what a header value may hold', () => {
   assert.match(value, /^[\x20-\x7e]+$/);
   assert.equal(value.split(';').length, 2);
   assert.ok(modelFallbackHeader('fable-' + 'x'.repeat(500), 'o').length < 150);
+});
+
+// resetFirst, ownOnLastResort, advisor: each off unless literally true.
+
+test('the three rule switches are read only from a literal true', () => {
+  const on = resolveModelFallback({ modelFallback: { fable: { to: OPUS, resetFirst: true, ownOnLastResort: true, advisor: true } } }).get('fable');
+  assert.deepEqual([on?.resetFirst, on?.ownOnLastResort, on?.advisor], [true, true, true]);
+  const off = resolveModelFallback({ modelFallback: { fable: { to: OPUS, resetFirst: 'true', ownOnLastResort: 1, advisor: 'yes' } } }).get('fable');
+  assert.deepEqual([off?.resetFirst, off?.ownOnLastResort, off?.advisor], [false, false, false]);
+});
+
+// ownOnLastResort: a last-resort account past maxPriority serves the family
+// itself, once the fallback model has nowhere left to go.
+
+const withReserve = () => [{ ...oauth('a'), priority: 0 }, { name: 'bk', type: 'apikey', apiKey: 'k-bk', backend: true, priority: 9, afterResets: true }];
+const allSpent = (/** @type {Record<string, any>} */ am) => { for (const a of am.accounts) if (a.type === 'oauth') weeklySpent(a); };
+
+test('past maxPriority a last-resort account is sent the fallback model', async () => {
+  const r = await oneRequest({ modelFallback: { fable: { to: OPUS, maxPriority: 0 } }, accounts: withReserve(), prepare: allSpent });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.served, [{ by: 'k-bk', model: OPUS }]);
+});
+
+test('ownOnLastResort: the last-resort account serves the family itself', async () => {
+  const r = await oneRequest({ modelFallback: { fable: { to: OPUS, maxPriority: 0, ownOnLastResort: true } }, accounts: withReserve(), prepare: allSpent });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.served, [{ by: 'k-bk', model: FABLE }]);
+  assert.equal(r.header, null, 'the request was never moved');
+});
+
+test('ownOnLastResort: the fallback model on the other accounts still comes first', async () => {
+  const r = await oneRequest({ modelFallback: { fable: { to: OPUS, maxPriority: 0, ownOnLastResort: true } }, accounts: withReserve(), prepare: bothFableSpent });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.served, [{ by: 't-a', model: OPUS }]);
+});
+
+test('ownOnLastResort: a request the fallback model then turns away goes back to its own for the reserve', async () => {
+  // The subscription reads as able to serve Opus, so the request moves; its
+  // upstream then says the week is spent. The reserve gets what the client sent.
+  const r = await oneRequest({
+    modelFallback: { fable: { to: OPUS, maxPriority: 0, ownOnLastResort: true } }, accounts: withReserve(), prepare: bothFableSpent,
+    refuse: (by, model) => by === 't-a' && model === OPUS,
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.refused, [{ by: 't-a', model: OPUS }]);
+  assert.deepEqual(r.served, [{ by: 'k-bk', model: FABLE }]);
+  assert.equal(r.header, null);
+});
+
+test('ownOnLastResort: a last-resort account that cannot serve the family gets the fallback model', async () => {
+  const r = await oneRequest({
+    modelFallback: { fable: { to: OPUS, maxPriority: 0, ownOnLastResort: true } }, accounts: withReserve(),
+    prepare: am => { allSpent(am); am.markFamilyRefused(1, FABLE); },
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.served, [{ by: 'k-bk', model: OPUS }]);
+});
+
+test('lastResortKeepsOwnModel asks the rule, the reserve and what the request tried', () => {
+  const am = new AccountManager([oauth('a'), { name: 'bk', type: 'apikey', apiKey: 'k', upstream: 'http://127.0.0.1:9', afterResets: true }], 0.98);
+  am._nextProbeAt = Date.now() + H;
+  const on = resolveModelFallback({ modelFallback: { fable: { to: OPUS, ownOnLastResort: true } } });
+  const off = resolveModelFallback({ modelFallback: { fable: OPUS } });
+  assert.equal(lastResortKeepsOwnModel(am, on, { fallbackFrom: FABLE, tried: new Set() }), true);
+  assert.equal(lastResortKeepsOwnModel(am, off, { fallbackFrom: FABLE, tried: new Set() }), false);
+  assert.equal(lastResortKeepsOwnModel(am, on, { fallbackFrom: null, tried: new Set() }), false, 'a request that never moved has nothing to go back to');
+  assert.equal(lastResortKeepsOwnModel(am, on, { fallbackFrom: FABLE, tried: new Set([am.accounts[1]]) }), false);
+  // Asked of a model by name: a request kept on its own model has no fallbackFrom.
+  assert.equal(lastResortKeepsOwnModel(am, on, { tried: new Set() }, FABLE), true);
+  assert.equal(lastResortKeepsOwnModel(am, on, { tried: new Set() }, OPUS), false, 'a family with no such rule');
+  am.accounts[1].disabled = true;
+  assert.equal(lastResortKeepsOwnModel(am, on, { fallbackFrom: FABLE, tried: new Set() }), false);
+});
+
+// resetFirst: a banked reset for the family alone goes ahead of the fallback.
+
+/** @param {Record<string, any>} account @param {number} fable */
+const holdsFableReset = (account, fable) => { account.quota.resetCredits = { available: fable, applicable: fable, expiresAt: null, fable, fableExpiresAt: null }; };
+
+test('resetFirst: the family reset is offered before the request moves, and keeps it on its model', async () => {
+  /** @type {any[]} */
+  const offers = [];
+  const r = await oneRequest({
+    modelFallback: { fable: { to: OPUS, maxPriority: 0, resetFirst: true } }, accounts: withKey(),
+    prepare: am => { bothFableSpent(am); holdsFableReset(am.accounts[0], 1); },
+    hooks: { redeemClaudeResetForPool: async (/** @type {Record<string, any>[]} */ cands, /** @type {any} */ opts) => {
+      offers.push({ names: cands.map(c => c.name), ...opts });
+      Object.assign(cands[0].quota, { unified7dFable: 0 });
+      return { redeemed: true };
+    } },
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(offers, [{ names: ['a'], model: FABLE, familyOnly: true }]);
+  assert.deepEqual(r.served, [{ by: 't-a', model: FABLE }]);
+  assert.equal(r.header, null);
+});
+
+test('resetFirst: a reset that is not spent leaves the fallback as it was', async () => {
+  let offers = 0;
+  const r = await oneRequest({
+    modelFallback: { fable: { to: OPUS, maxPriority: 0, resetFirst: true } }, accounts: withKey(),
+    prepare: am => { bothFableSpent(am); holdsFableReset(am.accounts[0], 1); },
+    hooks: { redeemClaudeResetForPool: async () => { offers++; return { redeemed: false, reason: 'declined' }; } },
+  });
+  assert.equal(offers, 1);
+  assert.deepEqual(r.served, [{ by: 't-a', model: OPUS }]);
+});
+
+test('resetFirst: no account whose reading shows a family reset, no offer', async () => {
+  let offers = 0;
+  const r = await oneRequest({
+    modelFallback: { fable: { to: OPUS, maxPriority: 0, resetFirst: true } }, accounts: withKey(),
+    prepare: am => { bothFableSpent(am); holdsFableReset(am.accounts[0], 0); },
+    hooks: { redeemClaudeResetForPool: async () => { offers++; return { redeemed: false }; } },
+  });
+  assert.equal(offers, 0);
+  assert.deepEqual(r.served, [{ by: 't-a', model: OPUS }]);
+});
+
+test('without resetFirst a rule with maxPriority moves the request without asking the redeemer', async () => {
+  let offers = 0;
+  const r = await oneRequest({
+    modelFallback: { fable: { to: OPUS, maxPriority: 0 } }, accounts: withKey(),
+    prepare: am => { bothFableSpent(am); holdsFableReset(am.accounts[0], 1); },
+    hooks: { redeemClaudeResetForPool: async () => { offers++; return { redeemed: false }; } },
+  });
+  assert.equal(offers, 0);
+  assert.deepEqual(r.served, [{ by: 't-a', model: OPUS }]);
+});
+
+test('resetFirst: the unrestricted offer at a dry pool is still made afterwards', async () => {
+  // Fable and the shared week are both spent, so there is nothing to fall back
+  // to and no family offer: the request reaches the dry-pool offer as before.
+  /** @type {any[]} */
+  const offers = [];
+  const r = await oneRequest({
+    modelFallback: { fable: { to: OPUS, maxPriority: 0, resetFirst: true } }, accounts: [{ ...oauth('a'), priority: 0 }],
+    prepare: am => { allSpent(am); holdsFableReset(am.accounts[0], 1); },
+    hooks: { redeemClaudeResetForPool: async (/** @type {any} */ _c, /** @type {any} */ opts) => { offers.push(opts); return { redeemed: false }; } },
+  });
+  assert.equal(r.status, 429);
+  assert.deepEqual(offers, [{ model: FABLE }]);
+});
+
+// advisor: the advisor moves with the request, and the thinking blocks that
+// unbinds are dropped by the API instead of failing the request.
+
+const withAdvisor = (/** @type {Record<string, any>} */ extra = {}) => ({
+  model: FABLE, max_tokens: 1, thinking: { type: 'adaptive' },
+  messages: [{ role: 'user', content: 'hi' }],
+  tools: [{ name: 'Bash', input_schema: { type: 'object' } }, { type: 'advisor_20260301', name: 'advisor', model: FABLE }],
+  ...extra,
+});
+
+test('advisor: the moved request names the fallback model for its advisor too', async () => {
+  const body = withAdvisor();
+  const r = await oneRequest({ modelFallback: { fable: { to: OPUS, advisor: true } }, prepare: bothFableSpent, body });
+  assert.equal(r.status, 200);
+  const sent = JSON.parse(r.text).sent;
+  assert.equal(sent.model, OPUS);
+  assert.deepEqual(sent.tools, [body.tools[0], { ...body.tools[1], model: OPUS }]);
+});
+
+test('advisor: an advisor of another family is left alone', () => {
+  const body = Buffer.from(JSON.stringify(withAdvisor({ tools: [{ type: 'advisor_20260301', name: 'advisor', model: 'claude-mythos-5-2' }] })));
+  const moved = fallbackBody(body, FABLE, OPUS, { advisorFamily: 'fable' });
+  assert.equal(moved?.advisorMoved, false);
+  assert.equal(JSON.parse(String(moved?.body)).tools[0].model, 'claude-mythos-5-2');
+  assert.equal(fallbackBody(body, OPUS, 'claude-sonnet-5-5'), null, 'a body naming another model is not moved');
+  assert.equal(fallbackBody(Buffer.from('not json'), FABLE, OPUS), null);
+});
+
+test('bindingBody asks for dropped blocks only where thinking is adaptive and nothing is said yet', () => {
+  const body = (/** @type {any} */ thinking) => Buffer.from(JSON.stringify({ model: FABLE, ...(thinking === undefined ? {} : { thinking }) }));
+  const out = bindingBody(body({ type: 'adaptive', display: 'summarized' }));
+  assert.deepEqual(JSON.parse(String(out)).thinking, { type: 'adaptive', display: 'summarized', block_binding: { prefix_mismatch_behavior: 'drop_block' } });
+  for (const thinking of [undefined, { type: 'disabled' }, { type: 'enabled', budget_tokens: 1024 }, { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'error' } }, 'adaptive']) {
+    const same = body(thinking);
+    assert.equal(bindingBody(same), same, JSON.stringify(thinking));
+  }
+  const junk = Buffer.from('{');
+  assert.equal(bindingBody(junk), junk);
+});
+
+test('bindThinking: Anthropic-hosted attempts of an opted-in family, moved or not', () => {
+  const rules = resolveModelFallback({ modelFallback: { fable: { to: OPUS, advisor: true } } });
+  const plain = resolveModelFallback({ modelFallback: { fable: OPUS } });
+  const body = Buffer.from(JSON.stringify(withAdvisor()));
+  const anthropic = 'https://api.anthropic.com';
+  /** @param {Record<string, any>} ctx @param {Record<string, any>} [account] @param {string} [url] */
+  const run = (ctx, account = { type: 'oauth' }, url = anthropic) => {
+    /** @type {Record<string, any>} */
+    const headers = { 'anthropic-beta': 'advisor-tool-2026-03-01' };
+    const out = bindThinking(body, headers, ctx, account, url);
+    return { changed: out !== body, beta: headers['anthropic-beta'], thinking: JSON.parse(String(out)).thinking };
+  };
+  const own = { model: FABLE, advisorModel: FABLE, modelFallback: { rules } };
+  assert.deepEqual(run(own), { changed: true, beta: `advisor-tool-2026-03-01,${THINKING_BINDING_BETA}`, thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } } });
+  assert.equal(run({ model: OPUS, advisorModel: OPUS, advisorMoved: true, modelFallback: { rules } }).changed, true, 'the moved request itself');
+  assert.equal(run({ ...own, modelFallback: { rules: plain } }).changed, false, 'a rule that leaves the advisor alone');
+  assert.equal(run({ ...own, advisorModel: null }).changed, false, 'no advisor of the family, nothing to have moved');
+  assert.equal(run({ model: 'claude-sonnet-5-5', advisorModel: FABLE, modelFallback: { rules } }).changed, false, 'another family');
+  assert.equal(run(own, { type: 'apikey' }, 'https://relay.example/anthropic').changed, false, 'another backend is not sent the setting');
+  assert.equal(run(own, { type: 'apikey', stripRequestFields: ['tools.advisor'] }).changed, false, 'nor an account that runs no advisor');
+  assert.equal(run(own, { type: 'oauth' }, anthropic).beta.split(',').filter(t => t === THINKING_BINDING_BETA).length, 1);
+});
+
+test('modelFallbackStatus reports each rule and whether it is in use', () => {
+  const rules = resolveModelFallback({ modelFallback: { fable: { to: OPUS, maxPriority: 2, resetFirst: true } } });
+  const state = new ModelFallbackState();
+  const row = { family: 'fable', to: OPUS, maxPriority: 2, resetFirst: true, ownOnLastResort: false, advisor: false };
+  assert.deepEqual(modelFallbackStatus(rules, state), [{ ...row, active: false, conversations: 0 }]);
+  state.enter('c1', 'fable', OPUS);
+  state.enter('c2', 'fable', OPUS);
+  assert.deepEqual(modelFallbackStatus(rules, state), [{ ...row, active: true, conversations: 2 }]);
+  assert.deepEqual(modelFallbackStatus(new Map(), state), []);
 });

@@ -1344,3 +1344,78 @@ test('a refusal that arrives during the expiring pass waits for it and makes its
   assert.equal(answer.redeemed, false);
   assert.equal(answer.reason, 'holding off after a recent Claude reset attempt');
 });
+
+// familyOnly: the offer a `modelFallback` rule with `resetFirst` makes before a
+// request moves to its fallback model. Only a reset for the family alone is
+// spent, and what the attempt passes over is no verdict on the other resets.
+
+const holdsFable = (am, fable = 1) => { for (const a of am.accounts) a.quota.resetCredits = { available: fable + 1, applicable: fable + 1, expiresAt: null, fable, fableExpiresAt: null }; return am; };
+
+test('familyOnly: the family reset is spent, never the weekly one beside it', async () => {
+  const { am, redeemer, calls } = parkedHarness({ quota: { unified7dFable: 0.99 }, grants: [weeklyGrant, fableGrant] });
+  holdsFable(am);
+  assert.equal((await redeemer.maybeRedeemForPool(am.accounts, { model: FABLE, familyOnly: true })).redeemed, true);
+  assert.deepEqual(calls.grants, ['fable']);
+});
+
+test('familyOnly: an account whose reading shows no family reset is not even read', async () => {
+  const { am, redeemer, calls } = parkedHarness({ quota: { unified7dFable: 0.99 }, grants: [weeklyGrant] });
+  holdsFable(am, 0);
+  const r = await redeemer.maybeRedeemForPool(am.accounts, { model: FABLE, familyOnly: true });
+  assert.equal(r.redeemed, false);
+  assert.equal(r.reason, 'no Claude account holds a usable reset for the family alone');
+  assert.equal(calls.status, 0);
+  am.accounts[0].quota.resetCredits = { available: 1, applicable: 1, expiresAt: null, fable: 1, fableExpiresAt: Date.now() - 1 };
+  await redeemer.maybeRedeemForPool(am.accounts, { model: FABLE, familyOnly: true });
+  assert.equal(calls.status, 0, 'nor one whose family reset has lapsed');
+});
+
+test('familyOnly: holding only a weekly reset is passed over quietly, and leaves it for the dry pool', async () => {
+  // The reading said a family reset; the fresh status holds a weekly one only.
+  const { am, redeemer, calls } = parkedHarness({ quota: { unified7dFable: 0.99 }, grants: [weeklyGrant] });
+  holdsFable(am);
+  const first = await redeemer.maybeRedeemForPool(am.accounts, { model: FABLE, familyOnly: true });
+  assert.equal(first.redeemed, false);
+  assert.equal(first.reason, 'holds no usable reset for the family alone');
+  assert.deepEqual([calls.status, calls.claim.length, declines(calls).length], [1, 0, 0]);
+  // Asked again at once: the pass is remembered under the family-only key.
+  holdsFable(am);
+  await redeemer.maybeRedeemForPool(am.accounts, { model: FABLE, familyOnly: true });
+  assert.equal(calls.status, 1);
+  // The unrestricted attempt is not cooled down by it, and spends the weekly reset.
+  assert.equal((await redeemer.maybeRedeemForPool(am.accounts, { model: FABLE })).redeemed, true);
+  assert.deepEqual(calls.grants, ['weekly']);
+});
+
+test('familyOnly: a family reset that would leave the shared weekly standing is not spent', async () => {
+  const { am, redeemer, calls } = parkedHarness({ quota: { unified7d: 0.99, unified7dFable: 0.99 }, grants: [fableGrant, weeklyGrant] });
+  holdsFable(am);
+  const r = await redeemer.maybeRedeemForPool(am.accounts, { model: FABLE, familyOnly: true });
+  assert.equal(r.redeemed, false);
+  assert.equal(r.reason, 'its reset does not clear seven_day');
+  assert.equal(calls.claim.length, 0);
+  // Kept under the family-only key: the dry pool still gets the reset that clears both.
+  assert.equal((await redeemer.maybeRedeemForPool(am.accounts, { model: FABLE })).redeemed, true);
+  assert.deepEqual(calls.grants, ['weekly']);
+});
+
+test('familyOnly: only a family with a reset of its own is asked about', async () => {
+  const { am, redeemer, calls } = parkedHarness({ quota: { unified7d: 0.99 }, grants: [weeklyGrant, fableGrant] });
+  holdsFable(am);
+  const r = await redeemer.maybeRedeemForPool(am.accounts, { model: OPUS, familyOnly: true });
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /family alone/);
+  assert.equal(calls.status, 0);
+});
+
+test('familyOnly: an attempt in flight is not taken for the unrestricted one', async () => {
+  const { am, redeemer, calls } = parkedHarness({ quota: { unified7dFable: 0.99 }, grants: [weeklyGrant] });
+  holdsFable(am);
+  const [family, any] = await Promise.all([
+    redeemer.maybeRedeemForPool(am.accounts, { model: FABLE, familyOnly: true }),
+    redeemer.maybeRedeemForPool(am.accounts, { model: FABLE }),
+  ]);
+  assert.equal(family.redeemed, false);
+  assert.equal(any.redeemed, true, 'the refusal that may spend any reset makes its own attempt');
+  assert.deepEqual(calls.grants, ['weekly']);
+});

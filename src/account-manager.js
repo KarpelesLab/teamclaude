@@ -7195,23 +7195,31 @@ export class AccountManager {
 
   // `httpStatus` is the upstream response's status where the caller has one;
   // only the session-window inference reads it (see noteSessionWindow below).
-  updateQuota(accountIndex, headers, model = null, httpStatus = null) {
+  updateQuota(accountIndex, headers, model = null, httpStatus = null, { movedFrom = null } = {}) {
     const account = this.accounts[accountIndex];
     if (!account) return;
 
     // Which models this account served, and when each was last seen, so the
     // dashboard can say what an account is busy with right now. The model is
     // client-supplied, so it is stripped like every other rendered string, and
-    // the table keeps only the most recently seen few.
+    // the table keeps only the most recently seen few. A reply that refused the
+    // request served nothing: an account a plan bars from a model would
+    // otherwise read as busy with it.
     const modelName = typeof model === 'string' ? safeLine(model, 64) : '';
-    if (modelName) {
+    const served = httpStatus == null || (httpStatus >= 200 && httpStatus < 300);
+    if (modelName && served) {
       // `usage` is built without the table (see makeAccount), so it is added
       // here on first sight.
       const usage = /** @type {Record<string, any>} */ (account.usage);
-      /** @type {Record<string, number>} */
-      const seen = { ...(usage.recentModels || {}), [modelName]: Date.now() };
-      usage.recentModels = Object.fromEntries(
-        Object.entries(seen).sort((a, b) => b[1] - a[1]).slice(0, MAX_RECENT_MODELS));
+      const now = Date.now();
+      /** @type {(table: Record<string, any>|undefined, value: any, at: (v: any) => number) => Record<string, any>} */
+      const remember = (table, value, at) => Object.fromEntries(
+        Object.entries({ ...(table || {}), [modelName]: value }).sort((a, b) => at(b[1]) - at(a[1])).slice(0, MAX_RECENT_MODELS));
+      usage.recentModels = remember(usage.recentModels, now, v => v);
+      // The model the client asked for, when `modelFallback` moved the request
+      // here (model-fallback.js): the account is serving one family as another.
+      const asked = typeof movedFrom === 'string' ? safeLine(movedFrom, 64) : '';
+      if (asked && asked !== modelName) usage.recentMoved = remember(usage.recentMoved, { from: asked, at: now }, v => v?.at ?? 0);
     }
 
     // Codex reports the same information under its own header names, so it is

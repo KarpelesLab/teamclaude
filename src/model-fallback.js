@@ -28,6 +28,20 @@
 // sliver under its switch threshold: every change of model rebuilds the
 // conversation's prompt cache, so one hovering at the threshold must not
 // change model on every other turn.
+//
+// Three refinements, each opt-in on the rule:
+// - `resetFirst`: before a request falls back on arrival, a banked reset that
+//   clears the family's own bucket and nothing else is offered to the redeemer
+//   (the forwarder does it, see offerFamilyReset in server.js). The shared
+//   weekly reset stays where it was, after the fallback model is spent too.
+// - `ownOnLastResort`: a last-resort account (`afterResets`) serves the family
+//   itself. Without it a rule with `maxPriority` moves the request to the
+//   fallback model there as well, since the account is past the bound.
+// - `advisor`: an advisor of the family moves to the fallback model with the
+//   request, so advice goes on while the family's bucket is spent. That is an
+//   edit to `tools`, which unbinds the thinking blocks already in the history
+//   (the API answers 400), so those requests also ask the API to drop the
+//   blocks it can no longer check (see bindingBody).
 
 import { modelFamily, familyLabel } from './model.js';
 import { canServeProvider, DEFAULT_PROVIDER } from './provider.js';
@@ -42,13 +56,17 @@ export const DEFAULT_RETURN_BELOW = 0.5;
 const MAX_CONVERSATIONS = 4096;
 
 /**
- * @typedef {{ to: string, maxPriority: number|null, returnBelow: number }} FallbackRule
+ * @typedef {{ to: string, maxPriority: number|null, returnBelow: number, resetFirst: boolean, ownOnLastResort: boolean, advisor: boolean }} FallbackRule
  */
+
+// The beta that adds `thinking.block_binding` (see bindingBody).
+export const THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01';
 
 /**
  * `config.modelFallback`, normalised: family → rule. A value is the fallback
- * model's id, or `{ to, maxPriority?, returnBelow? }`. An entry that names no
- * model, or one of its own family, is ignored.
+ * model's id, or `{ to, maxPriority?, returnBelow?, resetFirst?, ownOnLastResort?,
+ * advisor? }`. An entry that names no model, or one of its own family, is
+ * ignored. The three switches are off unless literally `true`.
  * @param {any} config
  * @returns {Map<string, FallbackRule>}
  */
@@ -68,6 +86,9 @@ export function resolveModelFallback(config) {
       to: entry.to,
       maxPriority: typeof maxPriority === 'number' && Number.isFinite(maxPriority) ? maxPriority : null,
       returnBelow: typeof returnBelow === 'number' && returnBelow > 0 && returnBelow <= 1 ? returnBelow : DEFAULT_RETURN_BELOW,
+      resetFirst: entry.resetFirst === true,
+      ownOnLastResort: entry.ownOnLastResort === true,
+      advisor: entry.advisor === true,
     });
   }
   return rules;
@@ -89,6 +110,13 @@ export class ModelFallbackState {
   /** @param {string|null|undefined} pinKey @param {string} family */
   fellBack(pinKey, family) {
     return !!pinKey && this.conversations.get(pinKey) === family;
+  }
+
+  /** How many conversations are on `family`'s fallback. @param {string} family */
+  count(family) {
+    let n = 0;
+    for (const f of this.conversations.values()) if (f === family) n++;
+    return n;
   }
 
   /**
@@ -208,9 +236,139 @@ export function modelFallbackFor(accountManager, rules, state, ctx, { poolDry = 
   // the one that may serve the fallback (the forwarder forgets those attempts).
   // Nor a last-resort account (`afterResets`) while selection still holds it
   // back: a request that only the reserve could serve keeps its model, so the
-  // banked reset spent ahead of the reserve is its own family's.
-  if (!accounts.some(a => (!a.afterResets || ctx.reserveOpen) && accountManager._isAvailable(a, rule.to))) return null;
+  // banked reset spent ahead of the reserve is its own family's. Once the
+  // reserve is open it counts, unless the rule has it serve the family itself
+  // (`ownOnLastResort`) and it can: the request then keeps its model for it.
+  const reserveServes = (/** @type {Record<string, any>} */ a) => !!ctx.reserveOpen
+    && !(rule.ownOnLastResort && !ctx.tried?.has(a) && accountManager._isAvailable(a, model));
+  if (!accounts.some(a => (!a.afterResets || reserveServes(a)) && accountManager._isAvailable(a, rule.to))) return null;
   return { family, to: rule.to };
+}
+
+/**
+ * Whether a last-resort account is to serve `model` itself: its family's rule
+ * says so (`ownOnLastResort`) and an `afterResets` account this request has
+ * not tried can serve it. Asked of the model the client sent as the forwarder
+ * opens the reserve for a request that is already on the fallback (its
+ * accounts turned the fallback model away after it moved), and again of a
+ * request it then kept on its own model, which goes to the fallback after all
+ * once the reserve has turned the family away too.
+ *
+ * @param {Record<string, any>} accountManager
+ * @param {Map<string, FallbackRule>|null|undefined} rules
+ * @param {{ fallbackFrom?: string|null, provider?: string|null, tried?: Set<any> }} ctx
+ * @param {string|null|undefined} [model]  the client's own model; the one a moved request came from by default
+ */
+export function lastResortKeepsOwnModel(accountManager, rules, ctx, model = ctx.fallbackFrom) {
+  if (!rules?.size || typeof model !== 'string' || !model) return false;
+  const provider = ctx.provider || DEFAULT_PROVIDER;
+  if (provider !== DEFAULT_PROVIDER) return false;
+  const rule = rules.get(modelFamily(model));
+  if (!rule?.ownOnLastResort) return false;
+  return (accountManager.accounts || []).some((/** @type {Record<string, any>} */ a) => a.afterResets && !a.disabled
+    && canServeProvider(a, provider) && !ctx.tried?.has(a) && accountManager._isAvailable(a, model));
+}
+
+/** @param {unknown} tool */
+const isAdvisorTool = tool => !!tool && typeof tool === 'object'
+  && typeof (/** @type {any} */ (tool)).type === 'string' && /^advisor/i.test((/** @type {any} */ (tool)).type);
+
+/**
+ * The body of a request moved to its fallback model: `model` names `to`, and
+ * with `advisorFamily` every advisor tool of that family names it too. Null
+ * when the body is not JSON naming `from`, so the request stays as it is.
+ *
+ * @param {Buffer} body
+ * @param {string} from  the model the client asked for
+ * @param {string} to    the fallback model
+ * @param {{ advisorFamily?: string|null }} [opts]
+ * @returns {{ body: Buffer, advisorMoved: boolean }|null}
+ */
+export function fallbackBody(body, from, to, { advisorFamily = null } = {}) {
+  try {
+    const obj = JSON.parse(body.toString('utf8'));
+    if (!obj || typeof obj !== 'object' || obj.model !== from) return null;
+    obj.model = to;
+    let advisorMoved = false;
+    if (advisorFamily && Array.isArray(obj.tools)) {
+      for (const tool of obj.tools) {
+        if (isAdvisorTool(tool) && typeof tool.model === 'string' && modelFamily(tool.model) === advisorFamily) {
+          tool.model = to;
+          advisorMoved = true;
+        }
+      }
+    }
+    return { body: Buffer.from(JSON.stringify(obj), 'utf8'), advisorMoved };
+  } catch { return null; }
+}
+
+/**
+ * Whether a request's thinking blocks may have come unbound from it by an
+ * advisor that moved (`advisor` on a rule): the request was moved with its
+ * advisor, or it is of a family whose rule moves the advisor and carries an
+ * advisor of that family, so an earlier turn of the conversation may have been
+ * moved. Not kept per conversation: the answer has to survive a restart, and a
+ * conversation that never moved loses nothing by it.
+ *
+ * @param {Map<string, FallbackRule>|null|undefined} rules
+ * @param {{ model?: string|null, advisorModel?: string|null, advisorMoved?: boolean }} ctx
+ */
+export function mayHoldUnboundThinking(rules, ctx) {
+  if (!rules?.size) return false;
+  if (ctx.advisorMoved) return true;
+  const family = modelFamily(ctx.model);
+  return !!rules.get(family)?.advisor && modelFamily(ctx.advisorModel) === family;
+}
+
+/**
+ * `body` asking the API to drop the thinking blocks whose prefix no longer
+ * matches (`thinking.block_binding.prefix_mismatch_behavior: "drop_block"`),
+ * instead of refusing the request with `400 … bound to a different
+ * conversation`. Changing an advisor's model is an edit to `tools`, and a
+ * thinking block is bound to the `tools` it was produced under: the blocks of
+ * the turns served with the other advisor fail that check on every later
+ * request, in both directions. Observed on the Claude API on 2026-12-16: the
+ * 400 without the setting, a 200 with it and one `thinking_dropped` entry per
+ * block in the response's `input_transformations`.
+ *
+ * Only where thinking is adaptive: the API refuses the setting with thinking
+ * off, and a request without `thinking` is left alone rather than given one. A
+ * request that already says what it wants is left alone too. Returns the same
+ * buffer when nothing changed. The caller adds THINKING_BINDING_BETA.
+ *
+ * @param {Buffer} body
+ * @returns {Buffer}
+ */
+export function bindingBody(body) {
+  try {
+    const obj = JSON.parse(body.toString('utf8'));
+    const thinking = obj?.thinking;
+    if (!thinking || typeof thinking !== 'object' || Array.isArray(thinking) || thinking.type !== 'adaptive') return body;
+    const binding = thinking.block_binding;
+    if (binding != null && (typeof binding !== 'object' || Array.isArray(binding) || binding.prefix_mismatch_behavior != null)) return body;
+    thinking.block_binding = { ...(binding || {}), prefix_mismatch_behavior: 'drop_block' };
+    return Buffer.from(JSON.stringify(obj), 'utf8');
+  } catch { return body; }
+}
+
+/**
+ * The rules as the status payload reports them: what each family falls back to,
+ * under which options, and whether that is happening now.
+ *
+ * @param {Map<string, FallbackRule>|null|undefined} rules
+ * @param {ModelFallbackState|null|undefined} state
+ */
+export function modelFallbackStatus(rules, state) {
+  return [...(rules || [])].map(([family, rule]) => ({
+    family,
+    to: safeLine(rule.to, 64),
+    maxPriority: rule.maxPriority,
+    resetFirst: rule.resetFirst,
+    ownOnLastResort: rule.ownOnLastResort,
+    advisor: rule.advisor,
+    active: !!state?.episodes.has(family),
+    conversations: state?.count(family) ?? 0,
+  }));
 }
 
 /**
