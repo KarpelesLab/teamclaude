@@ -111,6 +111,8 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
       const short = account.credit?.error || account.credit?.incomplete || account.credit?.remainingMinor === 0;
       lines.push(`  ${paint.dim('Credit'.padEnd(8))} ${(short ? paint.yellow : (/** @type {string} */ t) => t)(safeLine(credit, 400))}`);
     }
+    const chatgpt = codexCreditsLine(account, paint, now);
+    if (chatgpt) lines.push(`  ${chatgpt}`);
     const resetCredits = resetCreditLine(account, paint, now);
     if (resetCredits) lines.push(`  ${resetCredits}`);
     const redeem = autoRedeemLine(account, paint);
@@ -546,6 +548,29 @@ export function resetCreditLine(account, paint, now = Date.now()) {
 }
 
 /**
+ * The ChatGPT credits a Codex account holds, or null when it holds none or
+ * nothing has said: `ChatGPT  2,500 credits — billed past plan limits, as of
+ * 3h ago`. They are money already paid, and what the extra-usage fallback
+ * (accounts[].allowExtraUsage) bills once the plan's windows are spent, so the
+ * line says whether the proxy is allowed to draw on them.
+ *
+ * @param {Record<string, any>|null|undefined} account  a row of the status payload
+ * @param {ReturnType<typeof colors>} paint
+ * @param {number} [now]  ms epoch the age is measured from
+ */
+export function codexCreditsLine(account, paint, now = Date.now()) {
+  const credits = account?.quota?.codexCredits;
+  if (!credits || typeof credits !== 'object') return null;
+  if (credits.unlimited !== true && credits.hasCredits !== true) return null;
+  const held = credits.unlimited === true ? 'unlimited credits'
+    : Number.isFinite(credits.balance) ? `${Number(credits.balance).toLocaleString('en-US', { maximumFractionDigits: 2 })} credits`
+      : 'credits held';
+  const notes = [account.allowExtraUsage === true ? 'billed past plan limits' : 'not used past plan limits (allowExtraUsage is off)'];
+  if (Number.isFinite(credits.seenAt)) notes.push(`as of ${formatAgo(Math.min(credits.seenAt, now), now)}`);
+  return `${paint.dim('ChatGPT'.padEnd(8))} ${paint.cyan(held)}${paint.gray(` — ${notes.join(', ')}`)}`;
+}
+
+/**
  * The auto-redeem policy's standing on this account: whether the automatic
  * policy may spend one of its reset credits, why not when it may not, and what
  * a credit spent now would buy (a Codex reset restarts the 7-day timer, so a
@@ -699,9 +724,11 @@ export function unavailableLine(account, paint) {
   // (AccountManager.fallbackTier). Included quota is known from the buckets.
   // Paid credits are not: the tier is 'paid' whenever nothing says overage is
   // off, which includes an account whose usage was never probed, so the line
-  // claims credits only when the spend reading says overage is on upstream.
+  // claims credits only when the spend reading says overage is on upstream,
+  // or a Codex account's credits reading says it holds some.
   const capacity = account.fallbackTier === 'free' ? 'included quota available past switch threshold'
     : account.fallbackTier === 'paid' && account.quota?.spend?.enabled === true ? 'subscription usage credits available'
+    : account.fallbackTier === 'paid' && (account.quota?.codexCredits?.unlimited === true || account.quota?.codexCredits?.hasCredits === true) ? 'ChatGPT credits available'
     : null;
   if (capacity) {
     const policy = account.preferExtraUsage === true ? 'extra-usage preference enabled' : 'fallback after normal rotation';

@@ -552,6 +552,12 @@ Two details are worth knowing if you read the raw headers:
   a 5-hour window there. Windows are classified by their stated
   `window-minutes`, never by position.
 
+A Codex account at 100% of a window is out of rotation, even when it holds
+**ChatGPT credits** that upstream would bill past the limit. To let the proxy
+draw on them once every Codex account is spent, set `allowExtraUsage: true` on
+the account: see [ChatGPT credits on a Codex account](quota.md#chatgpt-credits-on-a-codex-account).
+It spends the balance, and nothing caps it.
+
 ### Free rate-limit reset credits
 
 OpenAI occasionally grants a ChatGPT account a free **rate-limit reset credit**:
