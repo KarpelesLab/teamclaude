@@ -318,6 +318,12 @@ function restoredQuotaValue(field, value) {
   return restore ? restore(value) : value;
 }
 
+// Per account, the windows whose saved reading restored as absent. Each was
+// running when saved, so its reset ends it as a held reading's would; a reset
+// saved with no reading at all is left alone (see _clearExpiredQuotas).
+/** @type {WeakMap<object, Set<string>>} */
+const unreadableWindows = new WeakMap();
+
 /**
  * Returns the saved scopedWeekly map under the rules above. A bucket that is not
  * an object is dropped, since _scopedWeekly returns a truthy one as a family
@@ -6269,6 +6275,20 @@ export class AccountManager {
   }
 
   /**
+   * Called by every path that writes a window's reading or reset. A window
+   * leaves the restored-unreadable set once a reading has replaced the lost
+   * one or its reset is gone, so a reset stated later with no reading, before
+   * any sweep, does not end it again.
+   *
+   * @param {Record<string, any>} account
+   */
+  _settleUnreadableWindows(account) {
+    const q = account.quota;
+    const unreadable = unreadableWindows.get(account);
+    for (const key of unreadable ?? []) if (q[key] != null || !q[`${key}Reset`]) unreadable?.delete(key);
+  }
+
+  /**
    * Clear any quota counters whose reset time has passed. Cheap and safe to
    * call frequently (e.g. from the TUI render loop) — once a counter is cleared
    * it stays null until the next upstream response repopulates it, so the
@@ -6287,9 +6307,12 @@ export class AccountManager {
     let changed = false;
     let session = false;
     const noSessionWindow = q.sessionWindowStated === false;
+    const unreadable = unreadableWindows.get(account);
+    /** @param {string} key */
+    const held = key => q[key] != null || !!unreadable?.has(key);
 
     // Clear expired unified quotas
-    if (q.unified5h != null && q.unified5hReset && now >= q.unified5hReset) {
+    if (held('unified5h') && q.unified5hReset && now >= q.unified5hReset) {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" session quota reset`);
       // Recorded on the account, not just returned. _clearExpiredQuotas is
       // reached from two directions — refreshExpiredQuotas on the request path,
@@ -6332,7 +6355,7 @@ export class AccountManager {
       q.unified5hSeenAt = null;
       changed = true;
     }
-    if (q.unified7d != null && q.unified7dReset && now >= q.unified7dReset) {
+    if (held('unified7d') && q.unified7dReset && now >= q.unified7dReset) {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" weekly quota reset`);
       q.unified7d = null;
       q.unified7dReset = null;
@@ -6341,18 +6364,19 @@ export class AccountManager {
       q.unifiedStatusSeenAt = null;
       changed = true;
     }
-    if (q.unified7dSonnet != null && q.unified7dSonnetReset && now >= q.unified7dSonnetReset) {
+    if (held('unified7dSonnet') && q.unified7dSonnetReset && now >= q.unified7dSonnetReset) {
       q.unified7dSonnet = null;
       q.unified7dSonnetReset = null;
       q.unified7dSonnetSeenAt = null;
       changed = true;
     }
-    if (q.unified7dFable != null && q.unified7dFableReset && now >= q.unified7dFableReset) {
+    if (held('unified7dFable') && q.unified7dFableReset && now >= q.unified7dFableReset) {
       q.unified7dFable = null;
       q.unified7dFableReset = null;
       q.unified7dFableSeenAt = null;
       changed = true;
     }
+    this._settleUnreadableWindows(account);
 
     // A family bucket is refreshed ONLY by upstream evidence for that family:
     // the `7d_oi` headers ride on Fable responses (they are absent from every
@@ -7096,6 +7120,7 @@ export class AccountManager {
     // subscription that meters no session window reads (see codex-quota.js).
     // The usage probe records the same fact in applyCodexUsageData.
     noteSessionWindow(account.quota, { session: parsed.unified5h != null, weekly: parsed.unified7d != null });
+    this._settleUnreadableWindows(account);
 
     // A model-scoped weekly bucket is the counterpart of Anthropic's `7d_oi`
     // Fable bucket: it rides only on responses for that model, so stamp when
@@ -7238,6 +7263,7 @@ export class AccountManager {
     }
     const r7dOi = resetHeaderMs(headers['anthropic-ratelimit-unified-7d_oi-reset']);
     if (r7dOi != null) account.quota.unified7dFableReset = r7dOi;
+    this._settleUnreadableWindows(account);
 
     // We switched to this account to discover its weekly quota; now that we
     // know it, flag for re-evaluation so selection can pick the best account.
@@ -7699,6 +7725,7 @@ export class AccountManager {
       clear: true,
       rejectionExplained: this._weeklyExplainsRejection(account),
     });
+    this._settleUnreadableWindows(account);
     // Typed loosely as at the sweep's own write: the field is set on the
     // account object at runtime, not declared on its shape.
     if (sessionGating && q.unified5h == null) /** @type {any} */ (account).sessionResetPending = true;
@@ -7795,6 +7822,7 @@ export class AccountManager {
     // is no session window clears a reading left from before a plan change
     // (see noteSessionWindow).
     noteSessionWindow(q, { session: !!usage.fiveHour, weekly: !!usage.sevenDay, clear: true });
+    this._settleUnreadableWindows(account);
     if (usage.planType) this._setPlanType(account, usage.planType);
     // Stamped, because nothing else refreshes it: a payload that mentions no
     // credits leaves the last reading alone rather than blanking it, so the
@@ -8501,6 +8529,8 @@ export class AccountManager {
         const value = restoredQuotaValue(f, match.quota[f]);
         if (value != null) account.quota[f] = value;
       }
+      unreadableWindows.set(account, new Set(/** @type {const} */ (['unified5h', 'unified7d', 'unified7dSonnet', 'unified7dFable'])
+        .filter(key => match.quota[key] != null && account.quota[key] == null && account.quota[`${key}Reset`] != null)));
       // A state file written before updateQuota refused a limit that is not a
       // positive number can still hold one, and restoring it would hand the
       // NaN back to every reader. Such a pair was one refused reading, so it
