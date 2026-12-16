@@ -552,6 +552,12 @@ Two details are worth knowing if you read the raw headers:
   a 5-hour window there. Windows are classified by their stated
   `window-minutes`, never by position.
 
+A Codex account at 100% of a window is out of rotation, even when it holds
+**ChatGPT credits** that upstream would bill past the limit. To let the proxy
+draw on them once every Codex account is spent, set `allowExtraUsage: true` on
+the account: see [ChatGPT credits on a Codex account](quota.md#chatgpt-credits-on-a-codex-account).
+It spends the balance, and nothing caps it.
+
 ### Free rate-limit reset credits
 
 OpenAI occasionally grants a ChatGPT account a free **rate-limit reset credit**:
@@ -574,8 +580,8 @@ spent is a separate question — the payload's `applicable_available_count` is
 upstream's own view of how many would reset a window right now, and is named on
 the `status` line when it is zero.
 
-To read fresh credit details and spend a chosen credit by hand, select the
-account in the local TUI and press **r**. The panel shows each credit's label,
+To read fresh credit details and spend a chosen credit by hand, press **m** in
+the local TUI, choose the account and open **Resets**. The panel shows each credit's label,
 expiry and availability before confirmation. A manual spend does not need the
 auto-redeem switch. A weekly window that is not exhausted and a recent fleet
 hold are warnings, not blocks. Disabled or non-OAuth accounts, unavailable or
@@ -760,9 +766,9 @@ it once.
 
 ### Reading and spending a reset by hand
 
-Press **r** from the local TUI's main screen, choose an OAuth Claude or Codex
-account, and press **Enter** to show its reset details. The picker starts
-on the first account with a banked reset. The panel lists only grants you
+Press **m** from the local TUI's main screen, choose an OAuth Claude or Codex
+account, and press **Enter** on its **Resets** row to show its reset details.
+The row says how many the account was last seen to hold. The panel lists only grants you
 still hold: weekly, Fable and session resets, or Codex reset credits. Spent
 grants are not shown. Each row shows the kind in bold, the number left, the
 limits it clears, its expiry and whether it is next. A held but blocked grant
@@ -951,7 +957,7 @@ It is not a documented API, so it is worth watching the activity log the first
 time it fires. A fleet that already turned `autoRedeemResets` on for Codex
 credits now spends Claude resets too; exempt an account with
 `autoRedeemReset: false` if that is not wanted. With the switch off — the default — a Claude reset is still
-yours to spend with **r** in the local TUI, on the claude.ai usage page, or with
+yours to spend from the account's manage screen (**m**) in the local TUI, on the claude.ai usage page, or with
 `/limit-reset`.
 
 ### A last resort after the resets
