@@ -2210,13 +2210,12 @@ export class TUI {
     this.mode = 'manage';
   }
 
-  /** Back to the account picker, on the account that was open. */
+  /** Back to the dashboard, not to the account picker: leaving the screen
+   *  means the operator is done with the account, and a picker left open
+   *  would take the next keys as another choice. */
   _closeManage() {
-    const account = this.manage?.account;
     this.manage = null;
-    const idx = account ? this.am.accounts.indexOf(account) : -1;
-    if (idx < 0 || this.am.accounts.length === 0) { this.mode = 'normal'; return; }
-    this.mode = 'select'; this.selAction = 'manage'; this.selReturn = 'normal'; this.selIdx = idx;
+    this.mode = 'normal';
   }
 
   /**

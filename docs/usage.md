@@ -198,7 +198,7 @@ In selection mode, use `j`/`k` or the arrow keys to navigate, `Enter` to confirm
 
 #### Managing one account
 
-`m` opens the account picker; `Enter` on an account opens its manage screen. The screen lists what can be done to that account, then the account's block of `teamclaude status` (quota, plan, credits, resets held, usage). `↑`/`↓` or `j`/`k` move, `Enter` changes the selected row, `Esc`/`q` goes back to the picker. A row is listed only where it applies:
+`m` opens the account picker; `Enter` on an account opens its manage screen. The screen lists what can be done to that account, then the account's block of `teamclaude status` (quota, plan, credits, resets held, usage). `↑`/`↓` or `j`/`k` move, `Enter` changes the selected row, `Esc`/`q` goes back to the main screen. A row is listed only where it applies:
 
 | Row | `Enter` |
 | --- | --- |
