@@ -283,3 +283,87 @@ export function parseCodexActiveLimit(headers) {
   const value = headers?.['x-codex-active-limit'];
   return value ? String(value).trim().toLowerCase() || null : null;
 }
+
+/**
+ * The ChatGPT credits a Codex account holds: the prepaid balance upstream
+ * bills once a plan window is spent, where a subscription without any answers
+ * 429. `balance` is null when upstream did not state one (an unlimited
+ * account, say).
+ *
+ * @typedef {{ hasCredits: boolean, unlimited: boolean, balance: number|null }} CodexCredits
+ */
+
+/**
+ * One credits flag as a boolean, or null when it is neither. Headers spell it
+ * `true`/`false` (or `1`/`0`); the usage payload sends a JSON boolean.
+ *
+ * @param {unknown} value
+ * @returns {boolean|null}
+ */
+function creditFlag(value) {
+  if (typeof value === 'boolean') return value;
+  const text = String(value ?? '').trim().toLowerCase();
+  if (text === 'true' || text === '1') return true;
+  if (text === 'false' || text === '0') return false;
+  return null;
+}
+
+/**
+ * A credit balance as a non-negative number, or null when it is not one.
+ * Upstream sends it as a decimal string (`"2500"`, `"12.5"`).
+ *
+ * @param {unknown} value
+ * @returns {number|null}
+ */
+function creditBalance(value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Normalise one credits reading, from either path. Null unless both flags are
+ * stated: "no credits" and "we were not told" have different consequences
+ * (the first stops the paid fallback, the second leaves it to upstream), so a
+ * partial reading is dropped rather than read as none.
+ *
+ * @param {unknown} hasCredits
+ * @param {unknown} unlimited
+ * @param {unknown} balance
+ * @returns {CodexCredits|null}
+ */
+export function codexCredits(hasCredits, unlimited, balance) {
+  const has = creditFlag(hasCredits);
+  const all = creditFlag(unlimited);
+  if (has == null || all == null) return null;
+  return { hasCredits: has, unlimited: all, balance: creditBalance(balance) };
+}
+
+/**
+ * The credits a response's headers state, or null when it states none:
+ *
+ *   x-codex-credits-has-credits: true
+ *   x-codex-credits-unlimited: false
+ *   x-codex-credits-balance: 2500
+ *
+ * @param {Record<string, string>} headers Rate-limit headers from the response.
+ * @returns {CodexCredits|null}
+ */
+export function parseCodexCredits(headers) {
+  return codexCredits(
+    headers?.['x-codex-credits-has-credits'],
+    headers?.['x-codex-credits-unlimited'],
+    headers?.['x-codex-credits-balance'],
+  );
+}
+
+/**
+ * Whether a credits reading says the account can be billed past its plan
+ * limits right now.
+ *
+ * @param {{ hasCredits?: boolean, unlimited?: boolean }|null|undefined} credits
+ */
+export function codexCreditsSpendable(credits) {
+  return !!credits && (credits.unlimited === true || credits.hasCredits === true);
+}
