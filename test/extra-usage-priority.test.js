@@ -25,7 +25,7 @@ for (const [label, config, enabled, warned] of [
   ['permission off', oauth('account', { allowExtraUsage: false, preferExtraUsage: true }), false, true],
   ['API key', { name: 'account', type: 'apikey', apiKey: 'key', allowExtraUsage: true, preferExtraUsage: true }, false, true],
   ['third-party backend', oauth('account', { upstream: 'https://api.example.com', allowExtraUsage: true, preferExtraUsage: true }), false, true],
-  ['Codex account', oauth('account', { provider: 'codex', allowExtraUsage: true, preferExtraUsage: true }), false, true],
+  ['Codex account', oauth('account', { provider: 'codex', allowExtraUsage: true, preferExtraUsage: true }), true, false],
   ['valid preference', oauth('account', { allowExtraUsage: true, preferExtraUsage: true }), true, false],
   ['truthy preference', oauth('account', { allowExtraUsage: true, preferExtraUsage: 'true' }), false, false],
   ['no preference', oauth('account', { allowExtraUsage: true }), false, false],
@@ -39,7 +39,7 @@ for (const [label, config, enabled, warned] of [
     assert.deepEqual({ enabled: am.accounts[0].preferExtraUsage,
       warnings: warnings.filter(line => line.includes('preferExtraUsage')) },
     { enabled, warnings: warned
-      ? ['[TeamClaude] Account "account": preferExtraUsage is ignored: set allowExtraUsage: true on an Anthropic OAuth account'] : [] });
+      ? ['[TeamClaude] Account "account": preferExtraUsage is ignored: set allowExtraUsage: true on an Anthropic or Codex OAuth account'] : [] });
   });
 }
 

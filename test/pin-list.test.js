@@ -77,9 +77,9 @@ async function withUpstream(reply, run) {
   }
 }
 
-async function post(url, body = { model: 'claude-opus-5', max_tokens: 1, messages: [] }) {
+async function post(url, body = { model: 'claude-opus-5', max_tokens: 1, messages: [] }, signal = undefined) {
   const res = await fetch(url, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
   });
   return { status: res.status, body: await res.json() };
 }
@@ -93,7 +93,7 @@ async function withPin(accounts, pin, reply, run, amOptions = {}) {
     const proxy = http.createServer(createProxyRequestListener({ accountManager: am, upstream: url, config: { upstream: url }, forcedPin: pin }));
     const port = await listen(proxy);
     try {
-      await run({ am, seen, port, post: (body) => post(`http://127.0.0.1:${port}/v1/messages`, body) });
+      await run({ am, seen, port, post: (body, signal) => post(`http://127.0.0.1:${port}/v1/messages`, body, signal) });
     } finally {
       proxy.closeAllConnections();
       await new Promise(resolve => proxy.close(resolve));
@@ -428,15 +428,16 @@ test('a subscription list serves listed accounts that rotation leaves alone', as
 });
 
 // Nor does a list ask the routes, for the request's model or for its advisor's.
-test('a subscription list serves a listed account the routes keep off the model', async () => {
+// The signal ends a request left unanswered, so the servers still close.
+test('a subscription list serves a listed account the routes keep off the model', async t => {
   const routes = [{ name: 'only-c', match: ['*opus*', '*fable*'], accounts: ['c'] }];
   await withPin([sub('a'), sub('b'), sub('c')], 'b,c', quota(new Set()), async ({ am, seen, post }) => {
-    assert.deepEqual(await post(), served('Bearer tok-b'));
+    assert.deepEqual(await post(undefined, t.signal), served('Bearer tok-b'));
     assert.deepEqual(seen, ['Bearer tok-b']);
     const [, b, c] = am.accounts;
     assert.equal(am.pinListChoice([b, c], 'claude-sonnet-4-6', 'claude-fable-5-1'), b);
     const advisor = { type: 'advisor_20260301', name: 'advisor', model: 'claude-fable-5-1' };
-    assert.deepEqual(await post({ model: 'claude-sonnet-4-6', max_tokens: 1, tools: [advisor], messages: [] }), served('Bearer tok-b'));
+    assert.deepEqual(await post({ model: 'claude-sonnet-4-6', max_tokens: 1, tools: [advisor], messages: [] }, t.signal), served('Bearer tok-b'));
     assert.deepEqual(seen, ['Bearer tok-b', 'Bearer tok-b']);
   }, { routes });
 });
