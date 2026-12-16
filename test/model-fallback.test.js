@@ -27,10 +27,12 @@ function weeklySpent(account) {
  * upstream, which records the credential and the model of what it was sent.
  * `prepare` sets the accounts' quota before the request. `refuse` names the
  * attempts the upstream turns away as a spent weekly window (by credential and
- * model); those are recorded in `refused`, not in `served`.
- * @param {{ accounts?: Record<string, any>[], modelFallback?: any, prepare?: (am: Record<string, any>) => void, hooks?: Record<string, any>, path?: string, body?: Record<string, any>, refuse?: (by: string, model: string) => boolean }} opts
+ * model); those are recorded in `refused`, not in `served`. `throttle` names
+ * the ones it rate-limits instead: a 429 with a retry-after and no word on the
+ * account's windows, as a backend that limits each model apart sends.
+ * @param {{ accounts?: Record<string, any>[], modelFallback?: any, prepare?: (am: Record<string, any>) => void, hooks?: Record<string, any>, path?: string, body?: Record<string, any>, refuse?: (by: string, model: string) => boolean, throttle?: (by: string, model: string) => boolean }} opts
  */
-async function oneRequest({ accounts, modelFallback, prepare, hooks = {}, path = '/v1/messages', body, refuse }) {
+async function oneRequest({ accounts, modelFallback, prepare, hooks = {}, path = '/v1/messages', body, refuse, throttle }) {
   /** @type {{ by: string, model: string }[]} */
   const served = [];
   /** @type {{ by: string, model: string }[]} */
@@ -42,6 +44,12 @@ async function oneRequest({ accounts, modelFallback, prepare, hooks = {}, path =
     req.on('end', () => {
       const sent = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const by = String(req.headers['x-api-key'] || req.headers.authorization || '').replace(/^Bearer /, '');
+      if (throttle?.(by, sent.model)) {
+        refused.push({ by, model: sent.model });
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '30' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Too many requests for this model' } }));
+        return;
+      }
       if (refuse?.(by, sent.model)) {
         refused.push({ by, model: sent.model });
         const reset = String(Math.floor((Date.now() + 3 * DAY) / 1000));
@@ -304,6 +312,35 @@ test('ownOnLastResort: a last-resort account that cannot serve the family gets t
   });
   assert.equal(r.status, 200);
   assert.deepEqual(r.served, [{ by: 'k-bk', model: OPUS }]);
+});
+
+test('ownOnLastResort: a last-resort account that rate-limits the family serves the fallback model in its place', async () => {
+  const r = await oneRequest({
+    modelFallback: { fable: { to: OPUS, maxPriority: 0, ownOnLastResort: true } }, accounts: withReserve(), prepare: allSpent,
+    throttle: (by, model) => by === 'k-bk' && model === FABLE,
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.refused, [{ by: 'k-bk', model: FABLE }]);
+  assert.deepEqual(r.served, [{ by: 'k-bk', model: OPUS }]);
+  assert.equal(r.header, `${FABLE}; to=${OPUS}`);
+});
+
+test('throttleFamily holds one family on an account, and lapses by itself', () => {
+  const am = new AccountManager([oauth('a'), { name: 'bk', type: 'apikey', apiKey: 'k', upstream: 'http://127.0.0.1:9', afterResets: true }], 0.98);
+  am._nextProbeAt = Date.now() + H;
+  const bk = am.accounts[1];
+  const until = am.throttleFamily(1, FABLE, 30);
+  assert.ok(until > Date.now() + 29_000 && until <= Date.now() + 30_000);
+  assert.equal(am.unavailableReason(bk, FABLE), 'throttled');
+  assert.equal(am._isAvailable(bk, 'claude-fable-5-1'), false, 'the family, not the one model');
+  assert.equal(am._isAvailable(bk, OPUS), true, 'its other models are unaffected');
+  assert.equal(am.throttleFamily(1, FABLE, 5), until, 'a shorter hold does not shorten it');
+  assert.equal(am._familyThrottled(bk, FABLE, until - 1), true);
+  assert.equal(am._familyThrottled(bk, FABLE, until), false);
+  assert.equal(am._isAvailable(bk, FABLE), true, 'and the hold is gone once it has lapsed');
+  for (const bad of [0, -1, NaN, Infinity]) assert.equal(am.throttleFamily(1, FABLE, bad), null);
+  assert.equal(am.throttleFamily(9, FABLE, 30), null);
+  assert.equal(am.throttleFamily(1, null, 30), null);
 });
 
 test('lastResortKeepsOwnModel asks the rule, the reserve and what the request tried', () => {

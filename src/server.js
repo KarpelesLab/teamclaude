@@ -5779,6 +5779,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
       retryAfter = Math.min(Math.max(retryAfter, 1), 300);
 
+      // `ownOnLastResort`: a last-resort account that rate-limits the family it
+      // was kept on sits that family out for the hold (a backend that limits
+      // each model apart, as Amazon Bedrock does), and the request is selected
+      // for again: with the family unavailable there, the rule moves it to the
+      // fallback model, which the same account may serve. Not a pause and not a
+      // hop: the account is fine for its other models, and nothing is left to
+      // hop to once the reserve is what serves.
+      if (account.afterResets && ctx.pinnedIndex == null && !ctx.fallbackFrom && !creditsRecheck && retryCount < maxRetries
+          && ctx.modelFallback?.rules.get(modelFamily(ctx.model))?.ownOnLastResort) {
+        accountManager.throttleFamily(account.index, ctx.model, retryAfter);
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
+
       // sx.org failover: 429s are IP-based, so retry via the proxy's egress IP.
       // 'always' is already on sx; '429' switches direct→sx now and skips the
       // wait (a fresh IP isn't throttled). Also arm the sticky window for MITM.
