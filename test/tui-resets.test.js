@@ -73,9 +73,22 @@ function makeTUI({ resetActions, remote = false, accounts, resetNow = () => NOW 
   return tui;
 }
 
-function openPanel(tui) {
-  tui._key('r');
+// The manage screen's row with this id, as Enter would run it.
+function chooseRow(tui, id) {
+  const at = tui._manageActions(tui.manage.account).findIndex(action => action.id === id);
+  assert.notEqual(at, -1, `the manage screen has no "${id}" row`);
+  tui.manage.idx = at;
   tui._key('enter');
+}
+
+// m, the account, then its Resets row. Defaults to the first account holding
+// a reset, which is where the tests' fixture keeps its grants.
+function openPanel(tui, idx = tui.am.accounts.findIndex(a => a.quota?.resetCredits?.available > 0)) {
+  while (tui.mode !== 'normal') tui._key('esc');
+  tui._key('m');
+  if (idx >= 0) tui.selIdx = idx;
+  tui._key('enter');
+  chooseRow(tui, 'resets');
 }
 
 function frame(tui, { columns = 120, rows = 28 } = {}) {
@@ -91,19 +104,22 @@ function frame(tui, { columns = 120, rows = 28 } = {}) {
 
 const actions = (read = async () => details(), redeem = async () => ({ redeemed: true, uncertain: false, message: 'Reset spent on "banked"' })) => ({ read, redeem });
 
-test('resets: r selects the first holding account in display order, Enter reads it', async () => {
+test('resets: m picks an account, and its Resets row reads it', async () => {
   const seen = [];
   const tui = makeTUI({ resetActions: actions(async account => { seen.push(account); return details(); }) });
-  tui.am.accounts[0].quota.resetCredits = { available: 1, seenAt: Date.now() };
-  tui.am.accounts[1].displayOrder = 0;
-  tui.am.accounts[0].displayOrder = 1;
-  tui._key('r');
+  tui._key('m');
   assert.equal(tui.mode, 'select');
-  assert.equal(tui.selAction, 'resets');
+  assert.equal(tui.selAction, 'manage');
   assert.equal(tui.selReturn, 'normal');
-  assert.equal(tui.selIdx, 1);
-  assert.match(stripAnsi(tui._renderFooter()), /Enter.*resets/);
+  assert.equal(tui.selIdx, 0);
+  assert.match(stripAnsi(tui._renderFooter()), /Enter.*manage/);
+  tui.selIdx = 1;
   tui._key('enter');
+  assert.equal(tui.mode, 'manage');
+  assert.equal(tui.manage.account, tui.am.accounts[1]);
+  const row = tui._manageLines(120).map(stripAnsi).find(line => line.includes('Resets'));
+  assert.match(row, /Resets +4 held/);
+  chooseRow(tui, 'resets');
   assert.equal(tui.mode, 'resets');
   assert.equal(tui.resetsPanel.loading, true);
   assert.deepEqual(seen, [tui.am.accounts[1]]);
@@ -112,35 +128,30 @@ test('resets: r selects the first holding account in display order, Enter reads 
   assert.equal(tui.resetsPanel.details.grants[0].id, 'weekly-1');
 });
 
-test('resets: with no held resets the picker starts at the first displayed account; Esc and q leave', () => {
+test('resets: Esc and q leave the picker', () => {
   const tui = makeTUI({ resetActions: actions() });
-  tui.am.accounts[1].quota = {};
-  tui.am.accounts[1].displayOrder = 0;
-  tui.am.accounts[0].displayOrder = 1;
   for (const key of ['esc', 'q']) {
-    tui._key('r');
-    assert.equal(tui.selIdx, 1);
+    tui._key('m');
+    assert.equal(tui.mode, 'select');
     tui._key(key);
     assert.equal(tui.mode, 'normal');
   }
 });
 
-test('resets: unsupported accounts stay in the picker with a reason; Codex opens', async () => {
+test('resets: the row is offered on OAuth Claude and Codex accounts only; Codex opens', async () => {
   const seen = [];
   const tui = makeTUI({ resetActions: actions(async account => { seen.push(account.name); return details({ provider: 'codex' }); }) });
-  tui._key('r');
-  tui.selIdx = 2;
-  tui._key('enter');
-  assert.equal(tui.mode, 'select');
-  assert.match(logged(tui)[0], /not an OAuth Claude or Codex account/);
+  const rows = account => tui._manageActions(account).map(action => action.id);
+  assert.equal(rows(tui.am.accounts[2]).includes('resets'), false, 'an API key holds no resets');
   tui.am.accounts[0].upstream = 'https://backend.invalid';
-  tui.selIdx = 0;
-  tui._key('enter');
-  assert.equal(tui.mode, 'select');
+  assert.equal(rows(tui.am.accounts[0]).includes('resets'), false, 'nor does a third-party backend');
+  // Reached some other way, the panel still refuses and says why.
+  tui._openResets(2);
+  assert.equal(tui.mode, 'normal');
+  assert.match(logged(tui)[0], /not an OAuth Claude or Codex account/);
   assert.deepEqual(seen, []);
   tui.am.accounts[1].provider = 'codex';
-  tui.selIdx = 1;
-  tui._key('enter');
+  openPanel(tui, 1);
   await flush();
   assert.deepEqual(seen, ['banked']);
   assert.match(frame(tui).map(stripAnsi).join('\n'), /Codex/);
@@ -429,7 +440,8 @@ test('resets: re-read and close invalidate old reads, including a late failure',
   tui._key('r');
   assert.equal(pending.length, 2);
   tui._key('esc');
-  assert.equal(tui.mode, 'normal');
+  // Closing the panel comes back to the manage screen it was opened from.
+  assert.equal(tui.mode, 'manage');
   assert.equal(tui.resetsPanel, null);
   openPanel(tui);
   pending[2].resolve(details({ grants: [] }));
@@ -440,7 +452,7 @@ test('resets: re-read and close invalidate old reads, including a late failure',
   assert.equal(tui.resetsPanel.error, null);
   assert.match(frame(tui).map(stripAnsi).join('\n'), /no banked resets/);
   tui._key('q');
-  assert.equal(tui.mode, 'normal');
+  assert.equal(tui.mode, 'manage');
 });
 
 test('resets: closing during a spend does not reopen the panel when it finishes', async () => {
@@ -454,7 +466,7 @@ test('resets: closing during a spend does not reopen the panel when it finishes'
   tui._key('esc');
   spend.resolve({ redeemed: true, uncertain: false, message: 'Reset spent on "banked"' });
   await flush();
-  assert.equal(tui.mode, 'normal');
+  assert.equal(tui.mode, 'manage');
   assert.equal(tui.resetsPanel, null);
   assert.equal(reads, 1);
   assert.deepEqual(logged(tui), ['Reset spent on "banked"']);
@@ -483,7 +495,7 @@ test('resets: a read resolved after close cannot update or reopen its old panel'
   tui._key('esc');
   read.resolve(details());
   await flush();
-  assert.equal(tui.mode, 'normal');
+  assert.equal(tui.mode, 'manage');
   assert.equal(tui.resetsPanel, null);
   assert.equal(closed.details, null);
 });
@@ -521,16 +533,24 @@ test('resets: a Codex credit with no total or expiry is selectable on a short sc
   assert.match(rows.at(-1), /Spend 1 codex reset credit on "banked"\? y\/N/);
 });
 
-test('resets: r and its footer hint are available only locally with actions and accounts', () => {
+test('resets: r is no longer a dashboard key, and the Resets row needs reset actions', () => {
   const local = makeTUI({ resetActions: actions() });
-  local.loginAccount = async () => ({});
-  assert.match(stripAnsi(local._renderFooter()), / resets /);
-  assert.match(stripAnsi(frame(local, { columns: 80 }).at(-1)), / resets .*quit/);
-  for (const options of [{}, { resetActions: actions(), remote: true }, { resetActions: actions(), accounts: [] }]) {
+  local._key('r');
+  assert.equal(local.mode, 'normal');
+  assert.doesNotMatch(stripAnsi(local._renderFooter()), / resets /);
+  assert.match(stripAnsi(local._renderFooter()), / manage /);
+  assert.match(stripAnsi(frame(local, { columns: 80 }).at(-1)), / manage .*quit/);
+  assert.equal(local._manageActions(local.am.accounts[1]).some(action => action.id === 'resets'), true);
+
+  const bare = makeTUI();
+  assert.equal(bare._manageActions(bare.am.accounts[1]).some(action => action.id === 'resets'), false);
+
+  // Attach mode edits nothing, and an empty fleet has nothing to manage.
+  for (const options of [{ resetActions: actions(), remote: true }, { resetActions: actions(), accounts: [] }]) {
     const tui = makeTUI(options);
-    tui._key('r');
+    tui._key('m');
     assert.equal(tui.mode, 'normal');
-    assert.doesNotMatch(stripAnsi(tui._renderFooter()), / resets /);
+    assert.doesNotMatch(stripAnsi(tui._renderFooter()), / manage /);
   }
 });
 

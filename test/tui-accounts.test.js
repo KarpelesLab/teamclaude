@@ -183,7 +183,7 @@ test('Blocked models editor: a duplicate glob is not added twice', async () => {
 
 test('select mode entered from the dashboard still returns to normal', () => {
   const { tui } = makeTUI();
-  tui._key('d'); // enable/disable selector from normal mode
+  tui._key('m'); // the manage picker, from normal mode
   assert.equal(tui.mode, 'select');
   tui._key('esc');
   assert.equal(tui.mode, 'normal');

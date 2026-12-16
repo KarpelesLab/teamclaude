@@ -33,10 +33,10 @@ function startStubUpstream(hits) {
 // reaches the stub while the ACCOUNT's upstream override is in force — no
 // accidental pass via the fleet default.
 async function withServer(fn) {
+  const deadPort = await closedPort();
   const hits = [];
   const stub = startStubUpstream(hits);
   const stubPort = await listen(stub);
-  const deadPort = await closedPort();
 
   const server = await spawnServer({
     config: () => ({

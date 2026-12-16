@@ -127,6 +127,17 @@ test('with no reset known, a capped family reading is held for one weekly window
   assert.equal(capped.quota.unified7dFable, null, 'past a week: revalidated');
 });
 
+test('a removal that renumbers an account at its Fable cap keeps it off Fable', () => {
+  const am = new AccountManager([oauth('x'), oauth('capped', { maxUsage: { unified7dFable: 0.5 } }), oauth('d')], 0.98);
+  const capped = am.accounts[1];
+  Object.assign(capped.quota, { unified7dFable: 0.6, unified7dFableReset: Date.now() + 48 * H, unified7dFableSeenAt: Date.now() });
+
+  // The cursor on `x` lands on `capped`, which can still serve other models.
+  am.removeAccount(0);
+
+  assert.equal(am.getActiveAccount(null, FABLE)?.name, 'd');
+});
+
 // ── The advisor's family cap ────────────────────────────────
 
 test("the exhausted-fleet probe skips an account at the advisor's family cap", () => {
