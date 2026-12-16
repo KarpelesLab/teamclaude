@@ -61,7 +61,7 @@ function choose(tui, id) {
   tui._key('enter');
 }
 
-test('m opens the account picker, Enter the manage screen, Esc steps back out', () => {
+test('m opens the account picker, Enter the manage screen, Esc goes back to the dashboard', () => {
   const { tui } = makeTUI();
   tui._key('m');
   assert.equal(tui.mode, 'select');
@@ -73,13 +73,19 @@ test('m opens the account picker, Enter the manage screen, Esc steps back out', 
   assert.equal(tui.manage.account.name, 'codex');
   assert.match(stripAnsi(tui._renderFooter()), /Enter change.*Esc back/);
   tui._key('esc');
-  // Back on the picker, on the account that was open.
-  assert.equal(tui.mode, 'select');
-  assert.equal(tui.selAction, 'manage');
-  assert.equal(tui.selIdx, 1);
-  assert.equal(tui.manage, null);
-  tui._key('esc');
+  // Straight to the dashboard: the picker is not left open behind it.
   assert.equal(tui.mode, 'normal');
+  assert.equal(tui.manage, null);
+
+  // The same after a change was made on the screen, and with q.
+  tui._key('m');
+  tui.selIdx = 1;
+  tui._key('enter');
+  tui.manage.idx = 0;
+  tui._key('enter');
+  tui._key('q');
+  assert.equal(tui.mode, 'normal');
+  assert.equal(tui.manage, null);
 });
 
 test('d and r no longer do anything on the dashboard, and the footer offers manage', () => {
