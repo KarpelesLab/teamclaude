@@ -2,7 +2,7 @@
 // under a private temp directory, so a notice fires once per transition
 // rather than on every turn. Files are left for the OS's temp cleanup.
 
-import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SESSION_ID_SHAPE } from './server.js';
@@ -13,6 +13,39 @@ import { stopHookOutput, EMPTY_NOTICE_STATE } from './claude-code-surface.js';
 /** @typedef {import('./claude-code-surface.js').StopHookJson} StopHookJson */
 
 export const NOTICE_DIR = join(tmpdir(), 'teamclaude-advice');
+
+// A lock older than this was left by a hook that died; a live turn takes about a second (surfaceTimeoutMs).
+const STALE_LOCK_MS = 10_000;
+
+/**
+ * Take the session's lock: true when taken, false when another hook holds it.
+ * A stale lock is moved aside and taken once more; a hook that finds the lock
+ * it moved is not the stale one it saw puts it back and yields.
+ * @param {string} lock
+ */
+async function takeLock(lock) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await (await open(lock, 'wx', 0o600)).close();
+      return true;
+    } catch (/** @type {any} */ err) {
+      if (err?.code !== 'EEXIST') throw err;
+      const seen = await stat(lock).catch(() => null);
+      if (seen && Date.now() - seen.mtimeMs < STALE_LOCK_MS) return false;
+      if (!seen) continue;
+      // rename moves one inode once, so of two hooks clearing the same stale lock only one moves it.
+      const aside = `${lock}.${process.pid}.${Math.random().toString(36).slice(2)}.stale`;
+      if (!await rename(lock, aside).then(() => true, () => false)) return false;
+      const moved = await stat(aside).catch(() => null);
+      if (moved && moved.ino !== seen.ino) {
+        await rename(aside, lock).catch(() => {});
+        return false;
+      }
+      await unlink(aside).catch(() => {});
+    }
+  }
+  return false;
+}
 
 /** @param {unknown} raw @returns {NoticeState|null} */
 function parseState(raw) {
@@ -44,18 +77,26 @@ export async function stopHookTurn(dir, sessionId, advice) {
   if (!st.isDirectory() || (process.getuid && ((st.mode & 0o077) !== 0 || st.uid !== process.getuid()))) return null;
   // The suffix keeps an id such as `..` a plain file name inside `dir`.
   const file = join(dir, `${sessionId}.json`);
-  /** @type {NoticeState|null} */
-  let state = null;
+  // Two copies of the hook (one from the user's settings, one from the plugin)
+  // run at once: the one holding the lock answers the turn, the other prints nothing.
+  const lock = join(dir, `${sessionId}.lock`);
+  if (!await takeLock(lock)) return null;
   try {
-    state = parseState(JSON.parse(await readFile(file, 'utf8')));
-  } catch {
-    state = null;
+    /** @type {NoticeState|null} */
+    let state = null;
+    try {
+      state = parseState(JSON.parse(await readFile(file, 'utf8')));
+    } catch {
+      state = null;
+    }
+    const { output, nextState } = stopHookOutput(advice, state);
+    // Nothing on record and nothing to record: no file, so a session that is
+    // never advised leaves none behind.
+    if (JSON.stringify(nextState) !== JSON.stringify(state ?? EMPTY_NOTICE_STATE)) {
+      await writeFile(file, JSON.stringify(nextState), { mode: 0o600 });
+    }
+    return output;
+  } finally {
+    await unlink(lock).catch(() => {});
   }
-  const { output, nextState } = stopHookOutput(advice, state);
-  // Nothing on record and nothing to record: no file, so a session that is
-  // never advised leaves none behind.
-  if (JSON.stringify(nextState) !== JSON.stringify(state ?? EMPTY_NOTICE_STATE)) {
-    await writeFile(file, JSON.stringify(nextState), { mode: 0o600 });
-  }
-  return output;
 }

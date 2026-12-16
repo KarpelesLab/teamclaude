@@ -208,7 +208,7 @@ test('TUI switch mode: ←→ cycle the pin target both ways and wrap', () => {
 test('TUI switch mode: ←→ are inert for remove/toggle actions', () => {
   const routes = [{ name: 'fable', match: ['*fable*'], accounts: [{ name: 'a', eligible: true }] }];
   const { tui } = makeTUI({ routes });
-  tui._key('d');                       // toggle action
+  tui._key('m');                       // manage action
   tui._key('right'); tui._key('left');
   assert.equal(tui.selRoute, null);
 });

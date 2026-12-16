@@ -5,7 +5,7 @@
 // are sent only to the provider that issued them.
 
 import { proxyFetch } from './upstream-fetch.js';
-import { windowBucket } from './codex-quota.js';
+import { windowBucket, codexCredits } from './codex-quota.js';
 
 export const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
 
@@ -161,6 +161,11 @@ export function normalizeCodexUsagePayload(data) {
     modelBuckets,
     planType: data?.plan_type || null,
     resetCredits: resetCredits(data?.rate_limit_reset_credits),
+    // The ChatGPT credit balance: `{ has_credits, unlimited, balance }`. Null
+    // when the payload does not state it.
+    credits: data?.credits && typeof data.credits === 'object'
+      ? codexCredits(data.credits.has_credits, data.credits.unlimited, data.credits.balance)
+      : null,
   };
 }
 
