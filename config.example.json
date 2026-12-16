@@ -55,6 +55,10 @@
     "cooldownMinutes": 60,
     "ask": false
   },
+  "encryption": {
+    "enabled": false,
+    "keyCommand": ["/usr/bin/security", "find-generic-password", "-a", "teamclaude", "-s", "teamclaude-config-key", "-w"]
+  },
   "accounts": [
     {
       "name": "primary-max",
