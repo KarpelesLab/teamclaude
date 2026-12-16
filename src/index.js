@@ -46,7 +46,7 @@ import { Prober, probeApplicable } from './prober.js';
 import { CreditMonitor } from './api-credit.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { redeemPolicyWarnings } from './codex-reset-policy.js';
-import { ClaudeResetRedeemer } from './claude-resets.js';
+import { ClaudeResetRedeemer, expiringWindowWarning } from './claude-resets.js';
 import { createResetActions } from './reset-actions.js';
 import { createDashboardLogin, WrongAccountError } from './dashboard-login.js';
 import { Warmer, warmApplicable } from './warmer.js';
@@ -543,6 +543,8 @@ async function serverCommand() {
   };
   /** @type {ReturnType<typeof setInterval>|null} */
   let quotaSeriesInterval = null;
+  /** @type {ReturnType<typeof setInterval>|null} */
+  let expiringResetInterval = null;
   // On that minute tick too: one line a day for an account whose refresh token
   // is known to lapse within days, so the re-login is planned, not discovered.
   const warnRefreshTokenExpiry = createRefreshTokenExpiryWarner();
@@ -803,6 +805,10 @@ async function serverCommand() {
     config.autoRedeemMaxShare = diskConfig.autoRedeemMaxShare;
     config.autoRedeemMaxPerDay = diskConfig.autoRedeemMaxPerDay;
     for (const line of redeemPolicyWarnings(config)) console.error(line);
+    // Read by the Claude redeemer's timed pass off this object per tick.
+    config.autoRedeemExpiringMinutes = diskConfig.autoRedeemExpiringMinutes;
+    const expiringOff = expiringWindowWarning(config);
+    if (expiringOff) console.error(expiringOff);
     // Read by the prober off this object per cycle, like the switch above.
     config.probeDisabledAccounts = diskConfig.probeDisabledAccounts === true;
     config.blockedModels = Array.isArray(diskConfig.blockedModels) ? diskConfig.blockedModels : [];
@@ -895,6 +901,8 @@ async function serverCommand() {
   // cannot read is off, and nothing else would say so.
   for (const line of redeemPolicyWarnings(config)) console.error(line);
   const claudeRedeemer = new ClaudeResetRedeemer(accountManager, { config, log: redeemerLog });
+  const expiringWarning = expiringWindowWarning(config);
+  if (expiringWarning) console.error(expiringWarning);
   const resetActions = createResetActions({ accountManager, claudeRedeemer, codexRedeemer: redeemer });
 
   let tui = null;
@@ -1242,6 +1250,10 @@ async function serverCommand() {
     warnRefreshTokenExpiry(accountManager.accounts);
   }, 60_000);
   quotaSeriesInterval.unref?.();
+  // A banked Claude reset about to expire (autoRedeemExpiringMinutes): a
+  // no-op tick unless that and autoRedeemResets are both set, read live.
+  expiringResetInterval = setInterval(() => { claudeRedeemer.redeemExpiring().catch(() => {}); }, 60_000);
+  expiringResetInterval.unref?.();
   // WAL checkpoint + retention sweep; a no-op timer when the store is disabled.
   startTicks(usageStore);
 
@@ -1323,6 +1335,7 @@ async function serverCommand() {
     eventLoopMonitor.stop();
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);
     if (quotaSeriesInterval) clearInterval(quotaSeriesInterval);
+    if (expiringResetInterval) clearInterval(expiringResetInterval);
     await persistQuotaState();
     // Opt-in (proxy.drainTimeoutSeconds): stop taking requests, let the ones in flight
     // finish, and exit when they have or when the window runs out. A second signal
@@ -1921,13 +1934,16 @@ async function runCommand() {
   const autoFallback = tcFlags.includes('--auto-fallback');
   // --no-surfaces leaves out the plugin and status line `run` adds for Claude Code.
   const noSurfaces = tcFlags.includes('--no-surfaces');
+  // The status line is added only when asked for: `runStatusLine` in the
+  // config, or --statusline for this launch.
+  const statusLine = config.runStatusLine === true || tcFlags.includes('--statusline');
   // --codex launches the Codex CLI instead of Claude Code, against the pool's
   // Codex accounts. Same proxy, same two routes, same pin.
   const codex = tcFlags.includes('--codex');
   const client = codex ? 'codex' : 'claude';
   let claudeArgs = sep >= 0
     ? rest.slice(sep + 1)
-    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--codex' && a !== '--no-surfaces');
+    : rest.filter(a => a !== '--mitm' && a !== '--no-mitm' && a !== '--auto-fallback' && a !== '--codex' && a !== '--no-surfaces' && a !== '--statusline');
   // Nothing would serve the session: said here, rather than left to Codex to
   // report as a 4xx from a pool that has no account for it.
   if (codex && !(config.accounts || []).some((/** @type {any} */ a) => providerOf(a) === 'codex')) {
@@ -2069,7 +2085,7 @@ async function runCommand() {
   // Use spawnSync so the Node process blocks entirely — behaves like execvp.
   const startedAt = Date.now();
   // The plugin and status line are Claude Code's: a Codex session gets neither.
-  const surfaces = codex || noSurfaces ? [] : surfaceArgs(claudeArgs, process.cwd());
+  const surfaces = codex || noSurfaces ? [] : surfaceArgs(claudeArgs, process.cwd(), process.env, process.platform, { statusLine });
   const result = spawnSync(client, [...surfaces, ...claudeArgs], {
     stdio: 'inherit',
     shell: process.platform === 'win32',
@@ -3940,7 +3956,7 @@ Commands:
                       config's defaultClientMode is "base-url"; a flag decides
                       per call. Handy for agent multiplexers that spawn claude
                       themselves instead of via 'teamclaude run'
-  run [--codex] [--no-mitm] [--auto-fallback] [--no-surfaces] [-- args...]
+  run [--codex] [--no-mitm] [--auto-fallback] [--no-surfaces] [--statusline] [-- args...]
                       Run Claude Code through the proxy (errors if it's down,
                       unless --auto-fallback launches claude directly instead).
                       Routes via an HTTPS forward proxy + local CA by default, so
@@ -4060,6 +4076,9 @@ Options:
                       of erroring out (bypasses the proxy: no rotation)
   --no-surfaces       (run) do not add teamclaude's plugin (/switch, Stop hook)
                       or status line to the claude session
+  --statusline        (run) add teamclaude's status line (the session's account,
+                      every account's usage) to the claude session; the
+                      config's runStatusLine: true does it for every run
 
 Environment:
   TC_ACCT             Pin a session to ONE account, bypassing rotation. Works in

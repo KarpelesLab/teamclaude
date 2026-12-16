@@ -960,6 +960,44 @@ credits now spends Claude resets too; exempt an account with
 yours to spend from the account's manage screen (**m**) in the local TUI, on the claude.ai usage page, or with
 `/limit-reset`.
 
+### A reset about to expire
+
+The redeemer above runs only when no account can serve a request. A reset held
+by an account that is out while the others still serve is never reached that
+way, and is lost when it expires. Set
+[`autoRedeemExpiringMinutes`](configuration.md) beside `autoRedeemResets` to
+cover that case: once a minute the proxy looks for a Claude account whose
+soonest reset expires within that many minutes and that is at a limit, and
+spends the reset there.
+
+- It starts from the readings the proxy already holds: the expiry the last
+  usage read reported for the account's resets, and a quota reading at its
+  switch threshold or a stored upstream rejection. An account with nothing
+  about to expire, or with room left, costs no upstream call. With the
+  [quota probe](quota.md#quota-probe) off those readings are only as recent as
+  the account's last traffic.
+- An account that passes is read afresh, and judged on that reading. A reset
+  is spent only if it expires inside the window and clears every limit the
+  account is at: the ones upstream reports, and the ones behind a weekly
+  reading the proxy parks it on. Here a 5-hour wall counts too, since the
+  reset is lost otherwise. A later-dated reset is never spent by this pass,
+  even where it is the cheaper kind.
+- **It cannot save a reset on an account that is not limited.** Upstream
+  spends a reset only where a limit is reached (or, for a grant that allows
+  it, where the proxy holds the account at its weekly threshold), so a reset
+  on an account with room left when it expires is lost whatever the setting.
+- It does not wait out the one-hour hold a spent reset sets, since each of
+  these resets is lost on its own account; several accounts whose resets
+  expire together are all spent, a few per minute. Choose a window of an hour
+  or more so that a failed read or an upstream cooldown leaves time for
+  another try: an account that was read and passed over is read again after
+  ten minutes (sooner with a window under half an hour).
+- The same exemptions apply: `accounts[].autoRedeemReset: false`, a disabled
+  or cordoned account, one with no organization id, and a long-lived login.
+  Each account passed over after a read is named in the log
+  (`Account "x": expiring banked reset not redeemed: …`), and each spend says
+  `it expires in N min`.
+
 ### A last resort after the resets
 
 A third-party backend with budget can always serve, so a pool that contains one

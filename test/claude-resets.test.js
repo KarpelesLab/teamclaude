@@ -4,7 +4,7 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { createDefaultConfig } from '../src/config.js';
-import { parseResetStatus, chooseAutoGrant, claimClaudeReset, blockedUntil, ClaudeResetRedeemer } from '../src/claude-resets.js';
+import { parseResetStatus, chooseAutoGrant, claimClaudeReset, blockedUntil, ClaudeResetRedeemer, expiringWindowMs, expiringWindowWarning } from '../src/claude-resets.js';
 
 // Banked Claude usage-limit resets. Nothing here reaches the network: the claim
 // spends a real reset on a real account, so every test injects its own fetch.
@@ -1183,4 +1183,164 @@ test('an account the request already tried is not offered for a reset', async ()
     assert.deepEqual(seen, ['t-a'], 'the fixture must send the request to a alone');
     assert.deepEqual(asked, [['b']]);
   } finally { proxy.close(); upstream.close(); }
+});
+
+// ── a reset about to expire (autoRedeemExpiringMinutes, #840) ───────────────
+// The timed pass. Every harness account is at its Fable limit and holds one
+// grant; `expiringIn` dates that grant, and the reading the proxy holds of it,
+// that far ahead.
+
+const EXPIRING = { ...ARMED, autoRedeemExpiringMinutes: 60 };
+const MIN = 60_000;
+
+function holdsReset(account, expiringIn, extra = {}) {
+  account.quota.resetCredits = { available: 1, applicable: 1, expiresAt: Date.now() + expiringIn, seenAt: Date.now(), ...extra };
+  return account;
+}
+const endsIn = ms => new Date(Date.now() + ms).toISOString();
+
+test('the expiring window reads minutes, and anything else as off', () => {
+  assert.equal(expiringWindowMs({ autoRedeemExpiringMinutes: 60 }), 60 * MIN);
+  assert.equal(expiringWindowMs({ autoRedeemExpiringMinutes: '5' }), 5 * MIN);
+  for (const off of [undefined, null, 0, '0', -5, 'soon', true, [60], NaN, Infinity]) {
+    assert.equal(expiringWindowMs({ autoRedeemExpiringMinutes: off }), 0, String(off));
+  }
+  assert.equal(expiringWindowMs(null), 0);
+  for (const quiet of [undefined, null, 0, '0', 60, '5']) assert.equal(expiringWindowWarning({ autoRedeemExpiringMinutes: quiet }), null, String(quiet));
+  assert.match(expiringWindowWarning({ autoRedeemExpiringMinutes: 'soon' }), /autoRedeemExpiringMinutes is "soon", which is not a number of minutes above 0/);
+  assert.match(expiringWindowWarning({ autoRedeemExpiringMinutes: -5 }), /autoRedeemExpiringMinutes is -5, /);
+});
+
+test('a reset about to expire is spent on its limited account while another account still serves', async () => {
+  const { am, redeemer, calls } = harness({ accounts: [oauth('a'), oauth('b')], config: { ...EXPIRING }, status: () => block({}, { ends_at: endsIn(30 * MIN) }) });
+  holdsReset(am.accounts[0], 30 * MIN);
+  // b serves, so the pool is not dry and the refusal path never runs.
+  Object.assign(am.accounts[1], { status: 'active', rateLimitedUntil: 0 });
+  Object.assign(am.accounts[1].quota, { unified7dFable: 0.1 });
+  const results = await redeemer.redeemExpiring();
+  assert.deepEqual(calls.claim, ['a']);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].redeemed, true);
+  assert.equal(results[0].reason, 'the reset was about to expire');
+  assert.ok(calls.logs.some(l => /Redeeming a banked Claude .* reset on "a" — it expires in \d+ min/.test(l)), calls.logs.join('\n'));
+  assert.equal(redeemer.inFlight, null);
+});
+
+test('the expiring pass is off without its own setting, and without the fleet switch', async () => {
+  for (const config of [{ ...ARMED }, { autoRedeemExpiringMinutes: 60 }, { autoRedeemResets: false, autoRedeemExpiringMinutes: 60 }, { ...ARMED, autoRedeemExpiringMinutes: 'soon' }]) {
+    const { am, redeemer, calls } = harness({ config, status: () => block({}, { ends_at: endsIn(30 * MIN) }) });
+    holdsReset(am.accounts[0], 30 * MIN);
+    assert.deepEqual(await redeemer.redeemExpiring(), [], JSON.stringify(config));
+    assert.equal(calls.status, 0);
+    assert.deepEqual(calls.claim, []);
+  }
+});
+
+test('the expiring pass makes no upstream call for an account with nothing to spend in the window', async () => {
+  const cases = {
+    'a reset that expires later': am => holdsReset(am.accounts[0], 12 * DAY),
+    'a reset with no expiry': am => holdsReset(am.accounts[0], 0, { expiresAt: null }),
+    'no reset held': am => holdsReset(am.accounts[0], 30 * MIN, { available: 0, applicable: 0 }),
+    'no reading of its resets': () => {},
+    'room left on every reading': am => Object.assign(holdsReset(am.accounts[0], 30 * MIN).quota, { unified7dFable: 0.2 }),
+    'an account that opted out': am => { holdsReset(am.accounts[0], 30 * MIN).autoRedeemReset = false; },
+    'a cordoned account': am => { holdsReset(am.accounts[0], 30 * MIN).cordoned = true; },
+    'a disabled account': am => { holdsReset(am.accounts[0], 30 * MIN).disabled = true; },
+  };
+  for (const [what, arrange] of Object.entries(cases)) {
+    const { am, redeemer, calls } = harness({ config: { ...EXPIRING }, status: () => block({}, { ends_at: endsIn(30 * MIN) }) });
+    arrange(am);
+    assert.deepEqual(await redeemer.redeemExpiring(), [], what);
+    assert.equal(calls.status, 0, what);
+    assert.deepEqual(calls.claim, [], what);
+  }
+});
+
+test('a Fable reset about to expire is found by its own expiry', async () => {
+  const { am, redeemer, calls } = harness({ config: { ...EXPIRING }, status: () => grantBlock([{ ...fableGrant, ends_at: endsIn(30 * MIN) }], { next_grant_id: 'fable' }) });
+  holdsReset(am.accounts[0], 0, { expiresAt: null, fable: 1, fableExpiresAt: Date.now() + 30 * MIN });
+  await redeemer.redeemExpiring();
+  assert.deepEqual(calls.grants, ['fable']);
+});
+
+test('the expiring pass spends nothing where the fresh reading shows no limit, and waits before it reads again', async () => {
+  const { am, redeemer, calls } = harness({ config: { ...EXPIRING }, status: () => block({ at_limit: false, exhausted: [] }, { ends_at: endsIn(30 * MIN) }) });
+  holdsReset(am.accounts[0], 30 * MIN);
+  const [first] = await redeemer.redeemExpiring();
+  assert.equal(first.redeemed, false);
+  assert.match(first.reason, /not at a usage limit/);
+  assert.deepEqual(calls.claim, []);
+  assert.equal(calls.status, 1);
+  assert.ok(calls.logs.some(l => l.includes('Account "a": expiring banked reset not redeemed: not at a usage limit')), calls.logs.join('\n'));
+  assert.deepEqual(await redeemer.redeemExpiring(), [], 'the account is not read again at once');
+  assert.equal(calls.status, 1);
+  // Its own wait: the pool-dry walk still asks the account.
+  assert.equal(redeemer._stateFor(am.accounts[0]).cooldownUntil, 0);
+});
+
+test('the expiring pass spends on a 5-hour wall, which the pool-dry walk never does', async () => {
+  const session = { id: 'session', type: 'session', clears: ['five_hour'], ends_at: endsIn(30 * MIN) };
+  const status = () => grantBlock([session], { exhausted: ['five_hour'], next_grant_id: 'session' });
+  const { am, redeemer, calls } = harness({ config: { ...EXPIRING }, status });
+  holdsReset(am.accounts[0], 30 * MIN);
+  const dry = await redeemer.maybeRedeemForPool([am.accounts[0]]);
+  assert.equal(dry.redeemed, false);
+  assert.deepEqual(calls.claim, []);
+  const [r] = await redeemer.redeemExpiring();
+  assert.equal(r.redeemed, true);
+  assert.deepEqual(calls.grants, ['session']);
+});
+
+test('the expiring pass spends only a reset inside the window, though a cheaper one dated later would do', async () => {
+  const status = () => grantBlock([
+    { ...fableGrant, ends_at: endsIn(12 * DAY) },
+    { ...weeklyGrant, ends_at: endsIn(30 * MIN) },
+  ]);
+  const { am, redeemer, calls } = harness({ config: { ...EXPIRING }, status });
+  holdsReset(am.accounts[0], 30 * MIN);
+  await redeemer.redeemExpiring();
+  assert.deepEqual(calls.grants, ['weekly']);
+});
+
+test('the expiring pass leaves a reset that would not clear the whole wall', async () => {
+  const session = { id: 'session', type: 'session', clears: ['five_hour'], ends_at: endsIn(30 * MIN) };
+  const { am, redeemer, calls } = harness({ config: { ...EXPIRING }, status: () => grantBlock([session], { exhausted: ['five_hour', 'seven_day'], next_grant_id: 'session' }) });
+  holdsReset(am.accounts[0], 30 * MIN);
+  const [r] = await redeemer.redeemExpiring();
+  assert.equal(r.redeemed, false);
+  assert.match(r.reason, /no reset about to expire clears five_hour, seven_day/);
+  assert.deepEqual(calls.claim, []);
+});
+
+test('the expiring pass spends on every account that holds one, through the hold the first sets', async () => {
+  const { am, redeemer, calls } = harness({ accounts: [oauth('a'), oauth('b'), oauth('c')], config: { ...EXPIRING }, status: () => block({}, { ends_at: endsIn(30 * MIN) }) });
+  holdsReset(am.accounts[0], 30 * MIN);
+  holdsReset(am.accounts[2], 30 * MIN);
+  const results = await redeemer.redeemExpiring();
+  assert.deepEqual(calls.claim, ['a', 'c']);
+  assert.deepEqual(results.map(r => r.redeemed), [true, true]);
+  assert.ok(redeemer.fleetHoldUntil > Date.now(), 'the pool-dry walk holds off after them');
+});
+
+test('the expiring pass does not run beside a manual reset or an attempt in flight', async () => {
+  const { am, redeemer, calls } = harness({ config: { ...EXPIRING }, status: () => block({}, { ends_at: endsIn(30 * MIN) }) });
+  holdsReset(am.accounts[0], 30 * MIN);
+  redeemer.manualInFlight = true;
+  assert.deepEqual(await redeemer.redeemExpiring(), []);
+  redeemer.manualInFlight = false;
+  redeemer.inFlight = Promise.resolve({ redeemed: false, reason: 'test' });
+  assert.deepEqual(await redeemer.redeemExpiring(), []);
+  assert.equal(calls.status, 0);
+});
+
+test('a refusal that arrives during the expiring pass waits for it and makes its own attempt', async () => {
+  const { am, redeemer, calls } = harness({ accounts: [oauth('a'), oauth('b')], config: { ...EXPIRING }, status: () => block({}, { ends_at: endsIn(30 * MIN) }) });
+  holdsReset(am.accounts[0], 30 * MIN);
+  const pass = redeemer.redeemExpiring();
+  const refusal = redeemer.maybeRedeemForPool([am.accounts[1]]);
+  const [results, answer] = await Promise.all([pass, refusal]);
+  assert.deepEqual(results.map(r => r.redeemed), [true]);
+  assert.deepEqual(calls.claim, ['a'], 'the two never overlap, and the hold the pass set stops a second spend');
+  assert.equal(answer.redeemed, false);
+  assert.equal(answer.reason, 'holding off after a recent Claude reset attempt');
 });
