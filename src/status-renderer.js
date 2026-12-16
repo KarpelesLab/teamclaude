@@ -548,20 +548,8 @@ export function resetCreditLine(account, paint, now = Date.now()) {
 }
 
 /**
- * The auto-redeem policy's standing on this account: whether the automatic
- * policy may spend one of its reset credits, why not when it may not, and what
- * a credit spent now would buy (a Codex reset restarts the 7-day timer, so a
- * credit is worth the days left to the natural reset over seven).
- *
- * Drawn only where the payload carries the block — Codex rows from a server
- * that computes it — so an older server, or a Claude row, prints nothing.
- *
- * @param {Record<string, any>|null|undefined} account  a row of the status payload
- * @param {ReturnType<typeof colors>} paint
- */
-/**
  * The ChatGPT credits a Codex account holds, or null when it holds none or
- * nothing has said: `ChatGPT  2,500 credits, billed past plan limits — as of
+ * nothing has said: `ChatGPT  2,500 credits — billed past plan limits, as of
  * 3h ago`. They are money already paid, and what the extra-usage fallback
  * (accounts[].allowExtraUsage) bills once the plan's windows are spent, so the
  * line says whether the proxy is allowed to draw on them.
@@ -582,6 +570,18 @@ export function codexCreditsLine(account, paint, now = Date.now()) {
   return `${paint.dim('ChatGPT'.padEnd(8))} ${paint.cyan(held)}${paint.gray(` — ${notes.join(', ')}`)}`;
 }
 
+/**
+ * The auto-redeem policy's standing on this account: whether the automatic
+ * policy may spend one of its reset credits, why not when it may not, and what
+ * a credit spent now would buy (a Codex reset restarts the 7-day timer, so a
+ * credit is worth the days left to the natural reset over seven).
+ *
+ * Drawn only where the payload carries the block — Codex rows from a server
+ * that computes it — so an older server, or a Claude row, prints nothing.
+ *
+ * @param {Record<string, any>|null|undefined} account  a row of the status payload
+ * @param {ReturnType<typeof colors>} paint
+ */
 export function autoRedeemLine(account, paint) {
   const view = account?.autoRedeem;
   if (!view || typeof view !== 'object') return null;
