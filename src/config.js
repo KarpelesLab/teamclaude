@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { resolveUpstreamProxy, setUpstreamProxy } from './upstream-proxy.js';
 import { ensureAccountIds, accountIdsComplete } from './account-id.js';
 import { envVar, NAME, LEGACY_NAME } from './brand.js';
+import { decryptSecrets, encryptSecrets, freshKey, hasSealedSecrets, keyFor, KeyNotHeldError, rememberKey, secretsNeedRewrite, wantsSealed, withoutKeyCommand } from './config-secrets.js';
 
 export function getConfigPath() {
   const fromEnv = envVar('CONFIG');
@@ -198,9 +199,20 @@ export function createDefaultConfig() {
 export async function loadConfig({ applyProxy = true } = {}) {
   const path = getConfigPath();
   try {
-    return configFromFile(JSON.parse(await readFile(path, 'utf-8')), { applyProxy });
+    return await configFromFile(JSON.parse(await readFile(path, 'utf-8')), { applyProxy });
   } catch (err) {
     if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+/** The config file parsed as it stands on disk, or null when there is none.
+ * @param {string} path */
+async function readConfigFile(path) {
+  try {
+    return JSON.parse(await readFile(path, 'utf-8'));
+  } catch (err) {
+    if (/** @type {any} */ (err).code === 'ENOENT') return null;
     throw err;
   }
 }
@@ -208,7 +220,7 @@ export async function loadConfig({ applyProxy = true } = {}) {
 /** The config loadConfig hands out, made from the file's parsed contents.
  * @param {any} config
  * @param {{ applyProxy?: boolean }} [opts] */
-function configFromFile(config, { applyProxy = true } = {}) {
+async function configFromFile(config, { applyProxy = true } = {}) {
   // A file with no `accounts` key is what an empty or hand-trimmed config
   // looks like. Every reader treats the list as always present, and the first
   // one to trip was the save path — so the failure arrived while writing,
@@ -219,6 +231,7 @@ function configFromFile(config, { applyProxy = true } = {}) {
   // so a config written before the field existed — or edited by hand — is given
   // ids here, before anything can read one. The next save persists them.
   ensureAccountIds(config.accounts);
+  await decryptSecrets(config);
   if (applyProxy) applyUpstreamProxy(config);
   return config;
 }
@@ -291,6 +304,9 @@ export async function loadOrCreateConfig() {
 // past it degrades to today's behaviour (a possible lost update) plus one
 // warning line, rather than to a stuck server or CLI.
 const LOCK_STALE_MS = 10_000;
+// A file that changes form on every attempt is refused after this many; a
+// conversion in progress settles within one.
+const LOCKED_KEY_ATTEMPTS = 3;
 const LOCK_WAIT_MS = 2_000;
 const LOCK_POLL_MS = 25;
 
@@ -377,17 +393,28 @@ const lockQueues = new Map();
 /**
  * Run `fn` while holding the advisory lock for `configPath` (protocol above).
  * Same-process callers are queued; other processes are held off by the file.
- * The lock is released whether `fn` resolves or throws.
+ * The lock is released whether `fn` resolves or throws. `prepare` runs in the
+ * queue before the file lock is taken, for work too slow to hold the lock
+ * through, and what it returns is passed to `fn`. The key command cannot run
+ * inside `fn` (config-secrets.js): when the file came to need a key `prepare`
+ * did not fetch, the lock is let go and both run again, so `fn` may run more
+ * than once.
+ * @param {() => Promise<any>} [prepare]
  */
-export function withConfigLock(configPath, fn) {
+export function withConfigLock(configPath, fn, prepare = async () => undefined) {
   const lockPath = `${configPath}.lock`;
   const run = async () => {
-    await mkdir(dirname(lockPath), { recursive: true });
-    const held = await acquireConfigLock(lockPath);
-    try {
-      return await fn();
-    } finally {
-      if (held) await unlink(lockPath).catch(() => {});
+    for (let attempt = 1; ; attempt++) {
+      const prepared = await prepare();
+      await mkdir(dirname(lockPath), { recursive: true });
+      const held = await acquireConfigLock(lockPath);
+      try {
+        return await withoutKeyCommand(() => fn(prepared));
+      } catch (err) {
+        if (!(err instanceof KeyNotHeldError) || attempt >= LOCKED_KEY_ATTEMPTS) throw err;
+      } finally {
+        if (held) await unlink(lockPath).catch(() => {});
+      }
     }
   };
   const prev = lockQueues.get(lockPath) || Promise.resolve();
@@ -396,13 +423,57 @@ export function withConfigLock(configPath, fn) {
   return result;
 }
 
+/**
+ * The config file write: writeJsonAtomic, with every credential encrypted when
+ * `sealed` is true (config-secrets.js), under `key` when given. Left out,
+ * `sealed` follows the file being replaced, so only a converting load
+ * (loadConfigPersistingIds) changes the form on disk: a CLI that finds
+ * `encryption.enabled` on must not encrypt the file under a running server
+ * whose environment may not run the key command.
+ * @param {string} path
+ * @param {any} config
+ * @param {boolean} [sealed]
+ * @param {Buffer} [key]
+ */
+async function writeConfig(path, config, sealed, key) {
+  sealed ??= hasSealedSecrets(await readConfigFile(path));
+  await writeJsonAtomic(path, sealed ? await encryptSecrets(config, key) : config);
+}
+
+/**
+ * The key a locked config operation will need, got before the lock is taken:
+ * the command may take seconds, and a writer in another process that gives up
+ * waiting for the lock writes without it. For a conversion to encrypted form
+ * it is what the command prints now (freshKey), returned with the command it
+ * came from, which the locked read must still name.
+ * @param {string} path
+ * @param {boolean} convert
+ * @returns {Promise<{ key: Buffer, command: string }|undefined>}
+ */
+async function keyBeforeLock(path, convert) {
+  let raw;
+  try {
+    raw = JSON.parse(await readFile(path, 'utf-8'));
+  } catch {
+    return undefined; // no file, or one the locked read reports on
+  }
+  if (convert && wantsSealed(raw) && secretsNeedRewrite(raw)) {
+    const key = await freshKey(raw);
+    // A process holding no key yet decrypts with the only one there is.
+    rememberKey(raw, key, false);
+    return { key, command: JSON.stringify(raw.encryption.keyCommand) };
+  }
+  if (hasSealedSecrets(raw)) await keyFor(raw, 'the config holds encrypted values');
+  return undefined;
+}
+
 export async function saveConfig(config) {
   const path = getConfigPath();
   // Every row leaves with an id; see atomicConfigUpdate.
   ensureAccountIds(config.accounts);
   // The proxy apiKey and every account's tokens live here: see writeJsonAtomic
   // for why this is not a plain writeFile.
-  await withConfigLock(path, () => writeJsonAtomic(path, config));
+  await withConfigLock(path, () => writeConfig(path, config), () => keyBeforeLock(path, false));
 }
 
 /**
@@ -415,7 +486,13 @@ export async function saveConfig(config) {
 export function atomicConfigUpdate(updater) {
   const path = getConfigPath();
   return withConfigLock(path, async () => {
-    const config = await loadConfig() || createDefaultConfig();
+    // One read decides both the contents and the form they go back in, so a
+    // key this process does not hold stops it here, before the updater runs:
+    // withConfigLock then fetches the key and tries again, and the updater runs
+    // once.
+    const raw = await readConfigFile(path);
+    const sealed = hasSealedSecrets(raw);
+    const config = raw ? await configFromFile(raw) : createDefaultConfig();
     await updater(config);
     // A row the updater added (a login, an API key, an import) is written with
     // its id, minted here rather than by every reader. A row written without
@@ -423,9 +500,9 @@ export function atomicConfigUpdate(updater) {
     // writes by id, so the id it minted on reload matched no row on disk, and
     // the account's refreshed tokens were never saved (#564).
     ensureAccountIds(config.accounts);
-    await writeJsonAtomic(path, config);
+    await writeConfig(path, config, sealed);
     return config;
-  });
+  }, () => keyBeforeLock(path, false));
 }
 
 /**
@@ -436,35 +513,54 @@ export function atomicConfigUpdate(updater) {
  * account keeps its entry's id, and every token write pairs it with its row by
  * that id. A row the file holds without one (a hand edit, an older CLI) would
  * get a different id on each read, and the account built from it would find no
- * row to save to. Under the config lock, so no writer lands between the read
- * and the write; a file that already carries every id is not rewritten.
+ * row to save to. With `convertSecrets`, for the server's start and reload, it
+ * also writes back a file whose credentials are not in the form
+ * `encryption.enabled` asks for (config-secrets.js): the one place turning
+ * encryption on or off reaches the disk. Under the config lock, so no writer
+ * lands between the read and the write; a file that already carries every id,
+ * in the asked-for form, is not rewritten.
+ * @param {{ convertSecrets?: boolean }} [opts]
  */
-export function loadConfigPersistingIds() {
+export function loadConfigPersistingIds({ convertSecrets = false } = {}) {
   const path = getConfigPath();
-  return withConfigLock(path, async () => {
-    let raw;
-    try {
-      raw = JSON.parse(await readFile(path, 'utf-8'));
-    } catch (err) {
-      if (/** @type {any} */ (err).code === 'ENOENT') return null;
-      throw err;
+  return withConfigLock(path, async (/** @type {{ key: Buffer, command: string }|undefined} */ fresh) => {
+    const raw = await readConfigFile(path);
+    if (!raw) return null;
+    // Decided on the file as read: configFromFile mints ids and decrypts in place.
+    const convert = convertSecrets && secretsNeedRewrite(raw);
+    const write = convert || !accountIdsComplete(raw.accounts);
+    const sealed = convert ? wantsSealed(raw) : hasSealedSecrets(raw);
+    /** @type {Buffer|undefined} */
+    let key;
+    if (convert && sealed) {
+      // The file may have changed while this process waited for the lock; a
+      // key fetched for another command, or none, makes withConfigLock fetch
+      // the right one and try again.
+      if (fresh?.command !== JSON.stringify(raw.encryption?.keyCommand)) throw new KeyNotHeldError('a conversion to encrypted form needs the key its command prints now');
+      key = fresh.key;
     }
-    const config = await loadConfig();
-    if (config && !accountIdsComplete(raw?.accounts)) await writeJsonAtomic(path, config);
+    const config = await configFromFile(raw);
+    if (write) {
+      await writeConfig(path, config, sealed, key);
+      if (key) rememberKey(config, key);
+      if (convert) console.log(`[TeamClaude] Credentials in ${path} are now stored ${sealed ? 'encrypted' : 'in plaintext'}`);
+    }
     return config;
-  });
+  }, () => keyBeforeLock(path, convertSecrets));
 }
 
 /**
  * loadConfigPersistingIds for a reader that usually has nothing to write. The
  * file is read without the lock, and a read that carries every id is the copy
- * handed out; only one that lacks an id goes to loadConfigPersistingIds, which
- * reads again and writes the ids under the lock. Loading through
- * loadConfigPersistingIds alone would take the lock on every run, and a command
- * that writes nothing would wait out another writer's hold on it (the 2 s
- * budget, and its warning). null when there is no file.
+ * handed out; only one that lacks an id, or with `convertSecrets` holds a
+ * credential in the other form, goes to loadConfigPersistingIds, which reads
+ * again and writes under the lock. Loading through loadConfigPersistingIds
+ * alone would take the lock on every run, and a command that writes nothing
+ * would wait out another writer's hold on it (the 2 s budget, and its warning).
+ * null when there is no file.
+ * @param {{ convertSecrets?: boolean }} [opts]
  */
-export async function loadConfigEnsuringIds() {
+export async function loadConfigEnsuringIds({ convertSecrets = false } = {}) {
   let raw;
   try {
     raw = JSON.parse(await readFile(getConfigPath(), 'utf-8'));
@@ -472,6 +568,6 @@ export async function loadConfigEnsuringIds() {
     if (/** @type {any} */ (err).code === 'ENOENT') return null;
     throw err;
   }
-  if (accountIdsComplete(raw?.accounts)) return configFromFile(raw);
-  return loadConfigPersistingIds();
+  if (accountIdsComplete(raw?.accounts) && !(convertSecrets && secretsNeedRewrite(raw))) return configFromFile(raw);
+  return loadConfigPersistingIds({ convertSecrets });
 }

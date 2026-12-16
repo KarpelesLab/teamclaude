@@ -43,6 +43,7 @@
   "autoRedeemMinDaysToReset": 0,
   "autoRedeemMaxShare": 1,
   "autoRedeemMaxPerDay": 0,
+  "autoRedeemExpiringMinutes": 0,
   "expiryRouting": {
     "enabled": false,
     "tolerance": 1.5,
@@ -55,6 +56,10 @@
     "maxContextTokens": 150000,
     "cooldownMinutes": 60,
     "ask": false
+  },
+  "encryption": {
+    "enabled": false,
+    "keyCommand": ["/usr/bin/security", "find-generic-password", "-a", "teamclaude", "-s", "teamclaude-config-key", "-w"]
   },
   "accounts": [
     {

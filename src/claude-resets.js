@@ -1,7 +1,9 @@
 // Banked Claude usage-limit resets: read the grants, spend a chosen one by
 // hand, or spend one at the pool-dry refusal when the operator has armed
 // `autoRedeemResets` — the same switch, moment and per-account exemption as
-// the Codex reset credits.
+// the Codex reset credits. With `autoRedeemExpiringMinutes` set as well, a
+// timed pass spends a reset that is about to expire on an account it returns
+// to service (redeemExpiring).
 //
 // The Codex counterpart is codex-reset-credits.js. Anthropic's version differs
 // in ways that matter for a call that cannot be undone:
@@ -56,6 +58,34 @@ const DECLINED_COOLDOWN_MS = 30 * 60 * 1000;
 // After an account turned out to hold nothing usable.
 const NOTHING_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 export const CLAUDE_REDEEM_BUDGET_MS = 15_000;
+// Between two reads of one account by the pass over expiring resets, unless a
+// third of the window is shorter.
+const EXPIRING_RETRY_MS = 10 * 60 * 1000;
+
+/**
+ * `autoRedeemExpiringMinutes` as a window in ms: how long before a banked
+ * reset's expiry the timed pass may spend it. Anything but a number above 0 is
+ * off (0), which is the default.
+ *
+ * @param {Record<string, any>|null|undefined} config
+ */
+export function expiringWindowMs(config) {
+  const raw = config?.autoRedeemExpiringMinutes;
+  const minutes = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 0;
+}
+
+/**
+ * The log line for an `autoRedeemExpiringMinutes` that reads as off though it
+ * was set to something, or null. An absent key, null and 0 say nothing.
+ *
+ * @param {Record<string, any>|null|undefined} config
+ */
+export function expiringWindowWarning(config) {
+  const raw = config?.autoRedeemExpiringMinutes;
+  if (raw == null || raw === 0 || raw === '0' || expiringWindowMs(config)) return null;
+  return `[TeamClaude] autoRedeemExpiringMinutes is ${safeLine(JSON.stringify(raw) ?? String(raw), 40)}, which is not a number of minutes above 0, so no expiring Claude reset is redeemed`;
+}
 const BUDGET_LAPSED = Symbol('redeem budget lapsed');
 
 // The upstream limit behind each quota reading, in the names a grant's `clears`
@@ -273,7 +303,10 @@ export class ClaudeResetRedeemer {
     this.timeoutMs = timeoutMs;
     // `declined` holds the passes that depend on the refused request's model,
     // by _modelKey: when the account may be asked again for such a request.
-    /** @type {WeakMap<object, { cooldownUntil: number, declined: Map<string, number>, requestIds: Map<string, string> }>} */
+    // `expiringUntil` is when the pass over expiring resets may read the
+    // account again; it is that pass's own, so neither path's cooldown hides
+    // an account from the other.
+    /** @type {WeakMap<object, { cooldownUntil: number, declined: Map<string, number>, requestIds: Map<string, string>, expiringUntil: number }>} */
     this.state = new WeakMap();
     /** @type {Promise<ClaudeRedeemResult>|null} */
     this.inFlight = null;
@@ -345,7 +378,7 @@ export class ClaudeResetRedeemer {
   /** @param {object} account */
   _stateFor(account) {
     let s = this.state.get(account);
-    if (!s) { s = { cooldownUntil: 0, declined: new Map(), requestIds: new Map() }; this.state.set(account, s); }
+    if (!s) { s = { cooldownUntil: 0, declined: new Map(), requestIds: new Map(), expiringUntil: 0 }; this.state.set(account, s); }
     return s;
   }
 
@@ -653,6 +686,119 @@ export class ClaudeResetRedeemer {
   }
 
   /**
+   * The timed entry point (#840): spend a banked reset that expires within
+   * `autoRedeemExpiringMinutes` on the account that holds it, where that
+   * returns the account to service. The pool-dry walk never reaches such a
+   * reset while other accounts still serve, and it is lost at its expiry.
+   *
+   * Armed only with the fleet switch on as well. It starts from the readings
+   * the proxy already holds (the soonest expiry the last usage read reported,
+   * and a reading at its threshold or a stored rejection), so an account with
+   * nothing about to expire, or with room left, costs no upstream call. Each
+   * account that passes is read afresh and judged on that reading.
+   *
+   * It does not wait out the fleet hold: that keeps one dry pool from costing
+   * two resets, and a reset about to expire is lost whether or not a sibling
+   * was just spent. Attempts still never overlap: a pool-dry refusal that
+   * arrives meanwhile waits for the pass and then makes its own attempt.
+   *
+   * @returns {Promise<ClaudeRedeemResult[]>} one per account that was read
+   */
+  async redeemExpiring() {
+    const windowMs = expiringWindowMs(this.config);
+    if (this.config?.autoRedeemResets !== true || !windowMs) return [];
+    if (this.manualInFlight || this.inFlight) return [];
+    const pass = this._expiringPass(windowMs)
+      .catch((/** @type {any} */ err) => {
+        this.log(`[TeamClaude] The pass over expiring Claude resets failed (${safeLine(err?.message || String(err), 120)})`);
+        return /** @type {ClaudeRedeemResult[]} */ ([]);
+      })
+      .finally(() => { this.inFlight = null; });
+    // What a refusal that joins reads: an answer about no account, under no
+    // model key, so it goes on to its own attempt (see maybeRedeemForPool).
+    this.inFlight = pass.then(() => ({ redeemed: false, reason: 'a pass over expiring resets ran' }));
+    return pass;
+  }
+
+  /** @param {number} windowMs */
+  async _expiringPass(windowMs) {
+    /** @type {ClaudeRedeemResult[]} */
+    const results = [];
+    const deadline = this.now() + this.timeoutMs;
+    for (const account of [...(this.am.accounts || [])]) {
+      if (this.now() >= deadline) break;
+      if (!this._expiringCandidate(account, windowMs)) continue;
+      results.push(await this._redeemExpiring(account, deadline, windowMs));
+    }
+    return results;
+  }
+
+  /**
+   * Whether the held readings say this account may have a reset to spend
+   * before it expires. No upstream call is made for one that fails here.
+   *
+   * @param {Record<string, any>} account
+   * @param {number} windowMs
+   */
+  _expiringCandidate(account, windowMs) {
+    const now = this.now();
+    if (!this._isClaude(account) || !account.orgUuid || account.disabled || account.cordoned
+      || account.autoRedeemReset === false || account.longLived === true) return false;
+    if (now < this._stateFor(account).expiringUntil) return false;
+    const q = account.quota || {};
+    const held = q.resetCredits;
+    if (!held || !(held.available > 0)) return false;
+    const soon = (/** @type {unknown} */ at) => typeof at === 'number' && at > now && at - now <= windowMs;
+    if (!soon(held.expiresAt) && !soon(held.fableExpiresAt)) return false;
+    if (q.unifiedStatus === 'rejected') return true;
+    return Object.keys(LIMIT_FOR_BUCKET).some(bucket => typeof q[bucket] === 'number' && q[bucket] >= (this.am.thresholdFor?.(bucket, account) ?? 1));
+  }
+
+  /**
+   * Read one account afresh and spend a reset about to expire, if one clears
+   * every limit the account is at: those upstream reports, and those behind
+   * the weekly readings the proxy parks it on. Unlike the pool-dry walk this
+   * spends on a 5-hour wall too, since the grant is lost otherwise, and it
+   * leaves the walk's cooldowns alone.
+   *
+   * @param {Record<string, any>} account
+   * @param {number} deadline
+   * @param {number} windowMs
+   * @returns {Promise<ClaudeRedeemResult>}
+   */
+  async _redeemExpiring(account, deadline, windowMs) {
+    const name = safeLine(account.name, 64);
+    const now = this.now();
+    this._stateFor(account).expiringUntil = now + Math.max(60_000, Math.min(EXPIRING_RETRY_MS, windowMs / 3));
+    const pass = (/** @type {string} */ reason) => {
+      this.log(`[TeamClaude] Account "${name}": expiring banked reset not redeemed: ${safeLine(reason, 160)}`);
+      return { redeemed: false, account: name, reason };
+    };
+    const refused = await this._freshToken(account, deadline);
+    if (refused) return pass(refused);
+    const read = await this.readStatus(account, { timeoutMs: Math.max(1, deadline - this.now()) });
+    if (read?.error) return pass(`could not read reset status (${read.error})`);
+    if (read.usage && !read.usage.error) this.am.applyUsageData?.(account.index, read.usage);
+    /** @type {ResetStatus|null} */
+    const status = read.reset;
+    if (!status || !status.eligible) return pass(`not eligible for resets${status?.ineligibleReason ? ` (${status.ineligibleReason})` : ''}`);
+    const expiring = status.grants.filter((/** @type {ResetGrant} */ g) => usableGrant(g, now) && g.endsAt != null && g.endsAt - now <= windowMs);
+    if (!expiring.length) return pass('it holds no usable reset about to expire');
+    const atLimit = status.atLimit && status.exhausted.length > 0;
+    const parked = this._parkedLimits(account, null);
+    const exhausted = [...new Set([...(parked?.limits ?? []), ...(atLimit ? status.exhausted : [])])];
+    if (!exhausted.length) return pass('not at a usage limit, nor held out of rotation by its weekly switch threshold');
+    // Short of any upstream limit, a grant that says it needs one reached
+    // would answer `not_limited`.
+    const grants = atLimit ? expiring : expiring.filter((/** @type {ResetGrant} */ g) => g.useRequiresLimit !== true);
+    const grant = chooseAutoGrant({ ...status, grants, exhausted }, now);
+    if (!grant) return pass(`no reset about to expire clears ${exhausted.join(', ')}`);
+    if (status.cooldownUntil != null && status.cooldownUntil > now) return pass('upstream reports a reset cooldown');
+    if (!this.am.accounts?.includes(account)) return pass('account is no longer listed');
+    return this.redeemGrant(account, grant.id, { deadline, kind: claudeGrantKind(grant), expiresAt: grant.endsAt });
+  }
+
+  /**
    * Shared claim execution. Manual callers validate fresh details, or recent
    * cached details if the fresh Claude read failed, in reset-actions first;
    * auto callers keep all policy checks in _redeem.
@@ -660,10 +806,12 @@ export class ClaudeResetRedeemer {
    *
    * @param {Record<string, any>} account
    * @param {string} grantId
-   * @param {{ manual?: boolean, deadline?: number, kind?: ReturnType<typeof claudeGrantKind> }} [opts]
+   * `expiresAt` is set by the pass over expiring resets, and names why.
+   *
+   * @param {{ manual?: boolean, deadline?: number, kind?: ReturnType<typeof claudeGrantKind>, expiresAt?: number|null }} [opts]
    * @returns {Promise<ClaudeRedeemResult>}
    */
-  async redeemGrant(account, grantId, { manual = false, deadline = this.now() + this.timeoutMs, kind } = {}) {
+  async redeemGrant(account, grantId, { manual = false, deadline = this.now() + this.timeoutMs, kind, expiresAt = null } = {}) {
     if (manual && this.inFlight) return { redeemed: false, reason: 'an automatic reset is in progress' };
     const name = safeLine(account.name, 64);
     const state = this._stateFor(account);
@@ -671,9 +819,10 @@ export class ClaudeResetRedeemer {
     const requestId = state.requestIds.get(grantId) || randomUUID();
     state.requestIds.set(grantId, requestId);
     const action = manual ? 'Manual Claude reset' : 'Claude reset';
+    const why = expiresAt != null ? `it expires in ${Math.max(1, Math.round((expiresAt - now) / 60_000))} min` : 'no Claude account can serve the request';
     this.log(manual
       ? `[TeamClaude] Manually redeeming a banked Claude reset on "${name}"`
-      : `[TeamClaude] Redeeming a banked Claude ${kind === 'fable' ? 'Fable' : kind ?? 'usage-limit'} reset on "${name}" — no Claude account can serve the request`);
+      : `[TeamClaude] Redeeming a banked Claude ${kind === 'fable' ? 'Fable' : kind ?? 'usage-limit'} reset on "${name}" — ${why}`);
     let r;
     try {
       r = await this.claimFn(account, { grantId, requestId }, { timeoutMs: Math.max(1, deadline - this.now()) });
@@ -697,7 +846,7 @@ export class ClaudeResetRedeemer {
       try { await this._reapply(account, deadline); } catch {
         this.log(`[TeamClaude] Could not re-read Claude quota for "${name}" after the reset — it will be re-learned from traffic`);
       }
-      return { redeemed: true, account: name, reason: manual ? 'manual redeem' : 'no Claude account could serve the request', result: r.result, resetsLeft: r.resetsLeft, cleared: r.cleared };
+      return { redeemed: true, account: name, reason: manual ? 'manual redeem' : expiresAt != null ? 'the reset was about to expire' : 'no Claude account could serve the request', result: r.result, resetsLeft: r.resetsLeft, cleared: r.cleared };
     }
     state.cooldownUntil = r?.result === 'cooldown' && r.cooldownUntil ? r.cooldownUntil : now + DECLINED_COOLDOWN_MS;
     this.log(`[TeamClaude] ${action} on "${name}" declined upstream (${r?.result || 'no result'}${r?.reason ? `: ${r.reason}` : ''}); nothing was spent`);

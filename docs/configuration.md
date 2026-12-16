@@ -12,6 +12,54 @@ At the 500-value cap that means a file of a few MiB when every value is genuinel
 
 While the config is being rewritten — by the server rotating a refresh token, by a CLI command that saves, or by any other client — the writer holds `teamclaude.json.lock` next to it: a file containing `{"pid":<pid>,"at":<ms epoch>}`. It is an advisory lock so that separate writers wait for one another instead of overwriting each other's edit (a lost write here was typically a freshly rotated refresh token, which cost a re-login). It exists for milliseconds; a lock older than 10 s or whose pid is gone is treated as stale and removed by the next writer (one waiter at a time, under a short-lived `teamclaude.json.lock.steal` file, so a slower waiter does not remove the fresh lock a faster one just took; this narrows the race rather than closing it, and holds only among writers that honour that file), and a writer that cannot get it within 2 s (`TEAMCLAUDE_CONFIG_LOCK_WAIT_MS`) proceeds anyway, with one warning in the log, rather than hang. It is safe to delete by hand if one is left behind.
 
+## Encrypting credentials
+
+With `encryption.enabled` set to `true`, the credentials in the config are stored encrypted as `enc:v1:…` (AES-256-GCM): `accounts[].accessToken`, `accounts[].refreshToken`, `accounts[].apiKey`, `accounts[].credit.adminKey`, `proxy.apiKey`, `proxy.clientKeys[].key`, `sx.apiKey`, `localAI.hfToken`, and `upstreamProxy` and `accounts[].routing` when the URL carries a `user:password@`. Every other field stays readable. The key is not in the file: `encryption.keyCommand` is the command that prints it, 32 bytes in base64.
+
+`keyCommand` is an argv array, not a shell line. Its first element must be an absolute path, and it runs without a shell, so `PATH`, `~`, quoting and redirection play no part; a command that needs one of those asks for a shell itself (`["/bin/sh", "-c", "…"]`). Each TeamClaude process runs it the first time it reads or writes an encrypted value and keeps the key until it exits. That includes every `teamclaude run`, every refresh of the status line, the Stop hook and `teamclaude status --json`, so the command has to be quick and must not ask anything: a Touch ID or PIN prompt would come up for each of them. Before TeamClaude renews a token outside the server, as `teamclaude accounts` does for a token about to expire and `teamclaude import` for an expired login, it runs the command whenever `enabled` is `true`: a renewal retires the old token, and the new one has to be saved. A command that fails, runs past 60 seconds or prints anything else is an error, with its stderr in the message; a failure is not kept, so the next attempt asks again. A conversion to encrypted form runs it twice and refuses one that prints a different key each time, such as `openssl rand` pasted in place of the command that reads the key back: a file encrypted under it could never be read again.
+
+This protects a copy of the file that leaves the machine (a backup, a dotfiles repository, a paste into an issue) when the key is held by something that stays behind. It does not protect against a program running as you on the same machine: that program can run the same command, or send its requests through the running proxy. Two files next to the config stay in plaintext: `teamclaude.callback.json`, the callback.net session that [account sync](accounts.md#syncing-accounts-across-machines-callbacknet) signs in with, and `teamclaude-leaf.key`, the private key of the MITM certificate.
+
+```json
+"encryption": {
+  "enabled": true,
+  "keyCommand": ["/usr/bin/security", "find-generic-password", "-a", "teamclaude", "-s", "teamclaude-config-key", "-w"]
+}
+```
+
+Only the server changes the form of the file, when it starts and on a config reload, and it logs a line when it does; every other write keeps the form the file already has. A CLI command therefore never encrypts the file under a running server whose environment cannot run the command. To turn encryption on, add the section, then restart the server or reload its config: a key command that fails stops the start, or fails the reload and leaves the file as it was. To go back to plaintext, set `enabled` to `false`, keep `keyCommand`, and restart or reload; the section can then be removed. Do that before moving the config to another machine, and before installing an older TeamClaude, which would take the `enc:v1:` values for the credentials themselves. To change the key, go back to plaintext, replace the key, then set `enabled` back to `true` and restart or reload: a conversion always asks the command afresh. A lost key (a new machine, a cleared TPM) cannot be recovered; sign the accounts in again and set new proxy and client keys.
+
+Some ways to hold the key. Each makes a fresh one with `openssl rand -base64 32`; replace `/Users/you` or `/home/you` with your home directory.
+
+**macOS, login keychain.** Nothing to install. A copy of the key goes into every backup of the keychain file, encrypted with the login password.
+
+```sh
+security add-generic-password -a teamclaude -s teamclaude-config-key -w "$(openssl rand -base64 32)"
+# "keyCommand": ["/usr/bin/security", "find-generic-password", "-a", "teamclaude", "-s", "teamclaude-config-key", "-w"]
+```
+
+**macOS, Secure Enclave.** The key cannot be copied off the machine. With [age-plugin-se](https://github.com/remko/age-plugin-se) (`brew install age age-plugin-se`), `keygen` prints a recipient `age1se1…` to encrypt the key to. `--access-control=none` because the key is read with nobody at the keyboard. `age` finds its plugin through `PATH`, hence `env`; both binaries live under `/opt/homebrew`, which your user can write to.
+
+```sh
+age-plugin-se keygen --access-control=none -o ~/.config/teamclaude-key.se
+openssl rand -base64 32 | age -r age1se1… -o ~/.config/teamclaude-key.age
+# "keyCommand": ["/usr/bin/env", "PATH=/opt/homebrew/bin:/usr/bin:/bin", "/opt/homebrew/bin/age", "--decrypt", "-i", "/Users/you/.config/teamclaude-key.se", "/Users/you/.config/teamclaude-key.age"]
+```
+
+**Linux, TPM2 through systemd.** Needs systemd 256 or later: Debian 13 has 257 and Ubuntu 26.04 has 259, while Ubuntu 24.04 and Debian 12 are older. The key is bound to the TPM, the machine's host key and your user. Run as a regular user, `systemd-creds` hands the work to a system service and does not pass `--with-key` or the `--tpm2-*` options on to it, so no PCR policy can be added this way.
+
+```sh
+openssl rand -base64 32 | systemd-creds --user encrypt --name=teamclaude-key - ~/.config/teamclaude-key.cred
+# "keyCommand": ["/usr/bin/systemd-creds", "--user", "decrypt", "--name=teamclaude-key", "/home/you/.config/teamclaude-key.cred", "-"]
+```
+
+**Linux, TPM2 through clevis.** For an older systemd; install `clevis-tpm2`. The user that runs TeamClaude needs read and write access to `/dev/tpmrm0`, which on Debian and Ubuntu means membership in the `tss` group. `clevis decrypt` reads standard input, hence the shell.
+
+```sh
+openssl rand -base64 32 | clevis encrypt tpm2 '{}' > ~/.config/teamclaude-key.jwe
+# "keyCommand": ["/bin/sh", "-c", "exec /usr/bin/clevis decrypt < /home/you/.config/teamclaude-key.jwe"]
+```
+
 ## Format
 
 ```json
@@ -100,11 +148,14 @@ While the config is being rewritten — by the server rotating a refresh token, 
 | `autoRedeemMinDaysToReset` | With `autoRedeemResets` on, never auto-redeem a Codex account whose natural weekly reset is closer than this many days. A Codex reset credit restarts the 7-day timer when it is redeemed, so a credit spent T days before the natural reset buys T/7 of a week. An account whose reset time is unknown is skipped too. A positive number of days; **`0` by default** (off), and any other value is off, and is named in the log at start and at each reload. A value of 7 or more cannot be met on a 7-day weekly window, since an account that has used one up is always less than 7 days from its reset, so it stops every automatic redemption on such a window; the usage parser also reads a window of up to 7.7 days as weekly, and on one of those a value from 7 to 7.5 can pass. It is kept as written and logged the same way. Applied live on reload. Codex only. See [the spending strategy](accounts.md#the-spending-strategy) |
 | `autoRedeemMaxShare` | With `autoRedeemResets` on, auto-redeem at most this share (rounded up; `0.5` of three allows two) of the armed Codex accounts whose natural weekly resets fall on the same UTC calendar day (disabled and cordoned ones, and ones waiting for a sign-in, are not counted), most-exhausted first, so the rest keep their place in the week. A fraction strictly between 0 and 1; **`1` by default** (off), and any other value is off, and is named in the log at start and at each reload. Applied live on reload. Codex only. See [the spending strategy](accounts.md#the-spending-strategy) |
 | `autoRedeemMaxPerDay` | With `autoRedeemResets` on, at most this many automatic Codex redemptions per rolling 24 hours, across all Codex accounts. A redemption made by hand from the TUI is not counted and not stopped. The six-hour hold after each redemption this cap counts already keeps those to 4 in any 24 hours, so a value of 4 or more never stops one. A consume whose answer was lost arms only a 30-minute hold and is not counted until a retry reads its answer, so it does not use up any of this cap. A whole number; **`0` by default** (off), and any other value is off, and is named in the log at start and at each reload. Applied live on reload. Codex only. See [the spending strategy](accounts.md#the-spending-strategy) |
+| `autoRedeemExpiringMinutes` | With `autoRedeemResets` on, also spend a [banked Claude reset](accounts.md#a-reset-about-to-expire) that expires within this many minutes, on the account that holds it, when that account is at a limit the reset clears. Without it a reset is spent only when no account can serve a request, so one held by an account that is out while the others still serve is lost at its expiry. Checked once a minute against the readings the proxy holds, so the [quota probe](quota.md#quota-probe) keeps it accurate; an account that is not at a limit when its reset expires still loses it, since upstream spends a reset only on a limited account. A number of minutes above 0; **`0` by default** (off), and any other value is off, and is named in the log at start and at each reload. Applied live on reload. Claude only: a Codex credit close to its expiry is covered by [the spending strategy](accounts.md#the-spending-strategy) |
 | `upstreamProxy` | Outbound HTTP proxy for **everything TeamClaude sends to Anthropic** — request forwarding, OAuth login, token refresh, profile and usage. `"http://user:pass@host:3128"`, or just `"host:3128"`. `false` disables it *and* ignores the environment. Unset = use `HTTPS_PROXY`/`ALL_PROXY` if present. A value addressing TeamClaude's own listener is ignored (it would proxy the server through itself). TUI settings screen: **Upstream proxy**. See [Upstream proxy](proxy-modes.md#upstream-proxy) |
 | `noProxy` | Comma-separated hosts that bypass `upstreamProxy` (suffix match, `*` = all). Defaults to `NO_PROXY` from the environment |
 | `mitm.http1Only` | Offer only HTTP/1.1 on the intercepted MITM connection (default `false`). Needed for **Remote Control from the Claude Code Desktop app**: a WebSocket over HTTP/2 requires RFC 8441 extended CONNECT, which is not relayed, so a client negotiating h2 has its handshake dropped with no error — the session syncs one way and messages from the phone are never delivered ([#164](https://github.com/KarpelesLab/teamclaude/issues/164)). Costs client→proxy multiplexing on a loopback hop; upstream is already pooled HTTP/1.1 |
 | `sx.apiKey` | [sx.org](https://sx.org) API key. When set, TeamClaude auto-provisions a residential proxy (egress-IP 429 workaround). Absent/empty = off — see [sx.org proxy mode](proxy-modes.md#sxorg-proxy-mode). New to sx.org? Signing up via <https://sx.org/c/ufVrLW> supports TeamClaude development |
 | `sx.mode` | `always` (route all upstream traffic), `429` (direct, fail over to the proxy after a 429), or `off` (keep the key but don't use it). Defaults to `always` when a key is set |
+| `encryption.enabled` | `true` stores the config's credentials encrypted under the key `encryption.keyCommand` prints; `false`, the default, stores them in plaintext and decrypts any that are encrypted. Only a literal `true` turns it on. The server applies it when it starts and on a config reload; other writes keep the form the file has. See [Encrypting credentials](#encrypting-credentials) |
+| `encryption.keyCommand` | The command that prints the encryption key, 32 bytes in base64: an argv array whose first element is an absolute path, run without a shell. Run once per process when a value has to be encrypted or decrypted, twice for each conversion to encrypted form, and given 60 seconds. Needed to read an encrypted config whether or not `encryption.enabled` is on |
 | `accounts[].accountUuid` | Anthropic account (person) id; set automatically from the OAuth profile |
 | `accounts[].orgUuid` / `orgName` | Organization the account is scoped to — lets one email hold multiple org accounts |
 | `accounts[].refreshTokenExpiresAt` | When the account's refresh token lapses and a new login is due, in epoch milliseconds. **Written by the proxy, not meant to be hand-edited**: present when the provider's token response or the imported credential file stated the date, or, for a Claude `teamclaude login` that stated none, set to 30 days from the sign-in; kept at the earlier value across refreshes, and replaced or removed by a new login. See [knowing ahead of time](accounts.md#why-an-account-is-in-error) |
