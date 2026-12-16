@@ -475,7 +475,7 @@ test('selection walks the Anthropic pane, then the Codex pane, and stores manage
   assert.deepEqual(tui._displayOrder(), [1, 3, 0, 2]);
   tui.render = () => {};
   tui.mode = 'select';
-  tui.selAction = 'toggle';
+  tui.selAction = 'manage';
   tui.selIdx = 1;
   const seen = [tui.selIdx];
   for (let i = 0; i < 3; i++) { tui._keySelect('down'); seen.push(tui.selIdx); }

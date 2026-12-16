@@ -1,9 +1,9 @@
 import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
 import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
-import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
+import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider, canBillPastPlan } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
-import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit } from './codex-quota.js';
+import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit, parseCodexCredits, codexCreditsSpendable } from './codex-quota.js';
 import { sameIdentity, sameOrg, distinctAccounts } from './identity.js';
 import { weeklyBucketForModel, familyLabel, modelGlobMatches, modelFamily, gatingUtilization, resolveMaxUsage, spendCapReached, resolveSwitchThreshold, sanitizeSwitchThreshold, WEEKLY_BUCKET_KEYS } from './model.js';
 import { SessionTracker } from './session-tracker.js';
@@ -164,6 +164,10 @@ const MAX_CODEX_MODEL_LIMITS = 32;
 const MODEL_DENIAL_COOLDOWNS_SECONDS = [5 * 60, 15 * 60, 60 * 60];
 // Also keyed by the model the client asked for.
 const MAX_MODEL_DENIALS = 32;
+// How long a Codex account's "no ChatGPT credits" reading keeps it out of the
+// paid fallback before a request may ask upstream again (see _paidUsageOff).
+const CODEX_NO_CREDITS_RECHECK_MS = 60 * 60_000;
+
 // How long an account sits out a model family its plan wants usage credits for
 // (see markFamilyRefused). A plan that does not include the family will not
 // start to soon, so it is asked again once a day. A spent included allowance
@@ -242,6 +246,10 @@ const PERSISTED_QUOTA_FIELDS = [
   // until something next reads the usage endpoint — and the row that says so is the
   // only place an operator sees one at all.
   'resetCredits',
+  // A Codex account's ChatGPT credit balance, `{ hasCredits, unlimited,
+  // balance, seenAt }`. Persisted for the reason above: it is what says
+  // whether the paid fallback has anything to bill on that account.
+  'codexCredits',
   // Until when a Claude reset attempt holds the whole Claude pool
   // (claude-resets.js): a bare timestamp, saved on every Claude account so a
   // restart minutes after a claim that may have landed does not spend a
@@ -314,6 +322,12 @@ function restoredQuotaValue(field, value) {
   return restore ? restore(value) : value;
 }
 
+// Per account, the windows whose saved reading restored as absent. Each was
+// running when saved, so its reset ends it as a held reading's would; a reset
+// saved with no reading at all is left alone (see _clearExpiredQuotas).
+/** @type {WeakMap<object, Set<string>>} */
+const unreadableWindows = new WeakMap();
+
 /**
  * Returns the saved scopedWeekly map under the rules above. A bucket that is not
  * an object is dropped, since _scopedWeekly returns a truthy one as a family
@@ -373,6 +387,7 @@ const underOne = v => v != null && v < 1;
  * @typedef {object} CodexLearnedQuota
  * @property {string} [planType]  the Codex subscription tier
  * @property {{available: number, applicable: number|null, seenAt: number, expiresAt?: number|null, fable?: number, fableExpiresAt?: number|null}} [resetCredits]  free rate-limit reset credits (Codex) or banked usage-limit resets (Claude) held, when that was last seen, and when the soonest one lapses where the provider says (for Claude, the general and the Fable resets each dated apart)
+ * @property {{hasCredits: boolean, unlimited: boolean, balance: number|null, seenAt: number}} [codexCredits]  the ChatGPT credits a Codex account holds, billed past its plan limits, and when that was last seen
  * @property {Record<string, {name: string, utilization: number, resetAt: number|null, seenAt: number}>} [codexModelBuckets]  model-scoped weekly buckets, keyed by slug
  * @property {Record<string, string>} [codexModelLimits]  which limit each model was last metered on, from `x-codex-active-limit`: a `codexModelBuckets` slug, or the name upstream gives the account-wide limit
  */
@@ -688,20 +703,20 @@ export function stormRampSettings(raw) {
 
 /**
  * Whether a config entry opts its account into the extra-usage fallback: a
- * literal `true`, on an account the fallback can actually bill — an Anthropic
- * OAuth login, drawn by the same line ensureTokenFresh draws before it touches
- * a credential. "Extra usage" is a feature of Anthropic's subscription plans:
- * an API key has no plan limit to serve past, a third-party backend
- * (`upstream`) is metered by someone else, and a Codex login belongs to
- * another provider's plan. On any of those the flag could only run the
- * account into the 429 it was set to avoid, so it is ignored — makeAccount
- * says so once, since an operator who set it expects something to happen.
+ * literal `true`, on an account the fallback can actually bill: a subscription
+ * login, Anthropic's or Codex's. Past its plan limits an Anthropic
+ * subscription bills "extra usage" and a ChatGPT one draws on its credit
+ * balance; an API key has no plan limit to serve past, and a third-party
+ * backend (`upstream`) is metered by someone else. On either of those the
+ * flag could only run the account into the 429 it was set to avoid, so it is
+ * ignored — makeAccount says so once, since an operator who set it expects
+ * something to happen.
  * Shared with sync-accounts.js so a reload reads the flag as startup did.
  *
  * @param {Record<string, any>} acct
  */
 export function accountAllowsExtraUsage(acct) {
-  return acct.allowExtraUsage === true && acct.type === 'oauth' && !acct.upstream && providerOf(acct) === DEFAULT_PROVIDER;
+  return acct.allowExtraUsage === true && canBillPastPlan(acct);
 }
 
 /**
@@ -794,10 +809,10 @@ function makeAccount(acct, index, listener = null) {
   // operator meant to spend, so silently doing nothing would be the one wrong
   // answer.
   if (acct.allowExtraUsage === true && !accountAllowsExtraUsage(acct)) {
-    console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": allowExtraUsage is ignored — only an Anthropic OAuth account can serve on extra usage`);
+    console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": allowExtraUsage is ignored — only an Anthropic or Codex OAuth account can serve on extra usage`);
   }
   if (acct.preferExtraUsage === true && !accountAllowsExtraUsage(acct)) {
-    console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": preferExtraUsage is ignored: set allowExtraUsage: true on an Anthropic OAuth account`);
+    console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": preferExtraUsage is ignored: set allowExtraUsage: true on an Anthropic or Codex OAuth account`);
   }
   return {
     index,
@@ -850,10 +865,11 @@ function makeAccount(acct, index, listener = null) {
     // PREFERENCE like the fleet setting, not the hard cap maxUsage is. See
     // thresholdFor() for the resolution order.
     switchThreshold: accountSwitchThreshold(acct),
-    // Opt-in: this account has Anthropic "extra usage" (paid overage) turned on
-    // upstream, and the operator allows the proxy to lean on it once every
-    // account is past its quota. Strictly `true`, so a stray truthy value in a
-    // hand-edited config cannot start billing, and Anthropic OAuth logins only
+    // Opt-in: this account can be billed past its plan limits upstream
+    // (Anthropic "extra usage", or a ChatGPT credit balance on a Codex login),
+    // and the operator allows the proxy to lean on that once every account is
+    // past its quota. Strictly `true`, so a stray truthy value in a
+    // hand-edited config cannot start billing, and subscription logins only
     // (see accountAllowsExtraUsage). See _pickFallback.
     allowExtraUsage: accountAllowsExtraUsage(acct),
     preferExtraUsage: accountAllowsExtraUsage(acct) && acct.preferExtraUsage === true,
@@ -4445,8 +4461,9 @@ export class AccountManager {
    * counts as unable to serve, so the tiers are chosen among the rest. Route
    * ownership is checked separately because unavailableReason reaches it only
    * after `quota`. A paid candidate whose usage probe has positively said
-   * overage is off (`spend.enabled === false`) is skipped — it would only 429;
-   * unknown spend is left for upstream to decide.
+   * overage is off (`spend.enabled === false`, or a Codex account whose credits
+   * reading says it holds none) is skipped — it would only 429; unknown spend
+   * is left for upstream to decide.
    *
    * Within a tier, the same order the probe uses: priority, then the least
    * utilized — the most free quota left, or the least deep into overage and
@@ -4559,8 +4576,31 @@ export class AccountManager {
     // can read as `quota` here; the verdict itself decides the tier, because
     // upstream has said the next request 429s whatever the counters say.
     if (this._maxUtilization(account, model) < 1 && account.quota.unifiedStatus !== 'rejected') return 'free';
-    if (!account.allowExtraUsage || account.quota.spend?.enabled === false) return null;
+    if (!account.allowExtraUsage || this._paidUsageOff(account)) return null;
     return 'paid';
+  }
+
+  /**
+   * Whether upstream has positively said this account cannot be billed past
+   * its plan limits: extra usage off on an Anthropic subscription, or no
+   * ChatGPT credits on a Codex one. Such an account would only 429. Unknown is
+   * not "off": with no reading the request is left for upstream to decide.
+   *
+   * A Codex "none" binds only while it is recent. Nothing refreshes it on a
+   * spent account that serves no request (the usage probe is off by default),
+   * so held for good it would keep out an account whose owner has since
+   * bought credits, until the window reset. Past CODEX_NO_CREDITS_RECHECK_MS
+   * it reads as unknown: one request asks upstream, and its answer, a refusal
+   * included, carries a new reading.
+   * @param {Record<string, any>} account
+   * @returns {boolean} */
+  _paidUsageOff(account) {
+    if (providerOf(account) === 'codex') {
+      const credits = /** @type {CodexLearnedQuota} */ (account.quota).codexCredits;
+      return !!credits && !codexCreditsSpendable(credits)
+        && Date.now() - credits.seenAt < CODEX_NO_CREDITS_RECHECK_MS;
+    }
+    return account.quota.spend?.enabled === false;
   }
 
   /**
@@ -6260,6 +6300,20 @@ export class AccountManager {
   }
 
   /**
+   * Called by every path that writes a window's reading or reset. A window
+   * leaves the restored-unreadable set once a reading has replaced the lost
+   * one or its reset is gone, so a reset stated later with no reading, before
+   * any sweep, does not end it again.
+   *
+   * @param {Record<string, any>} account
+   */
+  _settleUnreadableWindows(account) {
+    const q = account.quota;
+    const unreadable = unreadableWindows.get(account);
+    for (const key of unreadable ?? []) if (q[key] != null || !q[`${key}Reset`]) unreadable?.delete(key);
+  }
+
+  /**
    * Clear any quota counters whose reset time has passed. Cheap and safe to
    * call frequently (e.g. from the TUI render loop) — once a counter is cleared
    * it stays null until the next upstream response repopulates it, so the
@@ -6278,9 +6332,12 @@ export class AccountManager {
     let changed = false;
     let session = false;
     const noSessionWindow = q.sessionWindowStated === false;
+    const unreadable = unreadableWindows.get(account);
+    /** @param {string} key */
+    const held = key => q[key] != null || !!unreadable?.has(key);
 
     // Clear expired unified quotas
-    if (q.unified5h != null && q.unified5hReset && now >= q.unified5hReset) {
+    if (held('unified5h') && q.unified5hReset && now >= q.unified5hReset) {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" session quota reset`);
       // Recorded on the account, not just returned. _clearExpiredQuotas is
       // reached from two directions — refreshExpiredQuotas on the request path,
@@ -6322,7 +6379,7 @@ export class AccountManager {
       q.unified5hSeenAt = null;
       changed = true;
     }
-    if (q.unified7d != null && q.unified7dReset && now >= q.unified7dReset) {
+    if (held('unified7d') && q.unified7dReset && now >= q.unified7dReset) {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" weekly quota reset`);
       q.unified7d = null;
       q.unified7dReset = null;
@@ -6330,18 +6387,19 @@ export class AccountManager {
       endStatusWindow(q, '7d');
       changed = true;
     }
-    if (q.unified7dSonnet != null && q.unified7dSonnetReset && now >= q.unified7dSonnetReset) {
+    if (held('unified7dSonnet') && q.unified7dSonnetReset && now >= q.unified7dSonnetReset) {
       q.unified7dSonnet = null;
       q.unified7dSonnetReset = null;
       q.unified7dSonnetSeenAt = null;
       changed = true;
     }
-    if (q.unified7dFable != null && q.unified7dFableReset && now >= q.unified7dFableReset) {
+    if (held('unified7dFable') && q.unified7dFableReset && now >= q.unified7dFableReset) {
       q.unified7dFable = null;
       q.unified7dFableReset = null;
       q.unified7dFableSeenAt = null;
       changed = true;
     }
+    this._settleUnreadableWindows(account);
 
     // A family bucket is refreshed ONLY by upstream evidence for that family:
     // the `7d_oi` headers ride on Fable responses (they are absent from every
@@ -7053,6 +7111,7 @@ export class AccountManager {
     // stripped and bounded here rather than trusted from a third-party upstream.
     const plan = parseCodexPlanType(headers);
     if (plan) this._setPlanType(account, plan);
+    this._noteCodexCredits(account, parseCodexCredits(headers));
 
     // Which limit metered this model. The response names it and nothing else
     // does: the buckets say what each limit has left, not which models draw on
@@ -7085,6 +7144,7 @@ export class AccountManager {
     // subscription that meters no session window reads (see codex-quota.js).
     // The usage probe records the same fact in applyCodexUsageData.
     noteSessionWindow(account.quota, { session: parsed.unified5h != null, weekly: parsed.unified7d != null });
+    this._settleUnreadableWindows(account);
 
     // A model-scoped weekly bucket is the counterpart of Anthropic's `7d_oi`
     // Fable bucket: it rides only on responses for that model, so stamp when
@@ -7227,6 +7287,7 @@ export class AccountManager {
     }
     const r7dOi = resetHeaderMs(headers['anthropic-ratelimit-unified-7d_oi-reset']);
     if (r7dOi != null) account.quota.unified7dFableReset = r7dOi;
+    this._settleUnreadableWindows(account);
 
     // We switched to this account to discover its weekly quota; now that we
     // know it, flag for re-evaluation so selection can pick the best account.
@@ -7690,6 +7751,7 @@ export class AccountManager {
       clear: true,
       rejectionExplained: this._weeklyExplainsRejection(account),
     });
+    this._settleUnreadableWindows(account);
     // Typed loosely as at the sweep's own write: the field is set on the
     // account object at runtime, not declared on its shape.
     if (sessionGating && q.unified5h == null) /** @type {any} */ (account).sessionResetPending = true;
@@ -7730,6 +7792,38 @@ export class AccountManager {
     }
   }
 
+  /**
+   * Record the ChatGPT credits a Codex account holds, from a response's
+   * headers or the usage probe. A reading that states none leaves the last
+   * one alone, stamped with its age. Announced when the account starts or
+   * stops being billable past its plan limits: that is what decides whether
+   * the paid fallback (accounts[].allowExtraUsage) can use it.
+   * @param {Record<string, any>} account
+   * @param {import('./codex-quota.js').CodexCredits|null|undefined} credits
+   */
+  _noteCodexCredits(account, credits) {
+    if (!credits || typeof credits !== 'object') return;
+    /** @type {typeof account.quota & CodexLearnedQuota} */
+    const q = account.quota;
+    const was = q.codexCredits;
+    q.codexCredits = {
+      hasCredits: credits.hasCredits === true,
+      unlimited: credits.unlimited === true,
+      balance: Number.isFinite(credits.balance) ? credits.balance : null,
+      seenAt: Date.now(),
+    };
+    const can = codexCreditsSpendable(q.codexCredits);
+    if (can === codexCreditsSpendable(was)) return;
+    const name = safeLine(account.name, 64);
+    if (can) {
+      const held = q.codexCredits.unlimited ? 'unlimited ChatGPT credits'
+        : q.codexCredits.balance != null ? `${q.codexCredits.balance} ChatGPT credits` : 'ChatGPT credits';
+      console.log(`[TeamClaude] Account "${name}" holds ${held}: upstream bills them past its plan limits${account.allowExtraUsage ? '' : ' (not used by the proxy without allowExtraUsage)'}`);
+    } else if (was) {
+      console.log(`[TeamClaude] Account "${name}" has no ChatGPT credits left`);
+    }
+  }
+
   /** Apply a read-only Codex `/wham/usage` reading without counting traffic. */
   applyCodexUsageData(accountIndex, usage) {
     const account = this.accounts[accountIndex];
@@ -7754,11 +7848,13 @@ export class AccountManager {
     // is no session window clears a reading left from before a plan change
     // (see noteSessionWindow).
     noteSessionWindow(q, { session: !!usage.fiveHour, weekly: !!usage.sevenDay, clear: true });
+    this._settleUnreadableWindows(account);
     if (usage.planType) this._setPlanType(account, usage.planType);
     // Stamped, because nothing else refreshes it: a payload that mentions no
     // credits leaves the last reading alone rather than blanking it, so the
     // age is the only thing that says how much the number is worth.
     if (usage.resetCredits) q.resetCredits = { ...usage.resetCredits, seenAt: Date.now() };
+    this._noteCodexCredits(account, usage.credits);
     if (Array.isArray(usage.modelBuckets)) {
       q.codexModelBuckets = Object.fromEntries(usage.modelBuckets.slice(0, MAX_CODEX_MODEL_BUCKETS)
         .filter(bucket => bucket?.slug)
@@ -8460,6 +8556,8 @@ export class AccountManager {
         const value = restoredQuotaValue(f, match.quota[f]);
         if (value != null) account.quota[f] = value;
       }
+      unreadableWindows.set(account, new Set(/** @type {const} */ (['unified5h', 'unified7d', 'unified7dSonnet', 'unified7dFable'])
+        .filter(key => match.quota[key] != null && account.quota[key] == null && account.quota[`${key}Reset`] != null)));
       // A state file written before updateQuota refused a limit that is not a
       // positive number can still hold one, and restoring it would hand the
       // NaN back to every reader. Such a pair was one refused reading, so it
