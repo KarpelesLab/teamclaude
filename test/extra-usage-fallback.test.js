@@ -299,9 +299,9 @@ test('route ownership still binds the fallback', () => {
 });
 
 test('the provider partition still binds the fallback', () => {
-  // Only an Anthropic login can opt in, so the partition is tested from the
-  // other side: a request on the Codex path never lands on the Anthropic paid
-  // account, however spent the Codex fleet is.
+  // A request on the Codex path never lands on the Anthropic paid account,
+  // however spent the Codex fleet is. The other direction, and a Codex
+  // account's own opt-in, are in codex-credits.test.js.
   const am = spentFleet([oauth('codex', { provider: 'codex' }), oauth('paid', { allowExtraUsage: true })]);
   assert.equal(quietly(() => am.getActiveAccount(null, null, null, null, 'codex')), null);
 });
@@ -489,7 +489,7 @@ test('only a literal true opts in', () => {
   assert.equal(am.accounts[1].allowExtraUsage, true);
 });
 
-test('the opt-in is honoured on Anthropic OAuth accounts only, and says so once', () => {
+test('the opt-in is honoured on subscription logins only, and says so once', () => {
   const warned = [];
   const original = console.warn;
   console.warn = (...args) => warned.push(args.join(' '));
@@ -504,17 +504,18 @@ test('the opt-in is honoured on Anthropic OAuth accounts only, and says so once'
   } finally {
     console.warn = original;
   }
-  assert.deepEqual(am.accounts.map(a => a.allowExtraUsage), [false, false, false, true]);
+  assert.deepEqual(am.accounts.map(a => a.allowExtraUsage), [false, false, true, true]);
   const ignored = warned.filter(l => l.includes('allowExtraUsage is ignored'));
-  assert.deepEqual(ignored.map(l => /Account "([^"]+)"/.exec(l)?.[1]), ['key', 'backend', 'codex']);
-  // The one account that can bill was not warned about.
-  assert.equal(ignored.some(l => l.includes('"paid"')), false);
+  assert.deepEqual(ignored.map(l => /Account "([^"]+)"/.exec(l)?.[1]), ['key', 'backend']);
+  // The accounts that can bill were not warned about.
+  assert.equal(ignored.some(l => l.includes('"paid"') || l.includes('"codex"')), false);
 });
 
 test('a reload cannot opt in an account the fallback cannot bill', async () => {
-  const config = [oauth('codex', { provider: 'codex' }), oauth('paid')];
+  const backend = { upstream: 'https://api.example.com/anthropic' };
+  const config = [oauth('backend', backend), oauth('paid')];
   const am = new AccountManager(config.map(c => ({ ...c })), 0.98);
-  const disk = [oauth('codex', { provider: 'codex', allowExtraUsage: true }), oauth('paid', { allowExtraUsage: true })];
+  const disk = [oauth('backend', { ...backend, allowExtraUsage: true }), oauth('paid', { allowExtraUsage: true })];
   await quietly(() => syncAccountsFromDisk({ accounts: disk }, { accounts: config }, am));
   assert.deepEqual(am.accounts.map(a => a.allowExtraUsage), [false, true]);
 });
@@ -672,8 +673,11 @@ test('the cursor stays on the paid account while nothing else can serve', () => 
   assert.equal(am.getStatus().currentAccounts.anthropic, 'L');
 });
 
-// Entering the fallback and leaving it are each logged once per model scope,
-// on a line that names the scope.
+// One account's fallback episode logs its entry and its exit once each, on a
+// line that names the model scope; a scope holds a separate episode for each
+// preferred account. An episode ends without an exit line when a request
+// nothing can serve ends it, when its account is removed, or, if it is not
+// preferred, when another account's episode replaces it.
 const scopeLines = (/** @type {string[]} */ lines) => lines.filter(l => l.includes(`"${OPUS}"`));
 
 function logged(fn) {
@@ -723,16 +727,20 @@ test('a free-quota episode ends on the request that finds headroom, which moves 
   setQuota(am.accounts[2], { unified7d: 1.0 });
   am._nextProbeAt = Date.now() + 60 * 60_000;
   assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's1')).name, 'F');
+  // Read before status, since a status read re-seats a parked cursor.
+  assert.equal(am.currentIndexFor('anthropic'), 1);
   quietly(() => am.removeAccount(2));
+  assert.equal(am.currentIndexFor('anthropic'), 1);
   setQuota(am.accounts[0], { unified7d: 0.5 });
   const { result, lines } = logged(() => am.getActiveAccount(null, OPUS, null, 's2'));
   assert.equal(result.name, 'G');
   assert.equal(scopeLines(lines).length, 1, lines.join('\n'));
+  assert.equal(am.currentIndexFor('anthropic'), 0);
   assert.equal(quietly(() => am.getStatus()).currentAccount, 'G');
 });
 
-// A preferred episode is kept while its account is held, and ends like any
-// other once that account can serve normally again.
+// A preferred paid episode on P while an API key could serve, so only the
+// preference keeps the request off K.
 function preferredEpisode(t) {
   frozen(t);
   const am = new AccountManager([
@@ -813,6 +821,7 @@ test('the cursor leaves an opted-in account in its own provider\'s entry, not in
   assert.equal(quietly(() => am.getActiveAccount(null, OPUS, null, 's2', 'anthropic')).name, 'R');
   // Read before status, since a status read re-seats a parked cursor.
   assert.equal(am.currentIndexFor('anthropic'), 2);
+  assert.equal(am.providerCursors.get('anthropic'), 2);
   assert.equal(am.currentIndex, 0);
   const status = am.getStatus();
   assert.equal(status.currentAccounts.anthropic, 'R');

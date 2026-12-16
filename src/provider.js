@@ -85,6 +85,21 @@ export function isSubscriptionAccount(account) {
 }
 
 /**
+ * Whether upstream can bill `account` past its plan limits: a subscription
+ * login, Anthropic's ("extra usage") or Codex's (ChatGPT credits). An API key
+ * has no plan limit to serve past, and a third-party backend (`upstream`) is
+ * metered by someone else. Says nothing about the operator's opt-in
+ * (`allowExtraUsage`); works on a config entry and on a manager account alike.
+ *
+ * @param {Record<string, any>|null|undefined} account
+ */
+export function canBillPastPlan(account) {
+  if (account?.type !== 'oauth' || account.upstream) return false;
+  const provider = providerOf(account);
+  return provider === DEFAULT_PROVIDER || provider === 'codex';
+}
+
+/**
  * Whether `account` is a candidate for a request arriving on `provider`'s path.
  *
  * The partition above, stated as the predicate rather than as its complement,

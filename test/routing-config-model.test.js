@@ -143,7 +143,7 @@ function hermetic(t) {
  * is given; any other breach throws Broken. `only` limits the check to one
  * invariant. `perRun` counts the run toward the row's per-run floors.
  * @param {import('node:test').TestContext} t @param {Row} row @param {History} history
- * @param {number[]} restarts @param {{ only?: string, tally?: Tally, perRun?: boolean, label?: string, unchecked?: boolean, taken?: Set<string>, marks?: boolean }} [opts]
+ * @param {number[]} restarts @param {{ only?: string, tally?: Tally, perRun?: boolean, label?: string, unchecked?: boolean, taken?: Set<string>, marks?: boolean, seen?: (ctx: any) => void }} [opts]
  */
 function run(t, row, history, restarts, opts = {}) {
   const invariants = opts.unchecked ? [] : catalog().filter(inv => inv.holds(row) && (!opts.only || inv.id === opts.only));
@@ -152,6 +152,7 @@ function run(t, row, history, restarts, opts = {}) {
   const mark = opts.marks ? rolloverMarks() : null;
   const tally = opts.tally;
   const check = (/** @type {any} */ ctx) => {
+    opts.seen?.(ctx);
     /** @type {Set<string>} */
     const ok = new Set();
     for (const inv of invariants) {
@@ -736,13 +737,18 @@ test('O25: a billing failover reads a cursor its first attempt left at the advis
   });
   // `a` holds the cursor at its Fable cap, so the advised request goes to `b`
   // and leaves `a` unread. `b` refuses the next one on billing. With `b` held,
-  // the cap no longer keeps the failover off `a`, which reads it and serves.
-  // `a` then rolls, and once the hold is over that reading moves the next
-  // request to `b`.
+  // the cap no longer keeps the failover's selection off `a`, which reads it.
+  // Under "prefer" admission then sends the failover to `a`; under "strict"
+  // the cap would bar it there and nothing would be sent. `a` then rolls, and
+  // once the hold is over that reading moves the next request to `b`.
+  // The daemon starts on `a` before its weekly window is reported, as
+  // startup selection does, so the failover's reading fills an observation
+  // that already names `a` rather than creating one.
   const history = {
     seed: 0, start, fableRoute: null,
-    accounts: [{ ...acct('a', 30 * H), maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H)],
+    accounts: [{ ...acct('a', 30 * H), hidden7d: true, maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H)],
     steps: [
+      { at: start, op: 'idle', restart: true },
       { at: start + MIN, op: 'usage', id: 'a', u7d: 0.1, f: 0.6 },
       { at: start + 2 * MIN, op: 'request', c: 'c0', model: OPUS, advisor: FABLE },
       { at: start + 3 * MIN, op: 'fault', kind: 'billing', c: 'c1', model: OPUS, advisor: FABLE },
@@ -750,19 +756,43 @@ test('O25: a billing failover reads a cursor its first attempt left at the advis
       { at: start + 20 * MIN, op: 'request', c: 'c2', model: OPUS },
     ],
   };
-  const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: 'strict' });
+  const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: 'prefer' });
+  // A first attempt that moved the cursor to `b` would let the failover's move
+  // back to `a` take the reading, and the routes would match without the
+  // failover reading the cursor.
+  /** @type {[number, string|null][]} */
+  const cursors = [];
+  // The driver serves the failover without the server's admission re-check,
+  // so the test checks that `a` passes it.
+  /** @type {unknown[]} */
+  const bars = [];
+  const seen = (/** @type {any} */ ctx) => {
+    if (ctx.failover) bars.push(ctx.bars);
+    else if (ctx.i === 2 || ctx.i === 3) cursors.push([ctx.i, ctx.curAfter]);
+  };
   /** @type {any[]} */
   let trace = [];
-  try { trace = run(t, row, history, []); } catch (e) {
+  try { trace = run(t, row, history, [], { seen }); } catch (e) {
     if (e instanceof Broken) assert.fail(explain(t, e, row, history, []));
     throw e;
   }
   assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', undefined], ['b', 'a'], ['b', undefined]], 'the scenario did not route as built');
+  assert.deepEqual(cursors, [[2, 'a'], [3, 'a']], 'a first attempt moved the cursor off `a`');
+  assert.deepEqual(bars, [null], 'admission would refuse the failover on `a`');
+  // The roll can instead land between the failover's selection and its
+  // response, which reports it: only a reading taken at selection sees the
+  // window move.
+  const served = { ...history, steps: history.steps.filter(s => s.op !== 'roll').map(s => (s.op === 'fault' ? { ...s, rollOnServe: true } : s)) };
+  try { trace = run(t, row, served, []); } catch (e) {
+    if (e instanceof Broken) assert.fail(explain(t, e, row, served, []));
+    throw e;
+  }
+  assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', undefined], ['b', 'a'], ['b', undefined]], 'a roll the failover\'s response reported did not move the next request');
 });
 
 // Built by hand to catch a manager that reads a cursor its exclusions keep it
-// off: with two accounts the billing hold lifts the cap, so the case above
-// cannot tell a premature reading from a correct one.
+// off: with two accounts the billing hold lifts the cap from selection, so the
+// case above cannot tell a premature reading from a correct one.
 test('O2: a cursor the cap keeps off both attempts of a billing failover is not read', t => {
   hermetic(t);
   const start = Date.UTC(2030, 2, 10, 12);
@@ -774,24 +804,36 @@ test('O2: a cursor the cap keeps off both attempts of a billing failover is not 
   // billing and `c` serves the failover, so the cap keeps `a` out of both
   // attempts and it is never read. Its roll is then no reason to leave it,
   // and the next plain request stays on `a`.
-  const history = {
-    seed: 0, start, fableRoute: null,
-    accounts: [{ ...acct('a', 30 * H), maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H), acct('c', 50 * H)],
-    steps: [
-      { at: start + MIN, op: 'usage', id: 'a', u7d: 0.1, f: 0.6 },
-      { at: start + 2 * MIN, op: 'fault', kind: 'billing', c: 'c1', model: OPUS, advisor: FABLE },
-      { at: start + 3 * MIN, op: 'roll', id: 'a', fable: false },
-      { at: start + 20 * MIN, op: 'request', c: 'c2', model: OPUS },
-    ],
-  };
-  const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: 'strict' });
-  /** @type {any[]} */
-  let trace = [];
-  try { trace = run(t, row, history, []); } catch (e) {
-    if (e instanceof Broken) assert.fail(explain(t, e, row, history, []));
-    throw e;
+  // With O25's advised request first, `b` is the advisor route's last account.
+  // The first attempt excludes only `a`, so a manager that checks the
+  // exclusions against that route rather than the cursor reads `a` early.
+  for (const advisedFirst of [false, true]) {
+    const history = {
+      seed: 0, start, fableRoute: null,
+      accounts: [{ ...acct('a', 30 * H), hidden7d: true, maxUsage: { unified7d: 0.9, unified7dFable: 0.5 }, F: 0.6, FR: start + 100 * H }, acct('b', 40 * H), acct('c', 50 * H)],
+      steps: [
+        { at: start, op: 'idle', restart: true },
+        { at: start + MIN, op: 'usage', id: 'a', u7d: 0.1, f: 0.6 },
+        ...advisedFirst ? [{ at: start + 90_000, op: 'request', c: 'c0', model: OPUS, advisor: FABLE }] : [],
+        { at: start + 2 * MIN, op: 'fault', kind: 'billing', c: 'c1', model: OPUS, advisor: FABLE },
+        { at: start + 3 * MIN, op: 'roll', id: 'a', fable: false },
+        { at: start + 20 * MIN, op: 'request', c: 'c2', model: OPUS },
+      ],
+    };
+    const routes = [...advisedFirst ? [['b', undefined]] : [], ['b', 'c'], ['a', undefined]];
+    // Under "prefer" too the cap keeps `a` out of both attempts.
+    for (const mode of ['strict', 'prefer']) {
+      const label = `${mode}${advisedFirst ? ', advised request first' : ''}`;
+      const row = toRow({ ...base, ...on(1, true, '0'), advisorEligibility: mode });
+      /** @type {any[]} */
+      let trace = [];
+      try { trace = run(t, row, history, []); } catch (e) {
+        if (e instanceof Broken) assert.fail(`${label}: ${explain(t, e, row, history, [])}`);
+        throw e;
+      }
+      assert.deepEqual(trace.map(d => [d.d, d.to]), routes, `${label}: the scenario did not route as built`);
+    }
   }
-  assert.deepEqual(trace.map(d => [d.d, d.to]), [['b', 'c'], ['a', undefined]], 'the scenario did not route as built');
 });
 
 // The hold and removal tables' paths play under every row and are judged by
