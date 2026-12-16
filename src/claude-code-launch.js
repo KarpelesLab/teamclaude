@@ -1,6 +1,7 @@
-// What `teamclaude run` hands Claude Code so the status line, the Stop hook and
-// the /switch skill appear with no setup: the plugin in claude-code/ (skill and
-// hook) and a session-only statusLine that chains to the one already configured.
+// What `teamclaude run` hands Claude Code so the Stop hook and the /switch skill
+// appear with no setup: the plugin in claude-code/ (skill and hook). When asked
+// (`runStatusLine` in the config, or `run --statusline`), also a session-only
+// statusLine that chains to the one already configured.
 
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -116,21 +117,24 @@ export function settingsFile(json) {
 }
 
 /**
- * The arguments `teamclaude run` puts before the user's own: the plugin, and a
- * session-only statusLine unless the user passes --settings, already shows ours,
- * or the project's settings configure one.
+ * The arguments `teamclaude run` puts before the user's own: the plugin, and,
+ * with `statusLine`, a session-only statusLine unless the user passes
+ * --settings, already shows ours, or the project's settings configure one. The
+ * status line is opt-in: it names every account's usage in each session.
  * @param {string[]} claudeArgs
  * @param {string} projectDir
  * @param {NodeJS.ProcessEnv} env
  * @param {NodeJS.Platform} platform
+ * @param {{ statusLine?: boolean }} [opts]
  */
-export function surfaceArgs(claudeArgs, projectDir, env = process.env, platform = process.platform) {
+export function surfaceArgs(claudeArgs, projectDir, env = process.env, platform = process.platform, { statusLine: wanted = false } = {}) {
   // On Windows run spawns through cmd.exe: paths go quoted, and the JSON goes
   // in a file, since its quotes would have to survive cmd.exe and a .cmd shim.
   const win = platform === 'win32';
   const pluginDir = win ? cmdQuote(PLUGIN_DIR) : PLUGIN_DIR;
   if (!pluginDir) return [];
   const out = ['--plugin-dir', pluginDir];
+  if (!wanted) return out;
   if (claudeArgs.some(a => a === '--settings' || a.startsWith('--settings='))) return out;
   // A status line the project configures stays Claude Code's to run.
   if (projectSetsStatusLine(projectDir, env)) return out;
