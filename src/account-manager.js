@@ -1,7 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
 import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
-import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
+import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider, canBillPastPlan } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
 import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit, parseCodexCredits, codexCreditsSpendable } from './codex-quota.js';
 import { sameIdentity, sameOrg, distinctAccounts } from './identity.js';
@@ -685,8 +685,7 @@ export function stormRampSettings(raw) {
  * @param {Record<string, any>} acct
  */
 export function accountAllowsExtraUsage(acct) {
-  return acct.allowExtraUsage === true && acct.type === 'oauth' && !acct.upstream
-    && (providerOf(acct) === DEFAULT_PROVIDER || providerOf(acct) === 'codex');
+  return acct.allowExtraUsage === true && canBillPastPlan(acct);
 }
 
 /**

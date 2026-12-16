@@ -57,7 +57,7 @@ teamclaude alias --install   # make plain `claude` go through the proxy
 teamclaude help              # everything else
 ```
 
-In the local TUI, **r** opens the account picker and its **Resets** panel. Choose a banked Claude reset or Codex reset credit, press **Enter** to review the warnings, then **y** to spend it. **r** reads fresh details; **Esc** closes the panel. A spend cannot be undone.
+In the local TUI, **m** opens the account picker; choose an account to see its details, enable or disable it, allow extra usage, or open its **Resets** panel. There, choose a banked Claude reset or Codex reset credit, press **Enter** to review the warnings, then **y** to spend it. **r** reads fresh details; **Esc** closes the panel. A spend cannot be undone.
 
 Full reference, including [TUI keys](docs/usage.md#tui-keyboard-shortcuts): [docs/usage.md](docs/usage.md).
 
