@@ -38,6 +38,7 @@
   "quotaProbeSeconds": 0,
   "quotaBarStretch": true,
   "autoUpdate": true,
+  "pnpmMinimumReleaseAge": 0,
   "runStatusLine": false,
   "autoRedeemResets": false,
   "autoRedeemMinDaysToReset": 0,

@@ -349,7 +349,7 @@ teamclaude warmup rolling 15:30 --timezone Europe/Moscow
 teamclaude api <path>        # Call an API endpoint with account credentials
 teamclaude callback login    # Sign in to callback.net: keep OAuth tokens in step across your installs
 teamclaude callback status   # (also: sync, logout) — see docs/accounts.md
-teamclaude update            # Check npm for a newer teamclaude and install it
+teamclaude update            # Check for a newer teamclaude and install it (npm or pnpm, whichever installed it)
 teamclaude version           # Print the installed version
 teamclaude help              # Show all commands
 ```
@@ -545,9 +545,20 @@ The spend is kept in memory. With usage history on, a restart reads the current 
 
 ## Auto-update
 
-When TeamClaude is installed globally via npm, it self-updates in the background: it checks the npm registry at most once a day, and when a newer version is published it runs `npm install -g @karpeleslab/teamclaude@latest` and applies it on the next launch. The check runs after a `teamclaude run` session ends and when a headless server starts. In a headless server the install runs as a background child process, so the proxy keeps serving requests while npm works (a synchronous install used to stall it for the duration). A git checkout is never touched — update that with `git pull`. Run `teamclaude update` to update on demand.
+When TeamClaude is installed globally with npm or pnpm, it self-updates in the background: it checks the npm registry at most once a day, and when a newer version is published it installs that version with the tool that installed this copy (`npm install -g @karpeleslab/teamclaude@<version>`, or `pnpm add -g` of the same) and applies it on the next launch. The check runs after a `teamclaude run` session ends and when a headless server starts. In a headless server the install runs as a background child process, so the proxy keeps serving requests while the installer works (a synchronous install used to stall it for the duration). A git checkout is never touched — update that with `git pull`. Run `teamclaude update` to update on demand.
 
-Only an npm global install is updated in place. Any other copy gets a notice when a newer version is out. A pnpm global install is recognized: the notice names `pnpm add -g @karpeleslab/teamclaude@latest`, and `teamclaude update` prints that command instead of running npm, which would install a second copy and leave the one on your PATH as it was. Update a copy that another tool installed, such as Yarn or Bun, with that tool as well.
+Only a global install of a published release is updated in place, and only by the tool that made it. Any other copy gets a notice when a newer version is out.
+
+**pnpm.** A pnpm global install is recognized in both layouts pnpm has used: the older one, where the package runs out of a `.pnpm` store under the global `node_modules`, and the one pnpm 11 introduced, where each global package has a directory of its own and runs out of pnpm's store. It is updated with `pnpm add -g`, never with npm, which would install a second copy and leave the one on your PATH as it was. Four things about that:
+
+- pnpm is looked for in the copy's own pnpm home first (`<home>/bin/pnpm`, or `<home>/pnpm` before pnpm 11) and then on `PATH`, and is run with its global bin directory on `PATH` and `PNPM_HOME` set, since it refuses every global command otherwise. So a service (`teamclaude service install`, under [Command reference](#command-reference)) updates itself even though launchd and systemd start it with neither. `teamclaude service install` also writes pnpm's directories into the unit's `PATH`; a unit written by an earlier version lacks them, which matters only when pnpm is not in its own home (one installed with Homebrew, say). Run `teamclaude service install` again to rewrite it.
+- pnpm 11 and later can hold a new release back (`minimumReleaseAge`). As seen with pnpm 12.29: left unset, pnpm applies a day to a tag or a range, so `pnpm add -g …@latest` gives the newest release that is at least a day old, and installs an exact version as asked; set in pnpm's configuration, it refuses an exact version younger than that. The update installs the exact version it just read from the registry, and for that one install TeamClaude tells pnpm to require no age (`pnpm_config_minimum_release_age=0` in the environment it runs pnpm in), so it lands when it is published, as it does with npm. That is so even where pnpm is set to hold releases back. [`pnpmMinimumReleaseAge`](configuration.md#fields) changes it: a number of minutes to require instead, or `"inherit"` to say nothing and leave pnpm's own setting in charge. A release pnpm then declines for its age is reported as held back, not as a failure, and is tried again at the next daily check. Your other pnpm installs are not affected either way.
+- A pnpm copy that is not such an install gets the notice instead, with the reason: a project's dependency (`pnpm add -g` would add a second, global copy), a copy installed from a git repository or a tarball rather than the registry, one for which no pnpm is found, or one whose pnpm names a different global directory. `teamclaude update` prints `pnpm add -g @karpeleslab/teamclaude@latest` for these.
+- Not on Windows, where the notice is all there is: `pnpm` is a `.cmd` shim there, which needs a shell.
+
+**A build of your own.** A copy whose version is not a plain `x.y.z` (a fork or a patched branch that marks itself, such as `1.1.35-local.1`) is never replaced by a release, by npm or by pnpm: the notice and `teamclaude update` name the command that would, and leave it to you.
+
+Update a copy that another tool installed, such as Yarn or Bun, with that tool.
 
 Disable it with `TEAMCLAUDE_DISABLE_AUTOUPDATE=1` or `"autoUpdate": false` in the config.
 
