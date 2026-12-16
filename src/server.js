@@ -7030,7 +7030,10 @@ function blockingResets(accountManager, account, model, advisorModel) {
     account.credentialRejectedUntil, account.billingRejectedUntil,
     accountManager.familyRefusal(account, model ?? null)?.until, accountManager.familyRefusal(account, advisorModel ?? null)?.until];
 
-  if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h')) {
+  // Each threshold is the one that applies to this account (its own
+  // `switchThreshold` where it sets one), as the gate reads it: an account held
+  // at a threshold below the fleet's is held to that window's reset too.
+  if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h', account)) {
     resets.push(q.unified5hReset);
   }
 
@@ -7044,7 +7047,7 @@ function blockingResets(accountManager, account, model, advisorModel) {
   // reason: naming the family reset beside a block the shared weekly produced
   // tells the operator a week-long wait clears tomorrow.
   const bucket = accountManager._weeklyBucketFor(model);
-  const weeklyThreshold = accountManager.thresholdFor(bucket);
+  const weeklyThreshold = accountManager.thresholdFor(bucket, account);
   const weekly = accountManager._governingWeekly(account, model);
   if (weekly != null && weekly >= weeklyThreshold) {
     if (q[bucket] != null && q[bucket] >= weeklyThreshold) resets.push(q[`${bucket}Reset`]);
@@ -7063,10 +7066,23 @@ function blockingResets(accountManager, account, model, advisorModel) {
     ? 1 - q.tokensRemaining / q.tokensLimit : null;
   const requests = q.requestsLimit != null && q.requestsRemaining != null
     ? 1 - q.requestsRemaining / q.requestsLimit : null;
-  if ((tokens != null && tokens >= accountManager.thresholdFor('tokens'))
-      || (requests != null && requests >= accountManager.thresholdFor('requests'))) {
+  if ((tokens != null && tokens >= accountManager.thresholdFor('tokens', account))
+      || (requests != null && requests >= accountManager.thresholdFor('requests', account))) {
     resets.push(q.resetsAt);
   }
+
+  // A usage cap (`accounts[].maxUsage`) holds the account out as a threshold
+  // does, and can bind below every threshold: each window at its cap names its
+  // reset, since the account frees only when the last of them rolls. A cap of
+  // 0 never lifts, so it names none.
+  /** @param {string} key @param {unknown} used */
+  const capped = (key, used) => {
+    const cap = accountManager.capFor(key, account);
+    return cap != null && cap > 0 && typeof used === 'number' && used >= cap;
+  };
+  if (capped('unified5h', q.unified5h)) resets.push(q.unified5hReset);
+  if (capped('unified7d', q.unified7d)) resets.push(q.unified7dReset);
+  if (bucket !== 'unified7d' && capped(bucket, q[bucket])) resets.push(q[`${bucket}Reset`]);
 
   return resets;
 }

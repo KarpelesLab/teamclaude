@@ -893,7 +893,7 @@ test('the soonest-reset fallback judges the 5-hour reading by the account thresh
   assert.deepEqual([0, 1, 2].map(() => am.getActiveAccount()?.name), [undefined, undefined, undefined]);
 });
 
-test('the synthetic retry-after names the 5-hour reset an account threshold holds it to', { todo: 'retry-after ignores the held end' }, async t => {
+test('the synthetic retry-after names the 5-hour reset an account threshold holds it to', async t => {
   const { retryWait } = await import('../src/server.js');
   t.mock.timers.enable({ apis: ['Date'], now: NOW });
   const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: NOW + 30 * DAY, switchThreshold: { unified5h: 0.85 } })], 0.98, MONTH_STALE);
@@ -1050,7 +1050,7 @@ test('the synthetic retry-after names the reset of a usage cap under a looser ac
 // 0.95 sits past the cap and under both the fleet and the account thresholds,
 // so only the cap can name the reset here.
 for (const [field, reset] of [['unified5h', NOW + 3 * H], ['unified7d', NOW + 72 * H]]) {
-  test(`the synthetic retry-after names the ${field} reset of a usage cap under both switch thresholds`, { todo: 'retry-after ignores the usage cap' }, async t => {
+  test(`the synthetic retry-after names the ${field} reset of a usage cap under both switch thresholds`, async t => {
     const { retryWait } = await import('../src/server.js');
     t.mock.timers.enable({ apis: ['Date'], now: NOW });
     const am = new AccountManager([oauth('a', {
