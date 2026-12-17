@@ -50,11 +50,13 @@ const PNPM_STUB = [
  * for a copy reached through a link (`link`: `[from, to]`, both relative, made
  * before the run). `files` are written first (relative path to content), and
  * `pnpm` puts the pnpm stub at that relative path. `pnpmRoot` is what it
- * answers for its global root, `version` rewrites the copy's own version, and
- * `env` adds to the environment.
+ * answers for its global root, and `env` adds to the environment. The copy's
+ * own version is `version`, a plain release unless a test says otherwise: the
+ * checkout these tests run from may carry any version, and a copy that is not
+ * a release is not updated at all.
  * @param {{ pkgDir: string, npmRoot?: string, launch?: string, link?: [string, string], files?: Record<string, string>, pnpm?: string, pnpmRoot?: string, version?: string, env?: Record<string, string> }} layout
  */
-async function runUpdate({ pkgDir, npmRoot = 'lib/node_modules', launch, link, files = {}, pnpm, pnpmRoot, version, env = {} }) {
+async function runUpdate({ pkgDir, npmRoot = 'lib/node_modules', launch, link, files = {}, pnpm, pnpmRoot, version = '1.0.0', env = {} }) {
   // The real path: the CLI derives its package root from its own resolved URL.
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'teamclaude-update-')));
   try {
@@ -62,7 +64,7 @@ async function runUpdate({ pkgDir, npmRoot = 'lib/node_modules', launch, link, f
     await mkdir(root, { recursive: true });
     await cp(join(repoRoot, 'src'), join(root, 'src'), { recursive: true });
     const manifest = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'));
-    await writeFile(join(root, 'package.json'), JSON.stringify(version ? { ...manifest, version } : manifest));
+    await writeFile(join(root, 'package.json'), JSON.stringify({ ...manifest, version }));
     for (const [rel, content] of Object.entries(files)) {
       await mkdir(dirname(join(dir, rel)), { recursive: true });
       await writeFile(join(dir, rel), content);
@@ -155,7 +157,7 @@ for (const [name, layout] of /** @type {const} */ ([['a .pnpm store under the gl
   test(`update from a pnpm global install (${name}) runs that pnpm, never npm`, { skip: process.platform === 'win32' }, async () => {
     const result = await runUpdate(pnpmGlobal(layout));
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stdout, /^Updating 1\.1\.35 → 999\.0\.0 …$/m);
+    assert.match(result.stdout, /^Updating 1\.0\.0 → 999\.0\.0 …$/m);
     assert.match(result.stdout, /^Updated to 999\.0\.0\./m);
     assert.equal(result.npmCalls, '');
     assert.deepEqual(result.pnpmCalls.trim().split('\n'), [
