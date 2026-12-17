@@ -20,7 +20,7 @@ import {
   fmtUntil, accountState, overviewFleet, trafficScale, requestStrip,
   homeClock, homeWhen, homeDayPart, homeGroups, homeHeadline, homeAlert, homeRunout, homeBroken, homeUsage, homeCost, homeAccountRow, homePoolRow, homeEvents,
   ACCOUNT_STATES, accountStatusText, accountFilter, accountCard,
-  isCurrentAccount, quotaCell, quotaRow, quotaSection, nextQuotaSort, fmtAgo,
+  isCurrentAccount, quotaCell, quotaRow, quotaLabel, quotaSignIn, quotaSection, nextQuotaSort, fmtAgo,
   LOG_KINDS, mergeLogEvents, filterLogEvents, logEventFailed, logStatusChip, logSearchMatch, logTime, logRow, logEventClient, logEventTone,
   logReading, logCountText,
   providerTone, needsSignIn, fileSignInHint, isLoopbackHost, signInRequest, signInPlan, signInStatusOutcome, removeRequest, removeOutcome,
@@ -347,6 +347,71 @@ test('quotaSection of a mixed group takes a neutral column label and lets each c
   // Only the disabled account reports a window: the column still has a name.
   const off = quotaSection('grok', [{ account: { name: 'off', provider: 'grok', disabled: true, quota: { unified7d: 0.4 } } }], { status: {}, now });
   assert.equal(off.columns[0].label, '7-day limit');
+});
+
+test('quotaLabel shows four characters before the @ and an ellipsis, never the domain, and leaves other names alone', () => {
+  assert.equal(quotaLabel({ name: 'work', email: 'jonathan.smith@example.com' }), 'jona\u2026', 'the email field wins over the name');
+  assert.equal(quotaLabel({ name: 'jonathan.smith@example.com' }), 'jona\u2026', 'an email-like name is shortened too');
+  assert.equal(quotaLabel({ name: 'work', email: 'jo@example.com' }), 'jo\u2026', 'a short local part shows whole, and the domain never shows');
+  assert.equal(quotaLabel({ name: 'a@b.co' }), 'a\u2026');
+  // Four characters, not four UTF-16 units: an emoji or an accent is one.
+  assert.equal(quotaLabel({ name: '\u{1F600}\u{1F601}\u{1F602}\u{1F603}\u{1F604}@example.com' }), '\u{1F600}\u{1F601}\u{1F602}\u{1F603}\u2026');
+  assert.equal(quotaLabel({ name: 'Ren\u00e9e.Dupont@example.com' }), 'Ren\u00e9\u2026');
+  for (const name of ['work', 'account-1', 'tc-acct/xyz', '@example.com', 'a@', 'a@b@c.com', 'two words@x.com']) {
+    assert.equal(quotaLabel({ name, email: 'not an email' }), name, `${name} is no email, so it stays as it is`);
+  }
+});
+
+test('quotaRow draws the short label and keeps the full name as the row identity', () => {
+  const now = Date.now();
+  const row = quotaRow({ name: 'work', email: 'jonathan.smith@example.com', provider: 'anthropic', type: 'oauth', status: 'active', orgName: 'Acme', quota: {} }, { status: {}, now });
+  assert.equal(row.label, 'jona\u2026');
+  assert.equal(row.name, 'work', 'sorting and the controls still key on the name');
+  assert.equal(row.key, cardNoteKey({ name: 'work', orgName: 'Acme', provider: 'anthropic' }));
+  assert.ok(!JSON.stringify([row.label, row.sub, row.chips]).includes('example.com'));
+});
+
+test('quotaSignIn warns for an enabled signed-out OAuth account only', () => {
+  const out = { type: 'oauth', provider: 'anthropic', status: 'error' };
+  assert.deepEqual(quotaSignIn(out), { text: 'Signed out \u00b7 Sign in again', hint: null });
+  assert.deepEqual(quotaSignIn({ ...out, provider: 'codex' }), { text: 'Signed out \u00b7 Sign in again', hint: null });
+  // Tokens read from a credentials file: the same warning, with where to go.
+  const file = quotaSignIn({ ...out, credentialsFromFile: true });
+  assert.equal(file.text, 'Signed out \u00b7 Sign in again');
+  assert.equal(file.hint, fileSignInHint({ ...out, credentialsFromFile: true }));
+  assert.match(file.hint, /claude \/login/);
+  // A dead-token error code is still a sign-in problem.
+  assert.ok(quotaSignIn({ ...out, unavailable: 'error', errorReason: { code: 'refresh_rejected' } }));
+
+  assert.equal(quotaSignIn({ ...out, unavailable: 'error', errorReason: { code: 'forbidden' } }), null, 'a refusal is not cured by signing in');
+  assert.equal(quotaSignIn({ ...out, disabled: true }), null, 'disabled');
+  assert.equal(quotaSignIn({ ...out, backend: 'example.test' }), null, 'a backend');
+  assert.equal(quotaSignIn({ type: 'apikey', provider: 'anthropic', status: 'error' }), null, 'an API key error');
+  assert.equal(quotaSignIn({ ...out, status: 'active', unavailable: 'quota' }), null, 'a quota limit');
+  assert.equal(quotaSignIn({ ...out, status: 'active', unavailable: 'throttled' }), null, 'a rate-limit hold');
+  assert.equal(quotaSignIn({ ...out, status: 'active' }), null, 'a healthy account');
+  assert.equal(quotaRow({ ...out, name: 'x', quota: {} }, { status: {}, now: Date.now() }).signIn.text, 'Signed out \u00b7 Sign in again');
+});
+
+test('the Quota page outlines a signed-out row, shows the short label and warns in words', async () => {
+  const page = bootPage();
+  await page.answer(200, { accounts: [
+    { name: 'work', email: 'jonathan.smith@example.com', provider: 'anthropic', type: 'oauth', status: 'error', quota: {} },
+    { name: 'file@example.com', provider: 'anthropic', type: 'oauth', status: 'error', credentialsFromFile: true, quota: {} },
+    { name: 'throttled@example.com', provider: 'anthropic', type: 'oauth', status: 'active', unavailable: 'quota', quota: {} },
+    { name: 'off@example.com', provider: 'anthropic', type: 'oauth', status: 'error', disabled: true, quota: {} },
+    { name: 'key@example.com', provider: 'anthropic', type: 'apikey', status: 'error', quota: {} },
+    { name: 'plain', provider: 'anthropic', type: 'oauth', status: 'active', quota: {} },
+  ] });
+  const texts = () => page.built.map(e => e.textContent);
+  const rows = page.built.filter(e => /\bq-row\b/.test(e.className));
+  assert.equal(rows.length, 6);
+  const flagged = rows.filter(e => /\bneeds-signin\b/.test(e.className));
+  assert.equal(flagged.length, 2, 'only the two enabled signed-out OAuth rows');
+  assert.equal(texts().filter(t => t === 'Signed out \u00b7 Sign in again').length, 2);
+  assert.ok(texts().some(t => /Sign in again in Claude Code/.test(t) || /claude \/login/.test(t)), 'the file-backed row says where to sign in');
+  for (const label of ['jona\u2026', 'file\u2026', 'thro\u2026', 'off\u2026', 'key\u2026', 'plain']) assert.ok(texts().includes(label), `${label} is drawn`);
+  assert.ok(!texts().some(t => /example\.com/.test(t) && !/^q-/.test(t) && t.includes('@') && !t.includes('…@…')), 'no raw address is drawn');
 });
 
 test('quotaRow splits the loud badges from the quiet ones, and drops the reset-credit badge a Codex row says elsewhere', () => {

@@ -3283,7 +3283,7 @@ export function isCurrentAccount(account, status) {
  * @typedef {'switch'|'refresh'|'reset'} QuotaAction
  * @typedef {{ kind: 'in'|'back'|'note'|'none', at: number|null, text: string|null }} QuotaReset
  * @typedef {{ label: string, ownLabel: string|null, left: number|null, tone: string, exhausted: boolean, reset: QuotaReset, seenAt: number|null }} QuotaCell
- * @typedef {{ key: string, name: string, account: any, current: boolean, exhausted: boolean, backAt: number|null, backLabel: string|null, chips: QuotaChip[], quiet: QuotaChip[], sub: { tone: string, text: string, lead: string }, cells: Array<QuotaCell|null>, extra: QuotaCell[], text: string|null, facts: Array<[string, string, string]>, use: { req: number, tok: number, last: any }, actions: QuotaAction[], drawerActions: QuotaAction[], refreshing: boolean, refreshButton: { disabled: boolean, text: string, title: string|null }, probeNote: { kind: string, text: string, retryAt: number, rateLimited: boolean }|null, resetsLeft: number|null, resetsExpiry: number|null }} QuotaRow
+ * @typedef {{ key: string, name: string, label: string, signIn: { text: string, hint: string|null }|null, account: any, current: boolean, exhausted: boolean, backAt: number|null, backLabel: string|null, chips: QuotaChip[], quiet: QuotaChip[], sub: { tone: string, text: string, lead: string }, cells: Array<QuotaCell|null>, extra: QuotaCell[], text: string|null, facts: Array<[string, string, string]>, use: { req: number, tok: number, last: any }, actions: QuotaAction[], drawerActions: QuotaAction[], refreshing: boolean, refreshButton: { disabled: boolean, text: string, title: string|null }, probeNote: { kind: string, text: string, retryAt: number, rateLimited: boolean }|null, resetsLeft: number|null, resetsExpiry: number|null }} QuotaRow
  * @typedef {{ key: string|number, dir: 'ascending'|'descending' }} QuotaSort
  */
 
@@ -3312,6 +3312,35 @@ export function quotaCell(meter, columnLabel, now) {
     left: meter.left, tone: meter.tone, exhausted: spent, reset: reset,
     seenAt: typeof meter.seenAt === 'number' ? meter.seenAt : null,
   };
+}
+
+/**
+ * Shorten the displayed email without changing the account key or log masking.
+ * @param {any} account  one entry of status.accounts
+ * @returns {string}
+ */
+export function quotaLabel(account) {
+  var a = account || {};
+  /** @param {any} v */
+  var local = function (v) {
+    var m = typeof v === 'string' ? /^([^\s@]+)@[^\s@]+$/u.exec(v) : null;
+    return m ? m[1] : null;
+  };
+  var who = local(a.email) || local(a.name);
+  return who == null ? String(a.name) : Array.from(who).slice(0, 4).join('') + '\u2026';
+}
+
+/**
+ * File-backed logins need instructions for the tool that owns the credentials.
+ * @param {any} account  one entry of status.accounts
+ * @returns {{ text: string, hint: string|null }|null}
+ */
+export function quotaSignIn(account) {
+  var a = account || {};
+  if (a.disabled || a.backend || refusedUpstream(a)) return null;
+  var hint = fileSignInHint(a);
+  if (!needsSignIn(a) && !hint) return null;
+  return { text: 'Signed out \u00b7 Sign in again', hint: hint };
 }
 
 /**
@@ -3431,7 +3460,7 @@ export function quotaRow(account, ctx) {
 
   var u = a.usage || {};
   return {
-    key: cardNoteKey(a), name: String(a.name), account: a, current: current, exhausted: exhausted,
+    key: cardNoteKey(a), name: String(a.name), label: quotaLabel(a), signIn: quotaSignIn(a), account: a, current: current, exhausted: exhausted,
     backAt: latest ? latest.resetAt : null, backLabel: latest ? latest.label : null,
     chips: chips, quiet: quiet, sub: sub, cells: cells,
     extra: meters.extra.map(function (m) { return quotaCell(m, null, at); }),
@@ -5020,7 +5049,7 @@ const SHARED_HELPERS = [
   meterTone, quotaMeter, exhaustedMeter, fableLabel, statesWindows, accountMeters, accountQuotaExhausted, poolSummary, accountGroup, groupLabel, providerTabs,
   servingOnExtraUsage, fmtUntil, resolveSwitchThreshold, resolveFleetThreshold, resolveMaxUsage, accountState, sharedUsage, sharedLimitReached, resetPlan, overviewFleet, trafficScale, requestStrip,
   homeClock, homeWhen, homeDayPart, homeSignedOut, homeGroups, homeHeadline, homeAlert, homeRunout, homePct, homeBroken, homeUsage, homeMoney, homeCost, homeAccountRow, homePoolRow, homeEvents,
-  accountStatusText, accountInState, accountFilter, accountCard, isCurrentAccount, quotaCell, quotaRow, nextQuotaSort, quotaSection, parseTs, fmtAgo,
+  accountStatusText, accountInState, accountFilter, accountCard, isCurrentAccount, quotaCell, quotaRow, quotaLabel, quotaSignIn, nextQuotaSort, quotaSection, parseTs, fmtAgo,
   mergeLogEvents, filterLogEvents, logEventFailed, logStatusChip, logSearchMatch, logTime, logRow, logEventClient, logEventTone, logReading, logCountText,
   providerTone, needsSignIn, fileSignInHint, isLoopbackHost, signInRequest, signInPlan, signInStatusOutcome, removeRequest, removeOutcome,
   clientKeyRequest, clientKeyOutcome, clientKeySetup, clientKeyCheckOutcome,
@@ -5178,6 +5207,9 @@ const PAGE = `<!doctype html>
   .q-th.num { padding-left: 48px; }
   .q-row:hover { background: var(--panel); }
   .q-row.is-current { box-shadow: inset 2px 0 0 var(--text); }
+  .q-row.needs-signin { outline: 2px solid var(--warn); outline-offset: -2px; border-radius: 6px; }
+  .q-warn { font-size: 12px; line-height: 18px; color: var(--warn); margin: 4px 0 0 20px; overflow-wrap: anywhere; }
+  .q-warn strong { font-weight: 600; }
   .q-row.is-spent .q-mtr:not(.bad) .q-mp { color: var(--faint); }
   .q-row.is-spent .q-mtr:not(.bad) .q-bar i { background: var(--line2); }
   .q-line { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
@@ -5698,6 +5730,7 @@ const PAGE = `<!doctype html>
     .q-tr { grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 12px 16px; padding: 12px 0; }
     .q-acct { grid-column: 1 / -1; }
     .q-act { grid-column: 1 / -1; align-items: flex-start; }
+    .q-row.needs-signin { padding-inline: 8px; }
     .q-row.is-current { box-shadow: none; }
     .q-ml { display: block; }
     .q-mp { font-size: 15px; }
@@ -7135,12 +7168,12 @@ ${SHARED_HELPERS}
   // Draws a row, and its drawer under it when it is open, into the table.
   function quotaRowInto(table, row, section, s) {
     var open = !!expanded['row:' + row.key];
-    var el0 = el('div', 'q-tr q-row' + (row.current ? ' is-current' : '') + (row.exhausted ? ' is-spent' : ''));
+    var el0 = el('div', 'q-tr q-row' + (row.current ? ' is-current' : '') + (row.exhausted ? ' is-spent' : '') + (row.signIn ? ' needs-signin' : ''));
     el0.setAttribute('role', 'row');
     var who = el('div', 'q-acct');
     who.setAttribute('role', 'cell');
     var line = el('div', 'q-line');
-    var name = quotaControl('open:' + row.key, button('q-name mono', row.name, function () {
+    var name = quotaControl('open:' + row.key, button('q-name mono', row.label, function () {
       expanded['row:' + row.key] = !expanded['row:' + row.key];
       quotaRender();
     }));
@@ -7153,6 +7186,13 @@ ${SHARED_HELPERS}
       line.appendChild(chip);
     });
     who.appendChild(line);
+    if (row.signIn) {
+      var warn = el('div', 'q-warn');
+      warn.setAttribute('role', 'status');
+      warn.appendChild(el('strong', '', row.signIn.text));
+      if (row.signIn.hint) warn.appendChild(el('span', '', ' ' + row.signIn.hint));
+      who.appendChild(warn);
+    }
     var sub = el('div', 'q-sub' + (row.sub.tone ? ' ' + row.sub.tone : ''), row.sub.lead);
     if (row.sub.text.length > row.sub.lead.length) sub.appendChild(el('span', 'q-more', row.sub.text.slice(row.sub.lead.length)));
     if (row.exhausted && row.backAt != null) sub.appendChild(el('span', '', ' · back ' + fmtClock(row.backAt)));
