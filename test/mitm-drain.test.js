@@ -70,7 +70,7 @@ test('a draining proxy refuses an intercepted request with the 503, and never re
     assert.match(res.headers['retry-after'] ?? '', /^\d+$/);
     assert.equal(res.headers.connection, 'close');
     const body = JSON.parse(res.text);
-    assert.equal(body.error.type, 'overloaded_error');
+    assert.equal(body.error.type, 'api_error');
     assert.equal(body.error.details.error_code, 'draining');
     assert.equal(upstreamHits, 0, 'the refused request never reached the upstream');
     assert.equal(drain.status().inFlight, 0, 'a refused request is not counted');
