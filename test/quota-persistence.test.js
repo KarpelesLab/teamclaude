@@ -1203,7 +1203,7 @@ test('a spend-capped account with no session window stays out after a 0-reset pr
 // past restore is far longer than any hold the live path arms.
 const FAR = [['1e15', 1e15], ['1e300', 1e300]];
 
-test('a saved rejection stamped far in the future expires once restored', { todo: 'a far-future stamp locks an account out' }, t => {
+test('a saved rejection stamped far in the future expires once restored', t => {
   const got = {}, want = {};
   for (const [label, seenAt] of [['null', null], ...FAR]) {
     t.mock.timers.reset();
@@ -1218,7 +1218,7 @@ test('a saved rejection stamped far in the future expires once restored', { todo
   assert.deepEqual(got, want);
 });
 
-test('a saved spent family reading stamped far in the future is revalidated once restored', { todo: 'a far-future stamp locks a family out' }, t => {
+test('a saved spent family reading stamped far in the future is revalidated once restored', t => {
   const got = {}, want = {};
   for (const [key, model] of [['unified7dSonnet', SONNET], ['unified7dFable', FABLE]]) {
     for (const [label, seenAt] of [['null', null], ...FAR]) {
@@ -1256,7 +1256,7 @@ function restoredRedeemer(hold) {
   return { am, claimed };
 }
 
-test('a saved Claude reset hold far in the future ends once restored', { todo: 'a far-future hold blocks reset redemption for good' }, async t => {
+test('a saved Claude reset hold far in the future ends once restored', async t => {
   const got = {}, want = {};
   for (const [label, hold] of [['null', null], ...FAR, ['8.64e15', 8.64e15], ['a year out', NOW + 365 * DAY]]) {
     t.mock.timers.reset();
