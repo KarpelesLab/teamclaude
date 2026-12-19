@@ -260,7 +260,7 @@ test('runUpdate runs pnpm add -g for a pnpm copy, with its pnpm, its environment
   const [cmd, argv, opts] = calls[0];
   assert.equal(cmd, pnpm.bin);
   assert.deepEqual(argv, ['add', '-g', `${PKG_NAME}@2.3.4`]);
-  assert.deepEqual(opts.env, { ...pnpm.env, pnpm_config_minimum_release_age: '0' });
+  assert.equal(opts.env, pnpm.env, 'no release age is named unless one is asked for');
   // The home directory where there is one (a build sandbox may have none).
   assert.equal(opts.cwd, homedir() && existsSync(homedir()) ? homedir() : undefined);
   assert.equal(opts.timeout, 180000);
