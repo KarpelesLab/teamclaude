@@ -322,6 +322,7 @@ teamclaude status            # Show live proxy status (requires running server)
 teamclaude attach            # Open the live dashboard against a running server
 teamclaude dashboard         # Open the web dashboard in the browser (needs server)
 teamclaude service install   # Run the proxy as a login service (uninstall/status/print)
+teamclaude encryption setup  # Encrypt the config's credentials under a stored key (status/on/off)
 teamclaude switch [name]     # Prefer an account; no name lists them (needs server)
 teamclaude statusline        # Claude Code status line: account, usage, move advice
 teamclaude stop-hook         # Claude Code Stop hook: notice when move advice applies
