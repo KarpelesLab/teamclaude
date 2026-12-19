@@ -27,6 +27,7 @@ import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from
 import { isSelfProxy } from './upstream-proxy.js';
 import { stripsAdvisorTool } from './tool-sanitize.js';
 import { envVar } from './brand.js';
+import { LONGEST_RESET_HOLD_MS } from './claude-resets.js';
 import { accountCredit, cycleBounds, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
 /** @typedef {import('./session-advice.js').SessionAdviceConfig} SessionAdviceConfig */
@@ -274,6 +275,14 @@ const isPlainObject = v => v != null && typeof v === 'object' && !Array.isArray(
 const DATE_MAX_MS = 8.64e15;
 // The shared windows a per-window status header can name.
 const STATUS_WINDOWS = ['5h', '7d'];
+// How far a saved stamp may sit ahead of the restoring clock and still count as
+// written by a clock that ran ahead of this one; a saved hold gets this plus
+// the longest hold the live path arms. Past that the value cannot have come
+// from the live path and would hold its account, family or fleet out for good,
+// so it restores as absent.
+const RESTORE_SKEW_MS = 2 * 60 * 60 * 1000;
+/** @param {unknown} v */
+const restoredStamp = v => (isFiniteNumber(v) && v <= Date.now() + RESTORE_SKEW_MS ? v : null);
 /** @param {(v: unknown) => boolean} check */
 const keptIf = check => (/** @type {unknown} */ v) => (check(v) ? v : null);
 
@@ -297,17 +306,16 @@ const RESTORED_QUOTA_VALUES = {
   unified7dSonnet: keptIf(isFiniteNumber), unified7dFable: keptIf(isFiniteNumber),
   unified5hReset: restoredResetMs, unified7dReset: restoredResetMs,
   unified7dSonnetReset: restoredResetMs, unified7dFableReset: restoredResetMs,
-  unified5hSeenAt: keptIf(isFiniteNumber), unified7dSeenAt: keptIf(isFiniteNumber),
-  unified7dSonnetSeenAt: keptIf(isFiniteNumber), unified7dFableSeenAt: keptIf(isFiniteNumber),
-  unifiedStatusSeenAt: keptIf(isFiniteNumber),
+  unified5hSeenAt: restoredStamp, unified7dSeenAt: restoredStamp,
+  unified7dSonnetSeenAt: restoredStamp, unified7dFableSeenAt: restoredStamp,
+  unifiedStatusSeenAt: restoredStamp,
   // Anything else restores as null: a verdict naming no window, which any reset ends.
   unifiedStatusWindows: keptIf(v => Array.isArray(v) && v.length > 0 && v.every(w => STATUS_WINDOWS.includes(w))),
   tokensRemaining: keptIf(isFiniteNumber), requestsRemaining: keptIf(isFiniteNumber),
   resetsAt: keptIf(v => typeof v === 'string'),
   sessionWindowStated: keptIf(v => typeof v === 'boolean'),
   weeklyWindowStated: keptIf(v => typeof v === 'boolean'),
-  // A hold past the Date range throws when rendered, as a reset does.
-  claudeResetHoldUntil: keptIf(v => isFiniteNumber(v) && v <= DATE_MAX_MS),
+  claudeResetHoldUntil: keptIf(v => isFiniteNumber(v) && v <= Date.now() + RESTORE_SKEW_MS + LONGEST_RESET_HOLD_MS),
 };
 
 /**

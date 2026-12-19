@@ -21,6 +21,20 @@
 // proxy that is going away, short enough that a restart is picked up quickly.
 export const DRAIN_RETRY_AFTER_SECONDS = 5;
 
+// The `error.type` of a refused request. Not `overloaded_error`, which it used
+// to be: that is Anthropic's word for a model that is out of capacity, and
+// Claude Code answers a few of those in a row by moving the conversation to
+// its fallback model ("Switched to Opus 5.5 due to high demand for Fable 5.2").
+// A proxy that is restarting is no reason to change model, and the fallback
+// model's request would be refused just the same. Seen with Claude Code
+// 2.1.350 and a `fallbackModel` set: 45 seconds of `overloaded_error` 503s
+// moved the turn to the fallback model at the third refusal, and it was
+// answered by that model once the proxy took requests again; the same 503s
+// with `api_error` were retried on the model the turn asked for, for two
+// minutes as well as for 45 seconds. What the message says does not matter to
+// it, and a dropped connection does not move it either.
+export const DRAIN_ERROR_TYPE = 'api_error';
+
 /** @typedef {ReturnType<typeof createDrainState>} DrainState */
 
 /**

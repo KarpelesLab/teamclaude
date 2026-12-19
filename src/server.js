@@ -24,7 +24,7 @@ import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, 
 import { matchAccounts } from './identity.js';
 import { tunnelTls } from './sx.js';
 import { createEgressGuard } from './egress-guard.js';
-import { createDrainState, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
+import { createDrainState, DRAIN_RETRY_AFTER_SECONDS, DRAIN_ERROR_TYPE } from './drain.js';
 import { resolveCompactBeforeSwitch, decideCompactBeforeSwitch, promptTooLongBody } from './compact-before-switch.js';
 import { isRoutingFailure, describeRouting } from './account-routing.js';
 import { safeLine } from './safe-text.js';
@@ -2519,7 +2519,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         res.end(JSON.stringify({
           type: 'error',
           error: {
-            type: 'overloaded_error',
+            type: DRAIN_ERROR_TYPE,
             message: 'The proxy is draining (shutting down or in maintenance). Retry shortly.',
             details: { error_code: 'draining' },
           },
