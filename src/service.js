@@ -14,6 +14,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
+import { pnpmServiceDirs } from './pnpm.js';
 
 export const LABEL = 'com.karpeleslab.teamclaude';
 export const UNIT_NAME = 'teamclaude.service';
@@ -82,9 +83,15 @@ export function resolveExec({
  * shell rc adds it. Include it when it exists so a freshly installed service
  * can find the binary. An agent installed before this still works: the warmer
  * checks the same directory itself at spawn time.
+ *
+ * A copy pnpm installed needs two more to update itself: pnpm's global bin
+ * directory, without which pnpm refuses every global command, and the
+ * directory of the `pnpm` on the installing shell's PATH (`pathEnv`), which is
+ * not next to `node` the way npm is. A service installed before this finds a
+ * pnpm in its own home at update time, or falls back to the notice.
  */
-export function servicePath({ node, entry, home = homedir(), exists = existsSync }) {
-  const dirs = [dirname(node), dirname(entry), '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+export function servicePath({ node, entry, home = homedir(), exists = existsSync, pathEnv = process.env.PATH || '' }) {
+  const dirs = [dirname(node), dirname(entry), ...pnpmServiceDirs({ entry, pathEnv, exists }), '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
   const localBin = home ? join(home, '.local', 'bin') : '';
   if (localBin && exists(localBin)) dirs.push(localBin);
   return [...new Set(dirs.filter(Boolean))].join(':');

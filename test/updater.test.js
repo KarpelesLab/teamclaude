@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  compareVersions, installKind, fetchLatestVersion, checkForUpdate, runUpdate, autoUpdate, isReleaseVersion,
-  resolveVersionLabel, updateAvailableFromCache, updateCommandFor, PKG_NAME,
+  compareVersions, installKind, installInfo, fetchLatestVersion, checkForUpdate, runUpdate, autoUpdate, isReleaseVersion,
+  resolveVersionLabel, updateAvailableFromCache, updateCommandFor, manualUpdateCommand, pnpmReleaseAge, PKG_NAME,
 } from '../src/updater.js';
 
 // ── compareVersions ─────────────────────────────────────────
@@ -61,6 +61,110 @@ test('updateCommandFor names pnpm for a pnpm copy and teamclaude update otherwis
   assert.equal(updateCommandFor('pnpm'), `pnpm add -g ${PKG_NAME}@latest`);
   assert.equal(updateCommandFor('global'), 'teamclaude update');
   assert.equal(updateCommandFor('local'), 'teamclaude update');
+  assert.equal(manualUpdateCommand({ kind: 'pnpm' }), `pnpm add -g ${PKG_NAME}@latest`);
+  assert.equal(manualUpdateCommand({ kind: 'global' }), `npm install -g ${PKG_NAME}@latest`);
+  assert.equal(manualUpdateCommand(null), `npm install -g ${PKG_NAME}@latest`);
+});
+
+// ── a pnpm copy: where it is, and whether pnpm may update it in place ─────
+
+// pnpm 11 keeps a global package's real path in its store, with no `.pnpm`
+// segment, and gives each global package a group directory of its own. Only the
+// path the copy was launched by says where it was installed. Such a copy read
+// as 'local' again, with the same wrong advice as before.
+const GROUPED = {
+  home: '/Users/x/Library/pnpm',
+  modules: '/Users/x/Library/pnpm/global/v11/4323d43b/node_modules',
+  real: '/Users/x/Library/pnpm/store/v11/links/@karpeleslab/teamclaude/1.1.35/32b0e88c/node_modules/@karpeleslab/teamclaude',
+  globalRoot: '/Users/x/Library/pnpm/global/v11',
+};
+const CLASSIC = {
+  home: '/home/x/.local/share/pnpm',
+  modules: '/home/x/.local/share/pnpm/global/5/node_modules',
+  real: '/home/x/.local/share/pnpm/global/5/node_modules/.pnpm/@karpeleslab+teamclaude@1.1.25/node_modules/@karpeleslab/teamclaude',
+  globalRoot: '/home/x/.local/share/pnpm/global/5/node_modules',
+};
+
+/**
+ * installInfo's arguments for a copy laid out as `layout`, launched through
+ * the node_modules it was installed into, with `spec` recorded beside it and a
+ * pnpm that names `globalRoot`. `calls` counts what was asked of npm and pnpm.
+ */
+function pnpmCopy(layout, { spec = '1.1.35', pnpm = true, globalRoot = layout.globalRoot, calls = { npm: 0, root: 0 } } = {}) {
+  const launched = `${layout.modules}/${PKG_NAME}`;
+  const found = { bin: `${layout.home}/bin/pnpm`, env: { PATH: `${layout.home}/bin` } };
+  return {
+    calls, found,
+    opts: {
+      root: layout.real,
+      entry: `${launched}/src/index.js`,
+      exists: (p) => p === `${layout.modules}/.modules.yaml`,
+      realpath: (p) => (p === launched ? layout.real : p),
+      read: (p) => {
+        if (spec != null && p === `${layout.modules.replace(/\/node_modules$/, '')}/package.json`) return JSON.stringify({ dependencies: { [PKG_NAME]: spec } });
+        throw new Error('ENOENT');
+      },
+      globalRoot: () => { calls.npm++; return '/usr/lib/node_modules'; },
+      locate: ({ home }) => (pnpm && home === layout.home ? found : null),
+      pnpmRoot: async (which) => { calls.root++; assert.equal(which, found); return globalRoot; },
+    },
+  };
+}
+
+test('installKind recognizes pnpm\'s grouped global layout, by the path it was launched by or by its real path', async () => {
+  const { opts, calls } = pnpmCopy(GROUPED);
+  assert.equal(await installKind(opts), 'pnpm');
+  assert.equal(await installKind({ ...opts, entry: `${GROUPED.real}/src/index.js` }), 'pnpm', 'the store path alone says pnpm');
+  assert.deepEqual(calls, { npm: 0, root: 0 }, 'the kind costs no probe');
+});
+
+test('installInfo: a pnpm global install of a release is updated in place, with the pnpm that owns it', async () => {
+  for (const layout of [GROUPED, CLASSIC]) {
+    const { opts, found, calls } = pnpmCopy(layout);
+    assert.deepEqual(await installInfo(opts), { kind: 'pnpm', manager: 'pnpm', inPlace: true, why: null, pnpm: found });
+    assert.deepEqual(calls, { npm: 0, root: 1 });
+  }
+});
+
+test('installInfo: a pnpm copy that is not such an install is left to the operator, with the reason', async () => {
+  const why = async (layout, change) => {
+    const copy = pnpmCopy(layout, change);
+    const info = await installInfo(copy.opts);
+    assert.equal(info.kind, 'pnpm');
+    assert.equal(info.inPlace, false);
+    assert.equal(info.pnpm, null);
+    return info.why;
+  };
+  // Installed from somewhere other than the registry: a release would replace it.
+  assert.match(await why(GROUPED, { spec: 'github:owner/repo#0123abc' }), /^it was installed from github:owner\/repo#0123abc, not from the registry$/);
+  assert.match(await why(CLASSIC, { spec: 'file:../teamclaude' }), /not from the registry$/);
+  // No pnpm to run, or one that keeps its global packages somewhere else.
+  assert.equal(await why(GROUPED, { pnpm: false }), 'no pnpm was found to run');
+  assert.equal(await why(GROUPED, { globalRoot: '/somewhere/else/global/v11' }), 'pnpm does not name its directory as the global one');
+  assert.equal(await why(GROUPED, { globalRoot: null }), 'pnpm does not name its directory as the global one');
+  // A project's dependency: `pnpm add -g` would add a second, global copy.
+  const project = { home: null, modules: '/home/x/app/node_modules', real: '/home/x/app/node_modules/.pnpm/@karpeleslab+teamclaude@1.1.35/node_modules/@karpeleslab/teamclaude', globalRoot: '/home/x/app/node_modules' };
+  const dep = pnpmCopy(project);
+  assert.equal((await installInfo(dep.opts)).why, 'it is not in pnpm\'s global directory');
+  assert.equal(dep.calls.root, 0, 'pnpm is not even asked');
+  // Launched by its store path: nothing says where it was installed.
+  const loose = pnpmCopy(GROUPED);
+  assert.equal((await installInfo({ ...loose.opts, entry: `${GROUPED.real}/src/index.js` })).why, 'it is not in pnpm\'s global directory');
+});
+
+test('installInfo: an unknown specifier does not block a pnpm global install', async () => {
+  const { opts } = pnpmCopy(CLASSIC, { spec: null });
+  assert.equal((await installInfo(opts)).inPlace, true);
+});
+
+test('installInfo: npm copies read as before', async () => {
+  const gRoot = '/usr/lib/node_modules';
+  const none = { exists: () => false, realpath: (p) => p, read: () => { throw new Error('ENOENT'); }, locate: () => { throw new Error('no pnpm is looked for'); } };
+  assert.deepEqual(await installInfo({ root: `${gRoot}/${PKG_NAME}`, entry: null, globalRoot: () => gRoot, ...none }),
+    { kind: 'global', manager: 'npm', inPlace: true, why: null, pnpm: null });
+  assert.deepEqual(await installInfo({ root: `/home/x/app/node_modules/${PKG_NAME}`, entry: null, globalRoot: () => gRoot, ...none }),
+    { kind: 'local', manager: null, inPlace: false, why: null, pnpm: null });
+  assert.equal((await installInfo({ root: '/opt/src', entry: null, globalRoot: () => gRoot, ...none })).kind, 'unknown');
 });
 
 // ── fetchLatestVersion ───────────────────────────────────────
@@ -144,6 +248,87 @@ test('runUpdate resolves false when npm fails', async () => {
   assert.equal(await runUpdate('2.3.4', { spawnImpl: fakeSpawn([], { code: 1 }) }), false);
   assert.equal(await runUpdate('2.3.4', { spawnImpl: fakeSpawn([], { error: new Error('ENOENT') }) }), false);
   assert.equal(await runUpdate('2.3.4', { spawnImpl: () => { throw new Error('ENOENT'); } }), false);
+});
+
+// A copy pnpm installed is updated by that pnpm, in the environment it needs
+// (its global bin directory on PATH, or it refuses every global command) and
+// from the home directory, where no project's `packageManager` pin applies.
+test('runUpdate runs pnpm add -g for a pnpm copy, with its pnpm, its environment and a neutral directory', async () => {
+  const calls = [];
+  const pnpm = { bin: '/Users/x/Library/pnpm/bin/pnpm', env: { PATH: '/Users/x/Library/pnpm/bin:/usr/bin', PNPM_HOME: '/Users/x/Library/pnpm' } };
+  assert.equal(await runUpdate('2.3.4', { spawnImpl: fakeSpawn(calls), pnpm }), true);
+  const [cmd, argv, opts] = calls[0];
+  assert.equal(cmd, pnpm.bin);
+  assert.deepEqual(argv, ['add', '-g', `${PKG_NAME}@2.3.4`]);
+  assert.equal(opts.env, pnpm.env, 'no release age is named unless one is asked for');
+  // The home directory where there is one (a build sandbox may have none).
+  assert.equal(opts.cwd, homedir() && existsSync(homedir()) ? homedir() : undefined);
+  assert.equal(opts.timeout, 180000);
+  assert.equal(calls.length, 1, 'npm is not run as well');
+  assert.equal(await runUpdate('2.3.4', { spawnImpl: fakeSpawn([], { code: 1 }), pnpm }), false);
+  assert.equal(await runUpdate('1.2.3 || evil', { spawnImpl: fakeSpawn(calls), pnpm }), false);
+  assert.equal(calls.length, 1, 'a version that is not a release reaches pnpm no more than npm');
+});
+
+// pnpm 11 can hold a release back until it is old enough. pnpm's own setting
+// stays in charge of that unless the operator names an age for this package's
+// update. In its environment, not as a flag: a pnpm that predates the setting
+// ignores a variable, and may refuse an option it does not know.
+test('runUpdate tells pnpm what release age to require, or nothing at all', async () => {
+  const pnpm = { bin: 'pnpm', env: { PATH: '/p/bin' } };
+  const envFor = async (releaseAge) => {
+    const calls = [];
+    await runUpdate('2.3.4', { spawnImpl: fakeSpawn(calls), pnpm, ...(releaseAge === undefined ? {} : { releaseAge }) });
+    assert.deepEqual(calls[0][1], ['add', '-g', `${PKG_NAME}@2.3.4`], 'never a flag');
+    return calls[0][2].env;
+  };
+  assert.equal(await envFor(undefined), pnpm.env, 'unset: pnpm\'s own setting is left in charge');
+  assert.equal(await envFor(null), pnpm.env, 'inherit: pnpm\'s own setting is left in charge');
+  assert.equal((await envFor(0)).pnpm_config_minimum_release_age, '0');
+  assert.equal((await envFor(1440)).pnpm_config_minimum_release_age, '1440');
+  // npm is told nothing: the setting is pnpm's.
+  const calls = [];
+  await runUpdate('2.3.4', { spawnImpl: fakeSpawn(calls), releaseAge: 1440 });
+  assert.equal(calls[0][2].env, undefined);
+});
+
+test('pnpmReleaseAge reads pnpmMinimumReleaseAge: minutes, and pnpm\'s own setting (null) for anything else', () => {
+  for (const config of [undefined, null, {}, { pnpmMinimumReleaseAge: undefined }, { pnpmMinimumReleaseAge: 'inherit' }, { pnpmMinimumReleaseAge: -5 }, { pnpmMinimumReleaseAge: 'soon' }, { pnpmMinimumReleaseAge: '' }, { pnpmMinimumReleaseAge: true }]) {
+    assert.equal(pnpmReleaseAge(config), null, JSON.stringify(config));
+  }
+  assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: 0 }), 0);
+  assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: '0' }), 0);
+  assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: 1440 }), 1440);
+  assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: '60' }), 60);
+  assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: 90.7 }), 90);
+});
+
+// A release pnpm declines for its age is not a failure of the update. Its
+// output is passed through, and the refusal is told from a failure.
+test('runUpdate passes pnpm\'s output through and reports a release pnpm holds back', async () => {
+  const run = async (text, code) => {
+    let child;
+    const spawnImpl = () => {
+      child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      return child;
+    };
+    const seen = { out: '', err: '' };
+    let held = 0;
+    const pending = runUpdate('2.3.4', {
+      spawnImpl, pnpm: { bin: 'pnpm', env: {} }, onHeld: () => { held++; },
+      out: { write: (c) => { seen.out += c; } }, err: { write: (c) => { seen.err += c; } },
+    });
+    child.stdout.emit('data', Buffer.from('Progress: resolved 1\n'));
+    child.stderr.emit('data', text);
+    child.emit('exit', code);
+    return { ok: await pending, held, seen };
+  };
+  const refusal = 'Error: ERR_PNPM_NO_MATURE_MATCHING_VERSION\n  1 version does not meet the minimumReleaseAge constraint\n';
+  assert.deepEqual(await run(refusal, 1), { ok: false, held: 1, seen: { out: 'Progress: resolved 1\n', err: refusal } });
+  assert.deepEqual((await run('ERR_PNPM_FETCH_404\n', 1)).held, 0, 'another failure is a failure');
+  assert.deepEqual((await run(refusal, 0)).held, 0, 'and a success is a success, whatever was printed');
 });
 
 // The install runs inside `server --headless`, the one process every client
@@ -240,6 +425,80 @@ test('autoUpdate points a pnpm copy at pnpm and installs nothing', async () => {
     assert.equal(installed, 0);
     assert.equal(logs.length, 1);
     assert.match(logs[0], /Update available: 1\.0\.0 → 2\.0\.0\. Run: pnpm add -g @karpeleslab\/teamclaude@latest$/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('autoUpdate updates a pnpm global install with pnpm', async () => {
+  const root = nonGitRoot();
+  const logs = [];
+  const installs = [];
+  const pnpm = { bin: '/p/bin/pnpm', env: {} };
+  try {
+    const res = await autoUpdate({
+      root, uid: 1000, log: (m) => logs.push(m),
+      check: async () => ({ current: '1.0.0', latest: '2.0.0', updateAvailable: true }),
+      kind: async () => ({ kind: 'pnpm', manager: 'pnpm', inPlace: true, why: null, pnpm }),
+      install: async (v, opts) => { installs.push([v, opts.pnpm, opts.releaseAge]); return true; },
+    });
+    assert.equal(res.updated, true);
+    assert.deepEqual(installs, [['2.0.0', pnpm, null]], 'pnpm\'s own release age is left in charge unless the config says otherwise');
+    assert.match(logs.at(-1), /Updated to 2\.0\.0\. Restart teamclaude/);
+    for (const [setting, expected] of [[0, 0], [1440, 1440], ['inherit', null]]) {
+      installs.length = 0;
+      await autoUpdate({
+        root, uid: 1000, log: () => {}, config: { pnpmMinimumReleaseAge: setting },
+        check: async () => ({ current: '1.0.0', latest: '2.0.0', updateAvailable: true }),
+        kind: async () => ({ kind: 'pnpm', manager: 'pnpm', inPlace: true, why: null, pnpm }),
+        install: async (v, opts) => { installs.push(opts.releaseAge); return true; },
+      });
+      assert.deepEqual(installs, [expected]);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('autoUpdate says so when pnpm holds the release back, and names pnpm when it fails', async () => {
+  const root = nonGitRoot();
+  const run = async (install) => {
+    const logs = [];
+    const res = await autoUpdate({
+      root, uid: 1000, log: (m) => logs.push(m),
+      check: async () => ({ current: '1.0.0', latest: '2.0.0', updateAvailable: true }),
+      kind: async () => ({ kind: 'pnpm', manager: 'pnpm', inPlace: true, why: null, pnpm: { bin: 'pnpm', env: {} } }),
+      install,
+    });
+    return { res, last: logs.at(-1) };
+  };
+  try {
+    const held = await run(async (_v, opts) => { opts.onHeld(); return false; });
+    assert.equal(held.res.updated, false);
+    assert.equal(held.res.held, true);
+    assert.match(held.last, /pnpm is holding 2\.0\.0 back until it is older \(pnpm's own minimumReleaseAge, or pnpmMinimumReleaseAge where that is set\)\. It is tried again at the next check\.$/);
+    const failed = await run(async () => false);
+    assert.equal(failed.res.held, undefined);
+    assert.match(failed.last, /Auto-update failed\. Run manually: pnpm add -g @karpeleslab\/teamclaude@latest$/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// A version with a suffix is somebody's own build (a fork, a branch with
+// patches). compareVersions ignores the suffix, so the next release reads as
+// newer, and installing it would undo the build without being asked.
+test('autoUpdate never replaces a copy whose version is not a plain release', async () => {
+  const root = nonGitRoot();
+  try {
+    for (const how of ['global', { kind: 'pnpm', manager: 'pnpm', inPlace: true, why: null, pnpm: { bin: 'pnpm', env: {} } }]) {
+      const logs = [];
+      let installed = 0;
+      const res = await autoUpdate({
+        root, uid: 1000, log: (m) => logs.push(m),
+        check: async () => ({ current: '1.1.35-local.2', latest: '1.1.36', updateAvailable: true }),
+        kind: async () => how,
+        install: () => { installed++; return true; },
+      });
+      assert.equal(res.notified, true);
+      assert.equal(installed, 0);
+      assert.equal(logs.length, 1);
+      assert.match(logs[0], /Update available: 1\.1\.35-local\.2 → 1\.1\.36\. This copy is not a published release, so it is not replaced automatically\. To replace it: (npm install|pnpm add) -g @karpeleslab\/teamclaude@latest$/);
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

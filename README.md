@@ -18,7 +18,7 @@ It sits between the coding agent and the provider's API, holds several accounts,
 Node.js 20+ required.
 
 ```bash
-npm install -g @karpeleslab/teamclaude
+npm install -g @karpeleslab/teamclaude    # or: pnpm add -g @karpeleslab/teamclaude
 
 teamclaude login     # browser OAuth, run it once per account
 teamclaude server    # start the proxy, shows the TUI
