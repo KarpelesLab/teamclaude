@@ -252,6 +252,16 @@ test('missing, ambiguous and changed-provider identities drop pins but keep thre
   assert.equal(anonymous.exportAffinityState().sessions.length, 0);
 });
 
+// The unresolvable pin comes first so a restore that gives up on the row loses the one after it.
+test('a pin on an account that no longer resolves is dropped alone; the session keeps its other pins', () => {
+  const tracker = new SessionTracker({ now: () => 100 });
+  tracker.restoreAffinity(roundTrip(snapshot(row({ pins: [
+    { bucket: 'gone', account: { id: 'removed', provider: 'anthropic' }, at: 90 },
+    { bucket: 'unified7d', account: identify(1), at: 90 }] }))), resolve);
+  assert.equal(tracker.pinnedAccount(KEY, 'gone'), null);
+  assert.equal(tracker.pinnedAccount(KEY, 'unified7d'), 1);
+});
+
 // Disabling an account leaves the pins on it in place while the server runs;
 // a restart in between must not be what loses them.
 test('a pin on a disabled account is saved and restored dormant, and serves again once the account is enabled', () => {

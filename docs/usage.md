@@ -322,6 +322,7 @@ teamclaude status            # Show live proxy status (requires running server)
 teamclaude attach            # Open the live dashboard against a running server
 teamclaude dashboard         # Open the web dashboard in the browser (needs server)
 teamclaude service install   # Run the proxy as a login service (uninstall/status/print)
+teamclaude encryption setup  # Encrypt the config's credentials under a stored key (status/on/off)
 teamclaude switch [name]     # Prefer an account; no name lists them (needs server)
 teamclaude statusline        # Claude Code status line: account, usage, move advice
 teamclaude stop-hook         # Claude Code Stop hook: notice when move advice applies
@@ -349,7 +350,7 @@ teamclaude warmup rolling 15:30 --timezone Europe/Moscow
 teamclaude api <path>        # Call an API endpoint with account credentials
 teamclaude callback login    # Sign in to callback.net: keep OAuth tokens in step across your installs
 teamclaude callback status   # (also: sync, logout) — see docs/accounts.md
-teamclaude update            # Check npm for a newer teamclaude and install it
+teamclaude update            # Check for a newer teamclaude and install it (npm or pnpm, whichever installed it)
 teamclaude version           # Print the installed version
 teamclaude help              # Show all commands
 ```
@@ -403,7 +404,7 @@ curl -X POST http://localhost:3456/teamclaude/drain   -H "x-api-key: $KEY"
 curl -X POST http://localhost:3456/teamclaude/undrain -H "x-api-key: $KEY"
 ```
 
-- While draining, a new request to the forwarded API routes gets `503` with a `retry-after` header and `Connection: close`. The body is `{"type":"error","error":{"type":"overloaded_error","message":"…","details":{"error_code":"draining"}}}`, so a client can retry once the proxy is back. Streams already open run to their end.
+- While draining, a new request to the forwarded API routes gets `503` with a `retry-after` header and `Connection: close`. The body is `{"type":"error","error":{"type":"api_error","message":"…","details":{"error_code":"draining"}}}`, so a client can retry once the proxy is back. The type is deliberately not `overloaded_error` (it was, through 1.1.35): that means a model out of capacity, and Claude Code with a `fallbackModel` moves the conversation to that model after a few of them in a row, so a drain of more than a few seconds left sessions on the fallback model for the rest of their turn. A `503` with `api_error` is retried on the model the request asked for. Streams already open run to their end.
 - The control routes still answer while draining, so `undrain` works. `GET /teamclaude/status` carries `drain: { draining, since, inFlight }`, where `since` is when the drain began and `inFlight` is the number of requests still running.
 - Drain is runtime state. It is not written to the config, and a restart clears it. Only the shared `proxy.apiKey` and the operator's own loopback calls may drain or undrain; a `proxy.clientKeys` entry gets `403`, scoped or not.
 - The count covers the requests the forwarding listener admits, including ones intercepted in [MITM mode](proxy-modes.md#mitm-proxy-mode-default), until the proxy has finished with each one. It does not cover blind CONNECT tunnels, the WebSocket channel that Remote Control opens, or absolute-form forward-proxy requests. None of those is refused during a drain either, and all of them are cut when the process exits.
@@ -547,9 +548,20 @@ The spend is kept in memory. With usage history on, a restart reads the current 
 
 ## Auto-update
 
-When TeamClaude is installed globally via npm, it self-updates in the background: it checks the npm registry at most once a day, and when a newer version is published it runs `npm install -g @karpeleslab/teamclaude@latest` and applies it on the next launch. The check runs after a `teamclaude run` session ends and when a headless server starts. In a headless server the install runs as a background child process, so the proxy keeps serving requests while npm works (a synchronous install used to stall it for the duration). A git checkout is never touched — update that with `git pull`. Run `teamclaude update` to update on demand.
+When TeamClaude is installed globally with npm or pnpm, it self-updates in the background: it checks the npm registry at most once a day, and when a newer version is published it installs that version with the tool that installed this copy (`npm install -g @karpeleslab/teamclaude@<version>`, or `pnpm add -g` of the same) and applies it on the next launch. The check runs after a `teamclaude run` session ends and when a headless server starts. In a headless server the install runs as a background child process, so the proxy keeps serving requests while the installer works (a synchronous install used to stall it for the duration). A git checkout is never touched — update that with `git pull`. Run `teamclaude update` to update on demand.
 
-Only an npm global install is updated in place. Any other copy gets a notice when a newer version is out. A pnpm global install is recognized: the notice names `pnpm add -g @karpeleslab/teamclaude@latest`, and `teamclaude update` prints that command instead of running npm, which would install a second copy and leave the one on your PATH as it was. Update a copy that another tool installed, such as Yarn or Bun, with that tool as well.
+Only a global install of a published release is updated in place, and only by the tool that made it. Any other copy gets a notice when a newer version is out.
+
+**pnpm.** A pnpm global install is recognized in both layouts pnpm has used: the older one, where the package runs out of a `.pnpm` store under the global `node_modules`, and the one pnpm 11 introduced, where each global package has a directory of its own and runs out of pnpm's store. It is updated with `pnpm add -g`, never with npm, which would install a second copy and leave the one on your PATH as it was. Four things about that:
+
+- pnpm is looked for in the copy's own pnpm home first (`<home>/bin/pnpm`, or `<home>/pnpm` before pnpm 11) and then on `PATH`, and is run with its global bin directory on `PATH` and `PNPM_HOME` set, since it refuses every global command otherwise. So a service (`teamclaude service install`, under [Command reference](#command-reference)) updates itself even though launchd and systemd start it with neither. `teamclaude service install` also writes pnpm's directories into the unit's `PATH`; a unit written by an earlier version lacks them, which matters only when pnpm is not in its own home (one installed with Homebrew, say). Run `teamclaude service install` again to rewrite it.
+- pnpm 11 and later can hold a new release back (`minimumReleaseAge`). As seen with pnpm 12.29: left unset, pnpm applies a day to a tag or a range, so `pnpm add -g …@latest` gives the newest release that is at least a day old, and installs an exact version as asked; set in pnpm's configuration, it refuses an exact version younger than that. The update installs the exact version it just read from the registry and says nothing to pnpm about age, so an unset pnpm installs it when it is published, as npm does, and a pnpm set to hold releases back holds this one back too: that setting is there to keep a release published minutes ago off the machine, and TeamClaude's own update is no exception unless you make it one. A release pnpm declines for its age is reported as held back, not as a failure, and is tried again at the next daily check. [`pnpmMinimumReleaseAge`](configuration.md#fields) overrides pnpm's setting for that one install: a number of minutes to require instead (`pnpm_config_minimum_release_age` in the environment it runs pnpm in), `0` for none. Your other pnpm installs are not affected either way.
+- A pnpm copy that is not such an install gets the notice instead, with the reason: a project's dependency (`pnpm add -g` would add a second, global copy), a copy installed from a git repository or a tarball rather than the registry, one for which no pnpm is found, or one whose pnpm names a different global directory. `teamclaude update` prints `pnpm add -g @karpeleslab/teamclaude@latest` for these.
+- Not on Windows, where the notice is all there is: `pnpm` is a `.cmd` shim there, which needs a shell.
+
+**A build of your own.** A copy whose version is not a plain `x.y.z` (a fork or a patched branch that marks itself, such as `1.1.35-local.1`) is never replaced by a release, by npm or by pnpm: the notice and `teamclaude update` name the command that would, and leave it to you.
+
+Update a copy that another tool installed, such as Yarn or Bun, with that tool.
 
 Disable it with `TEAMCLAUDE_DISABLE_AUTOUPDATE=1` or `"autoUpdate": false` in the config.
 

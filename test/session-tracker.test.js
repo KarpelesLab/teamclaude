@@ -138,6 +138,7 @@ test('an in-flight session is never expired, even past the 1h known window', () 
   st.touch('s1', 0, SHARED, clock.t);
   clock.t += SESSION_KNOWN_TTL_MS * 2; // a 2h+ stream
   assert.equal(st.pinnedAccount('s1', SHARED, clock.t), 0, 'pin survives while in flight');
+  assert.equal(st.activeCountFor(0, clock.t), 1, 'and still counts as load on its account');
   assert.equal(st.stats(clock.t).known, 1);
   // Only after it finishes and idles out does it get forgotten.
   st.endRequest('s1', clock.t);

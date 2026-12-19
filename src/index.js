@@ -2,11 +2,12 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { createWriteStream, existsSync } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
 import { prepareKey } from './config-secrets.js';
+import { setupEncryption, enableEncryption, disableEncryption, describeEncryption } from './encryption-setup.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
@@ -56,7 +57,7 @@ import { SessionTitles } from './session-titles.js';
 import { captureEarlyConsole } from './early-log.js';
 import { RemoteControl, createAttachSession } from './tui-remote.js';
 import { SxManager } from './sx.js';
-import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installKind, updateAvailableFromCache, updateCommandFor, PKG_NAME } from './updater.js';
+import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installInfo, updateAvailableFromCache, updateCommandFor, manualUpdateCommand, isReleaseVersion, pnpmReleaseAge } from './updater.js';
 import { renderStatus, formatPercent, localAIText } from './status-renderer.js';
 import { LocalAI, resolveLocalAIConfig, localAIHome } from './local-ai.js';
 import { installOxinfer, listInstalled } from './oxinfer-install.js';
@@ -326,6 +327,10 @@ switch (command) {
     await serviceCommand();
     process.exit(0);
     break;
+  case 'encryption':
+    await encryptionCommand();
+    process.exit(0);
+    break;
   case 'probe':
     await probeCommand();
     process.exit(0);
@@ -357,7 +362,8 @@ switch (command) {
     break;
   case 'update':
     await updateCommand();
-    process.exit(0);
+    // The status the command set: a failed update is a failure to a script too.
+    process.exit(Number(process.exitCode) || 0);
     break;
   case 'callback':
     await callbackCommand();
@@ -2937,6 +2943,36 @@ function aliasCommand() {
   }
 }
 
+// ── encryption ──────────────────────────────────────────────
+
+async function encryptionCommand() {
+  const sub = args[1] || 'status';
+  // The server is what rewrites the file, on a reload or its next start.
+  const reload = async () => notifyRunningServer(await loadConfig({ applyProxy: false }));
+  try {
+    if (sub === 'setup') {
+      const done = await setupEncryption({ backend: args[2] || null, reload });
+      console.log(`Stored a new key in ${done.where}.`);
+    } else if (sub === 'on') {
+      await enableEncryption({ reload });
+    } else if (sub === 'off') {
+      await disableEncryption({ reload });
+    } else if (sub !== 'status') {
+      console.error('Usage: teamclaude encryption [status | setup [keychain|secure-enclave|systemd-creds|clevis] | on | off]');
+      process.exit(1);
+    }
+    const path = getConfigPath();
+    if (!existsSync(path)) {
+      console.log(`No config at ${path}`);
+      return;
+    }
+    for (const line of describeEncryption(JSON.parse(readFileSync(path, 'utf-8')))) console.log(line);
+  } catch (err) {
+    console.error(`teamclaude encryption ${sub}: ${/** @type {Error} */ (err).message}`);
+    process.exit(1);
+  }
+}
+
 // ── codex-config ────────────────────────────────────────────
 
 // The standing form of `run --codex --no-mitm`: the provider entry in the
@@ -3480,15 +3516,17 @@ async function updateCommand() {
   const cur = currentVersion();
   console.log(`Current version: ${cur || 'unknown'}`);
 
-  const kind = await installKind();
-  if (kind === 'git') {
+  const how = await installInfo();
+  if (how.kind === 'git') {
     console.log('This is a git checkout — update it with `git pull`, not npm.');
     return;
   }
-  // `npm install -g` would put a second copy in npm's global directory and
-  // leave this one, the one on PATH, as it is.
-  if (kind === 'pnpm') {
-    console.log(`This copy was installed with pnpm, which npm cannot update. Run: ${updateCommandFor(kind)}`);
+  // A pnpm copy is updated with pnpm: `npm install -g` would put a second copy
+  // in npm's global directory and leave this one, the one on PATH, as it is.
+  // One that pnpm cannot be run for, or that is not a global install of a
+  // registry release, is left for the operator, with the command.
+  if (how.kind === 'pnpm' && !how.inPlace) {
+    console.log(`This copy was installed with pnpm, which npm cannot update${how.why ? ` (${how.why})` : ''}. Run: ${updateCommandFor(how.kind)}`);
     return;
   }
 
@@ -3502,13 +3540,26 @@ async function updateCommand() {
     console.log(`Already up to date (latest is ${info.latest}).`);
     return;
   }
+  // A version with a suffix is a build of the operator's own: say what would
+  // replace it instead of doing it.
+  if (how.inPlace && !isReleaseVersion(info.current)) {
+    console.log(`${info.latest} is out, but this copy (${info.current}) is not a published release, so it is left as it is. To replace it: ${manualUpdateCommand(how)}`);
+    return;
+  }
 
   console.log(`Updating ${info.current} → ${info.latest} …`);
-  const ok = await runUpdate(info.latest);
+  let held = false;
+  // `pnpmMinimumReleaseAge` is the only setting this command reads; with no
+  // config, or one that cannot be read, the default applies.
+  const releaseAge = how.manager === 'pnpm' ? pnpmReleaseAge(await loadConfig({ applyProxy: false }).catch(() => null)) : null;
+  const ok = await runUpdate(info.latest, how.manager === 'pnpm' ? { pnpm: how.pnpm, releaseAge, onHeld: () => { held = true; } } : {});
   if (ok) {
     console.log(`Updated to ${info.latest}. Restart teamclaude to use the new version.`);
+  } else if (held) {
+    console.error(`pnpm is holding ${info.latest} back until it is older (${releaseAge == null ? 'its own minimumReleaseAge; "pnpmMinimumReleaseAge": 0 in the config overrides it for this update' : 'the release age "pnpmMinimumReleaseAge" asks for'}). Run this again later.`);
+    process.exitCode = 1;
   } else {
-    console.error(`Update failed. Try manually: npm install -g ${PKG_NAME}@latest`);
+    console.error(`Update failed. Try manually: ${manualUpdateCommand(how)}`);
     process.exitCode = 1;
   }
 }
@@ -3976,6 +4027,11 @@ Commands:
                       restarts on its own: install | uninstall | status | print
                       (LaunchAgent on macOS, systemd --user unit on Linux;
                       'print' writes the unit to stdout without touching anything)
+  encryption [<sub>]  Store the config's credentials encrypted under a key kept
+                      in the Secure Enclave, the login keychain or a TPM:
+                      status (default) | setup [keychain|secure-enclave|
+                      systemd-creds|clevis] | on | off. The running server, or
+                      the next to start, rewrites the file
   status [--json]     Show rich proxy/account/probe status (live)
                       Use --color=always|never to control ANSI colors
   attach              Open the live dashboard against a running server; s
@@ -4048,7 +4104,8 @@ Commands:
   local install       Download oxinfer for local AI (localAI.version), verify
                       its SHA-256 against the GitHub release, and install it
   local status        Show the local AI instance (state, pid, port, version)
-  update              Check npm for a newer teamclaude and install it
+  update              Check for a newer teamclaude and install it (with npm or
+                      pnpm, whichever installed this copy)
   version             Print the installed version
   help                Show this help
 
@@ -4161,8 +4218,8 @@ answers 403, which Claude Code reports as a dead session and demands a re-login.
 them) pins those. Held requests wait up to holdSeconds (default 120), then get a
 503. See config.example.json.
 
-A global npm install self-updates in the background (checked once/day, applied
-on the next launch). Disable with TEAMCLAUDE_DISABLE_AUTOUPDATE=1 or
+A global install made with npm or pnpm self-updates in the background (checked
+once/day, applied on the next launch). Disable with TEAMCLAUDE_DISABLE_AUTOUPDATE=1 or
 "autoUpdate": false in the config.
 
 Config: ${getConfigPath()} (a ~/.config/teamrouter.json is used when it exists)
@@ -4522,24 +4579,32 @@ function startTerminalTitleUpdater(accountManager) {
 // CLI changes take effect without a restart. A closed local port refuses the
 // connection immediately, so this is a no-op (and near-instant) when nothing is
 // running. Reload picks up new and removed accounts, credential, priority, and
-// enable/disable changes, plus eventLogging and blockedModels edits.
+// enable/disable changes, plus eventLogging and blockedModels edits. A server
+// that answers but does not reload is reported: the change then waits for its
+// next start, which may fail for the same reason.
+/** @returns {Promise<import('./encryption-setup.js').ReloadOutcome>} */
 async function notifyRunningServer(config) {
   const port = config?.proxy?.port;
-  if (!port) return;
+  if (!port) return { state: 'absent' };
+  let res;
   try {
-    const res = await fetch(`http://localhost:${port}/teamclaude/reload`, {
+    res = await fetch(`http://localhost:${port}/teamclaude/reload`, {
       method: 'POST',
       headers: { 'x-api-key': config.proxy?.apiKey || '' },
     });
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      /** @type {string[]} */
-      const parts = [];
-      if (data.added) parts.push(`+${data.added} new account`);
-      if (data.removed) parts.push(`-${data.removed} removed account`);
-      console.log(`Reloaded running server${parts.length ? ` (${parts.join(', ')})` : ''}.`);
-    }
-  } catch { /* no server running — nothing to notify */ }
+  } catch { return { state: 'absent' }; /* no server running — nothing to notify */ }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const reason = typeof data.error === 'string' ? data.error : `HTTP ${res.status}`;
+    console.error(`[TeamClaude] The running server did not reload: ${reason}`);
+    return { state: 'refused', reason };
+  }
+  /** @type {string[]} */
+  const parts = [];
+  if (data.added) parts.push(`+${data.added} new account`);
+  if (data.removed) parts.push(`-${data.removed} removed account`);
+  console.log(`Reloaded running server${parts.length ? ` (${parts.join(', ')})` : ''}.`);
+  return { state: 'reloaded' };
 }
 
 // Quick liveness probe: is something listening on the local proxy port?
