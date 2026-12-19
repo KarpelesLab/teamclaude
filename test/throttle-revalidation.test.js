@@ -94,6 +94,23 @@ test('natural hold expiry still clears state fully', () => {
   assert.equal(am.accounts[0].throttledAt, null, 'expiry must reset throttledAt too');
 });
 
+// The probe floor equals the hold, so selection reaches the account only at the
+// hold's end.
+test('a rate-limit hold binds until its last millisecond and ends exactly at rateLimitedUntil', (t) => {
+  const am = new AccountManager([oauth('a')], 0.98, { throttleProbeFloorMs: 60_000 });
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, 'now', () => now);
+  am.markRateLimited(0, 60);
+  now += 60_000 - 1;
+  assert.equal(am.unavailableReason(am.accounts[0]), 'throttled');
+  assert.equal(am.getActiveAccount(), null, 'selection does not probe it a millisecond early');
+  now += 1;
+  assert.equal(am.unavailableReason(am.accounts[0]), null);
+  assert.equal(am.accounts[0].status, 'active');
+  assert.equal(am.accounts[0].rateLimitedUntil, null);
+  assert.equal(am.getActiveAccount()?.name, 'a');
+});
+
 function exclude(account) {
   return new Set([account.index]);
 }
