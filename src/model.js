@@ -344,6 +344,26 @@ export function findFamilyBlock(patterns, family) {
     && (modelGlobMatches(p, key) || p.toLowerCase().includes(key))) || null;
 }
 
+/**
+ * Skip ignored JSON text up to its closing quote. The starting byte is
+ * unescaped, so only an odd run of backslashes can escape the next quote.
+ * Leave a lone trailing backslash for the caller to carry into the next chunk.
+ * @param {Buffer} chunk
+ * @param {number} start
+ */
+function skipStringText(chunk, start) {
+  while (start < chunk.length) {
+    const quote = chunk.indexOf(0x22, start);
+    const end = quote === -1 ? chunk.length : quote;
+    let run = 0;
+    while (end - run > start && chunk[end - run - 1] === 0x5c) run++;
+    if (run % 2 === 0) return end;
+    if (quote === -1) return end - 1;
+    start = quote + 1;
+  }
+  return chunk.length;
+}
+
 // Streaming, byte-exact locator for a TOP-LEVEL string field of a JSON object,
 // fed incrementally. It tracks JSON structure (container stack, key/value,
 // string/escape) so it ONLY matches the field at depth 1 of the root object —
@@ -370,7 +390,13 @@ export class TopLevelFieldFinder {
   /** Feed a chunk (Buffer). Returns the found value so far (string) or null. */
   push(chunk) {
     if (this.done) return this.value;
-    for (let i = 0; i < chunk.length && !this.done; i++) this.#byte(chunk[i]);
+    for (let i = 0; i < chunk.length && !this.done; i++) {
+      if (this.inStr && !this.readingKey && !this.readingValue && !this.esc) {
+        i = skipStringText(chunk, i);
+        if (i === chunk.length) break;
+      }
+      this.#byte(chunk[i]);
+    }
     return this.value;
   }
 
@@ -419,7 +445,7 @@ export class TopLevelFieldFinder {
       case 0x3a: this.awaitingKey = false; break;                  // :
       case 0x2c: this.awaitingKey = this.isObj[this.isObj.length - 1] === true; break;        // ,
       case 0x22:                                                   // string begins
-        if (this.awaitingKey && this.isObj[this.isObj.length - 1]) {
+        if (this.awaitingKey && this.#atRoot()) {
           this.readingKey = true; this.buf = [];
         } else if (this.#atRoot() && this.curKey === this.field) {
           this.readingValue = true; this.buf = [];
@@ -498,20 +524,9 @@ export class NestedFieldFinder {
   push(chunk) {
     if (this.done) return this.value;
     for (let i = 0; i < chunk.length && !this.done; i++) {
-      // Inside a string nobody reads — a message's text, a base64 image — jump
-      // to the next quote rather than walking it a byte at a time: the effort
-      // sits after `messages` and `tools`, so the whole body passes through
-      // here on nearly every request. `esc` is false at `i`, so the backslash
-      // run right before the quote decides it: odd escapes the quote, even
-      // leaves it closing the string.
       if (this.inStr && !this.reading && !this.esc) {
-        const q = chunk.indexOf(0x22, i);
-        const end = q === -1 ? chunk.length : q;
-        let run = 0;
-        while (end - run - 1 >= i && chunk[end - run - 1] === 0x5c) run++;
-        if (q === -1) { this.esc = run % 2 === 1; break; }
-        if (run % 2 === 1) { i = q; continue; }                    // escaped quote: still inside
-        i = q;                                                     // closing quote: handled below
+        i = skipStringText(chunk, i);
+        if (i === chunk.length) break;
       }
       this.#byte(chunk[i]);
     }
@@ -565,7 +580,7 @@ export class NestedFieldFinder {
       case 0x2c: { const t = this.stack[this.stack.length - 1]; if (t?.isObj) t.awaitingKey = true; break; }  // ,
       case 0x22: {                                                 // string begins
         const t = this.stack[this.stack.length - 1];
-        if (t?.isObj && t.awaitingKey) this.reading = 'key';
+        if (t?.isObj && t.awaitingKey && (this.stack.length === 1 || this.#inParent())) this.reading = 'key';
         else if (this.#inParent() && t.key === this.childKey) this.reading = 'value';
         else this.reading = null;                                  // uninteresting string: skip bytes
         this.buf = [];

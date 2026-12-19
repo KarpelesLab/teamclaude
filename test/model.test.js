@@ -184,19 +184,38 @@ test('modelLabel joins model and effort, and never shows an effort on its own', 
 
 // Feed `text` split at every position, and a byte at a time, so a boundary
 // lands inside every escape and next to every quote at least once.
-function effortAllSplits(text, parent = 'output_config') {
+function allSplits(text, makeFinder) {
   const buf = Buffer.from(text);
   const seen = new Set();
   for (let cut = 0; cut <= buf.length; cut++) {
-    const f = new NestedFieldFinder(parent, 'effort');
+    const f = makeFinder();
     f.push(buf.subarray(0, cut));
     seen.add(f.push(buf.subarray(cut)));
   }
-  const f = new NestedFieldFinder(parent, 'effort');
+  const f = makeFinder();
   for (const b of buf) f.push(Buffer.from([b]));
   seen.add(f.value);
   return [...seen];
 }
+
+function effortAllSplits(text) {
+  return allSplits(text, () => new NestedFieldFinder('output_config', 'effort'));
+}
+
+test('field finders skip escaped quotes in nested keys and values at every chunk boundary', () => {
+  for (const tail of ['', '\\', '\\\\', '\\\\\\']) {
+    const decoy = tail + '"}],"model":"fake","stream":false,"text":"' + tail;
+    const body = JSON.stringify({
+      messages: [{ [decoy]: decoy, model: 'nested', stream: false }],
+      output_config: { format: { [decoy]: decoy, effort: 'nested' }, effort: 'high' },
+      model: 'a"b',
+      stream: true,
+    });
+    assert.deepEqual(allSplits(body, () => new TopLevelFieldFinder('model')), ['a\\"b']);
+    assert.deepEqual(allSplits(body, () => new TopLevelFieldFinder('stream')), ['true']);
+    assert.deepEqual(effortAllSplits(body), ['high']);
+  }
+});
 
 test('NestedFieldFinder decodes the escapes of a value it reads', () => {
   assert.deepEqual(effortAllSplits('{"output_config":{"effort":"x\\"y\\\\z\\u00e9"}}'), ['x"y\\zé']);
