@@ -2,7 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
-import { createProxyServer } from '../src/server.js';
+
+// server.js reads the absorb cap once, at load, and these tests assume its 60 s
+// default: a cap from the shell at or above a test's Retry-After turns a relayed
+// 429 into a real inline wait of that many seconds.
+for (const prefix of ['TEAMCLAUDE_', 'TEAMROUTER_']) delete process.env[`${prefix}RATE_LIMIT_ABSORB_MAX_SECONDS`];
+const { createProxyServer } = await import('../src/server.js');
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -311,13 +316,17 @@ test('stale over-threshold quota is re-probed, not refused forever', async () =>
 
 /**
  * Drive one request through a proxy whose upstream counts its hits and answers
- * `upstreamStatus`. Returns the response, the account manager, and the bracket
- * of local time the request was made in.
+ * `upstreamStatus`. Returns the response, the account manager, the bracket of
+ * local time the request was made in, and account a's hold as upstream received
+ * the request.
  */
-async function requestThroughProxy({ setup, upstreamStatus = 200, upstreamRetryAfter = null }) {
+async function requestThroughProxy({ setup, upstreamStatus = 200, upstreamRetryAfter = null, signal = undefined }) {
   let upstreamHits = 0;
+  /** @type {{ status: string, rateLimitedUntil: number|null }|null} */
+  let holdAtUpstream = null;
   const upstream = http.createServer((_req, res) => {
     upstreamHits++;
+    holdAtUpstream = { status: am.accounts[0].status, rateLimitedUntil: am.accounts[0].rateLimitedUntil };
     const headers = { 'content-type': 'application/json' };
     if (upstreamRetryAfter != null) headers['retry-after'] = upstreamRetryAfter;
     res.writeHead(upstreamStatus, headers);
@@ -329,25 +338,28 @@ async function requestThroughProxy({ setup, upstreamStatus = 200, upstreamRetryA
     [{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }],
     0.98,
   );
-  setup(am);
-  const proxy = createProxyServer(am, {
-    proxy: { apiKey: 'k' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-  });
-  const proxyPort = await listen(proxy);
+  /** @type {http.Server|undefined} */
+  let proxy;
 
   try {
+    setup(am);
+    proxy = createProxyServer(am, {
+      proxy: { apiKey: 'k' },
+      upstream: `http://127.0.0.1:${upstreamPort}`,
+    });
+    const proxyPort = await listen(proxy);
     const before = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'claude-opus-5', messages: [] }),
+      signal,
     });
     const body = await res.json();
     const after = Date.now();
-    return { res, body, am, before, after, upstreamHits };
+    return { res, body, am, before, after, upstreamHits, holdAtUpstream };
   } finally {
-    proxy.close();
+    proxy?.close();
     upstream.close();
   }
 }
@@ -422,4 +434,140 @@ test('an upstream 429 relayed to the client does not claim pool exhaustion', asy
   assert.equal(upstreamHits, 1, 'a long upstream retry-after is relayed, not retried inline');
   assert.equal(body.error.type, 'rate_limit_error');
   assert.equal(body.error.details, undefined, 'only the proxy\'s own refusal carries details');
+});
+
+// ── the hold a 429 leaves on the account ──────
+
+const OPUS = 'claude-opus-5';
+const FABLE = 'claude-fable-5';
+
+/**
+ * Send one `model` request to a two-account fleet whose upstream answers account
+ * a with a 429 carrying `headers` and account b with a 200. Returns the response
+ * status, the accounts upstream saw, every markRateLimited call, and account a's
+ * hold state when b's request reached upstream. Both servers close when `t`
+ * ends, so a failure before or during the request leaks neither.
+ */
+async function rejectOnFirstAccount(t, headers, { setup = () => {}, model = OPUS } = {}) {
+  const seen = [];
+  let holdAtRetry = null;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    seen.push(req.headers.authorization);
+    if (req.headers.authorization === 'Bearer t-a') {
+      res.writeHead(429, { 'content-type': 'application/json', ...headers });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+    } else {
+      holdAtRetry = { status: am.accounts[0].status, rateLimitedUntil: am.accounts[0].rateLimitedUntil };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'message', role: 'assistant', content: [] }));
+    }
+  });
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const upstreamPort = await listen(upstream);
+
+  const am = new AccountManager([
+    { name: 'a', type: 'oauth', accessToken: 't-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'b', type: 'oauth', accessToken: 't-b', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+  ], 0.98);
+  setup(am);
+  const holds = t.mock.method(am, 'markRateLimited');
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` });
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+  const proxyPort = await listen(proxy);
+
+  const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, messages: [] }), signal: t.signal,
+  });
+  await res.text();
+  return { status: res.status, seen, am, holdAtRetry, holds: holds.mock.calls.map(c => c.arguments) };
+}
+
+// A quota rejection holds the account for its Retry-After, clamped to [1 s, 1 h]:
+// a hold armed at or before now would hand the spent account straight back, and
+// one past an hour would last longer than the revalidation the hold relies on.
+// The clock is frozen so a 1-second hold cannot lapse before it is read.
+test('a quota-rejection 429 holds the account for its clamped Retry-After, and a Fable one holds nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const [status, retryAfter, hold] of [
+    ['5h', '120', 120],
+    ['5h', '7200', 3600],
+    ['7d', '0', 1],
+    ['7d', '-5', 1],
+  ]) {
+    const r = await rejectOnFirstAccount(t, {
+      'retry-after': retryAfter, [`anthropic-ratelimit-unified-${status}-status`]: 'rejected',
+    });
+    const label = `${status} rejected, retry-after ${retryAfter}`;
+    assert.equal(r.status, 200, `${label}: served by account b`);
+    assert.deepEqual(r.seen, ['Bearer t-a', 'Bearer t-b'], label);
+    assert.deepEqual(r.holds, [[0, hold]], label);
+    // Set before the retry is sent, so requests arriving meanwhile skip a.
+    assert.deepEqual(r.holdAtRetry, { status: 'throttled', rateLimitedUntil: Date.now() + hold * 1000 }, label);
+    assert.equal(r.am.accounts[0].status, 'throttled', label);
+    assert.equal(r.am.accounts[0].rateLimitedUntil, Date.now() + hold * 1000, label);
+  }
+
+  // A Fable-only rejection holds and pauses nothing: the account still serves
+  // every other model, and its recorded Fable reading bars it from Fable.
+  const r = await rejectOnFirstAccount(t, {
+    'retry-after': '60',
+    'anthropic-ratelimit-unified-status': 'rejected',
+    'anthropic-ratelimit-unified-5h-status': 'allowed',
+    'anthropic-ratelimit-unified-7d-status': 'allowed',
+    'anthropic-ratelimit-unified-7d_oi-status': 'rejected',
+    'anthropic-ratelimit-unified-7d_oi-utilization': '1.0',
+    'anthropic-ratelimit-unified-7d_oi-reset': String(Math.floor(Date.now() / 1000) + 86400),
+  }, { model: FABLE });
+  const a = r.am.accounts[0];
+  assert.equal(r.status, 200, 'Fable rejected: served by account b');
+  assert.deepEqual(r.seen, ['Bearer t-a', 'Bearer t-b']);
+  assert.deepEqual(r.holds, []);
+  assert.deepEqual({ status: a.status, rateLimitedUntil: a.rateLimitedUntil, paused: r.am.isPaused(0) },
+    { status: 'active', rateLimitedUntil: null, paused: false });
+  assert.equal(r.am.unavailableReason(a, OPUS), null, 'a still serves Opus');
+  assert.equal(r.am.unavailableReason(a, FABLE), 'quota', 'a is barred from Fable');
+});
+
+// The hop skips a sibling inside its own 429 pause: selection still offers a
+// paused account, and sending the request there only meets the same limit.
+test('a rate-limit 429 does not hop onto a paused sibling', async (t) => {
+  // The frozen clock keeps the pause from lapsing before the hop reads it; the admit
+  // spy ends the pause if the hop admits b, so a broken hop is served, not hung.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const r = await rejectOnFirstAccount(t, { 'retry-after': '300' }, {
+    setup: am => {
+      am.pauseAccount(1, 5);
+      const admit = am.admit.bind(am);
+      t.mock.method(am, 'admit', (/** @type {number} */ index, /** @type {() => boolean} */ isAborted) => {
+        if (index === 1) t.mock.timers.tick(5_000);
+        return admit(index, isAborted);
+      });
+    },
+  });
+  assert.equal(r.status, 429);
+  assert.deepEqual(r.seen, ['Bearer t-a']);
+  assert.deepEqual(r.holds, []);
+});
+
+// Any non-429 answer proves the hold no longer binds. Without the clear, a
+// revalidation probe that succeeds would leave its account held for the hour.
+test('a successful revalidation probe clears the rate-limit hold', async (t) => {
+  let until = null;
+  const { res, am, upstreamHits, holdAtUpstream } = await requestThroughProxy({
+    setup: m => {
+      m.markRateLimited(0, 3600);
+      m.accounts[0].throttledAt = Date.now() - m.throttleProbeFloorMs - 1;
+      until = m.accounts[0].rateLimitedUntil;
+    },
+    signal: t.signal,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(upstreamHits, 1);
+  // Cleared on the probe's answer, not on its dispatch: until then other requests
+  // must still see the account held.
+  assert.deepEqual(holdAtUpstream, { status: 'throttled', rateLimitedUntil: until });
+  assert.equal(am.accounts[0].status, 'active');
+  assert.equal(am.accounts[0].rateLimitedUntil, null);
 });

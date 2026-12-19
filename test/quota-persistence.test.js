@@ -67,6 +67,48 @@ test('quota survives an export → restore round-trip', () => {
   assert.equal(am2.accounts[0].probing, false); // weekly window known → not probing
 });
 
+test('restored with no weekly window, the first response naming one ends probing once', () => {
+  const fleet = () => [oauth('a', { accountUuid: 'p1' }), oauth('b', { accountUuid: 'p2' })];
+  const am1 = new AccountManager(fleet(), 0.98);
+  am1.accounts[0].quota.unified5h = 0.3;
+  Object.assign(am1.accounts[1].quota, { unified7d: 0.2, unified7dReset: Date.now() + 30 * 60_000 });
+  const am2 = new AccountManager(fleet(), 0.98);
+  am2.restoreQuotaState(am1.exportQuotaState());
+  const a = am2.accounts[0];
+  assert.equal(a.quota.unified5h, 0.3);
+  const flags = () => ({ probing: a.probing, requalify: !!a.requalify });
+  assert.deepEqual(flags(), { probing: true, requalify: false }, 'restore keeps probing an unknown weekly window');
+  assert.equal(am2.selectActiveAccount()?.name, 'a', 'startup probes the unknown window first');
+  assert.deepEqual(flags(), { probing: true, requalify: false }, 'startup selection probes it');
+
+  // a's window resets after b's, so the re-rank moves traffic to b.
+  const reset = String(Math.floor((Date.now() + 3600_000) / 1000));
+  am2.updateQuota(0, { 'anthropic-ratelimit-unified-7d-utilization': '0.4', 'anthropic-ratelimit-unified-7d-reset': reset });
+  assert.deepEqual(flags(), { probing: false, requalify: true }, 'the learned window asks for one re-rank');
+  assert.equal(am2.getActiveAccount()?.name, 'b', 'the re-rank picks the sooner reset');
+  assert.equal(a.requalify, false, 'selection consumes the re-rank');
+  am2.updateQuota(0, { 'anthropic-ratelimit-unified-7d-utilization': '0.5', 'anthropic-ratelimit-unified-7d-reset': reset });
+  assert.deepEqual(flags(), { probing: false, requalify: false }, 'a later reading does not re-rank again');
+  assert.equal(am2.getActiveAccount()?.name, 'b', 'b stays the active account');
+});
+
+// A saved weekly reset that has passed is swept at startup, so only startup
+// selection can arm the probe that re-ranks on the account's next window.
+test('restored with a weekly window that has since reset, startup selection probes it again', () => {
+  const am1 = new AccountManager([oauth('a', { accountUuid: 'p1' })], 0.98);
+  Object.assign(am1.accounts[0].quota, { unified7d: 0.4, unified7dReset: Date.now() - 3600_000 });
+  const am2 = new AccountManager([oauth('a', { accountUuid: 'p1' })], 0.98);
+  am2.restoreQuotaState(am1.exportQuotaState());
+  const a = am2.accounts[0];
+  assert.equal(a.probing, false, 'restore takes a saved window as known');
+  am2.selectActiveAccount();
+  assert.deepEqual({ reset: a.quota.unified7dReset, probing: a.probing }, { reset: null, probing: true });
+
+  const reset = String(Math.floor((Date.now() + 6 * 86400_000) / 1000));
+  am2.updateQuota(0, { 'anthropic-ratelimit-unified-7d-utilization': '0.1', 'anthropic-ratelimit-unified-7d-reset': reset });
+  assert.equal(a.requalify, true, 'the new window asks for a re-rank');
+});
+
 test('quota tier metadata survives an export → restore round-trip', () => {
   const am1 = new AccountManager([oauth('a', {
     accountUuid: 'p1', organizationType: 'claude_team',
@@ -579,7 +621,7 @@ function passedResetTable(t, fields, arrange) {
 }
 
 for (const path of Object.keys(resetless)) {
-  test(`a damaged row restored as absent beside a reset that passes still caps a resetless 0.99 reading from ${path}`, { todo: 'a passed reset erases a later reading' }, t => {
+  test(`a damaged row restored as absent beside a reset that passes still caps a resetless 0.99 reading from ${path}`, t => {
     const got = {}, want = {};
     for (const field of ['unified7d', 'unified5h']) {
       t.mock.timers.reset();
@@ -640,7 +682,7 @@ test('a resetless 0.99 Codex reading after a live reading whose reset passed bef
   assert.deepEqual(got, want);
 });
 
-test('a passed weekly reset with no reading does not offer a Fable-exhausted account for Fable', { todo: 'a passed reset revives a spent account' }, t => {
+test('a passed weekly reset with no reading does not offer a Fable-exhausted account for Fable', t => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW });
   const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: NOW + 30 * DAY })], 0.98, MONTH_STALE);
   am.restoreQuotaState(roundTrip([{ id: 'id-a', accountUuid: 'p1', quota: {
@@ -650,6 +692,34 @@ test('a passed weekly reset with no reading does not offer a Fable-exhausted acc
   t.mock.timers.tick(61_000);
   const picks = [0, 1, 2].map(() => am.getActiveAccount(null, FABLE)?.name);
   assert.deepEqual(picks, [undefined, undefined, undefined], 'a Fable request is routed to an account whose Fable bucket is spent');
+});
+
+// A weekly reading saved as null carries no damage marker, which is the state
+// a second restart leaves the damaged row above in, so its passed reset still
+// reads as the soonest reset.
+test('a weekly reading saved as null beside a reset that passes does not offer a Fable-exhausted account for Fable', { todo: 'a passed reset revives a spent account' }, t => {
+  const row = unified7d => [{ id: 'id-a', accountUuid: 'p1', quota: {
+    unified7d, unified7dReset: NOW + 60_000,
+    unified7dFable: 1, unified7dFableReset: NOW + H, unified7dFableSeenAt: NOW,
+  } }];
+  const manager = () => new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: NOW + 30 * DAY })], 0.98, MONTH_STALE);
+  const got = {};
+  for (const saved of ['null', 'restartedDamaged']) {
+    t.mock.timers.reset();
+    t.mock.timers.enable({ apis: ['Date'], now: NOW });
+    let state = roundTrip(row(null));
+    if (saved === 'restartedDamaged') {
+      const first = manager();
+      first.restoreQuotaState(roundTrip(row('n/a')));
+      state = roundTrip(first.exportQuotaState());
+    }
+    const am = manager();
+    am.restoreQuotaState(state);
+    t.mock.timers.tick(61_000);
+    got[saved] = [0, 1, 2].map(() => am.getActiveAccount(null, FABLE)?.name);
+  }
+  const none = [undefined, undefined, undefined];
+  assert.deepEqual(got, { null: none, restartedDamaged: none }, 'a Fable request is routed to an account whose Fable bucket is spent');
 });
 
 // The soonest-reset fallback revives a weekly-rejected account on its lapsed
@@ -679,6 +749,15 @@ test('a weekly 429 whose reset lapses still revives a Fable-exhausted account fo
   const am = weekly429FableSpent(t);
   // With the probe spent only the soonest-reset fallback can answer.
   am._nextProbeAt = Date.now() + 60_000;
+  assert.equal(am.getActiveAccount(null, OPUS)?.name, 'a');
+});
+
+// Refusing Fable must not spend the lapsed reset that revives the account for
+// the models it can still serve.
+test('a Fable request on a Fable-exhausted account leaves it revivable for other models', t => {
+  const am = weekly429FableSpent(t);
+  am._nextProbeAt = Date.now() + 60_000;
+  am.getActiveAccount(null, FABLE);
   assert.equal(am.getActiveAccount(null, OPUS)?.name, 'a');
 });
 
@@ -771,28 +850,38 @@ test('a lapsed 5-hour reset does not revive an account whose resetless weekly re
 });
 
 // Like _nearQuotaBucket, the fallback checks the shared weekly bucket
-// against the threshold of the bucket that applies to the model.
+// against the threshold of the bucket that applies to the model. Account a
+// alone, its shared week at 0.9, after a 5-hour 429 whose reset has lapsed:
+// the Fable pick the fallback makes under `thresholds`.
+function fallbackFablePick(t, thresholds) {
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: NOW + 30 * DAY })], { default: 0.98, ...thresholds }, MONTH_STALE);
+  Object.assign(am.accounts[0].quota, {
+    unified7d: 0.9, unified7dReset: NOW + 100 * H, unified7dSeenAt: NOW,
+    unified7dFable: 0.1, unified7dFableReset: NOW + 100 * H, unified7dFableSeenAt: NOW,
+  });
+  am.updateQuota(0, {
+    'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-5h-status': 'rejected',
+    'anthropic-ratelimit-unified-5h-reset': secs(NOW + 60_000),
+  }, null, 429);
+  t.mock.timers.tick(61_000);
+  am._nextProbeAt = Date.now() + 60_000;
+  return am.getActiveAccount(null, FABLE)?.name;
+}
+
 test('the soonest-reset fallback judges the shared week by the threshold that governs the model', { todo: 'a passed reset revives a spent account' }, t => {
-  const run = thresholds => {
-    t.mock.timers.reset();
-    t.mock.timers.enable({ apis: ['Date'], now: NOW });
-    const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', expiresAt: NOW + 30 * DAY })], { default: 0.98, ...thresholds }, MONTH_STALE);
-    Object.assign(am.accounts[0].quota, {
-      unified7d: 0.9, unified7dReset: NOW + 100 * H, unified7dSeenAt: NOW,
-      unified7dFable: 0.1, unified7dFableReset: NOW + 100 * H, unified7dFableSeenAt: NOW,
-    });
-    am.updateQuota(0, {
-      'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-5h-status': 'rejected',
-      'anthropic-ratelimit-unified-5h-reset': secs(NOW + 60_000),
-    }, null, 429);
-    t.mock.timers.tick(61_000);
-    am._nextProbeAt = Date.now() + 60_000;
-    return am.getActiveAccount(null, FABLE)?.name;
-  };
+  const run = thresholds => fallbackFablePick(t, thresholds);
   assert.deepEqual({
     fableLooser: run({ unified7d: 0.85, unified7dFable: 0.98 }),
     fableTighter: run({ unified7d: 0.98, unified7dFable: 0.85 }),
   }, { fableLooser: 'a', fableTighter: undefined });
+});
+
+// Guards the looser case apart from the two-case row above. The fleet default
+// sits under the shared reading too, so only the Fable threshold admits a.
+test('the soonest-reset fallback revives an account whose shared week is under the Fable threshold', t => {
+  assert.equal(fallbackFablePick(t, { default: 0.85, unified7d: 0.85, unified7dFable: 0.98 }), 'a');
 });
 
 test('the synthetic retry-after names the weekly reset an account threshold holds it to', { todo: 'a passed reset revives a spent account' }, async t => {
@@ -909,7 +998,7 @@ test('the synthetic retry-after names the 5-hour reset an account threshold hold
 // A response can carry a reset that has already passed for a reading kept from
 // before it; the sweep that ends that reading must not clear the rejection the
 // same response stated.
-test('a passed reset that ends a held reading keeps the rejection on the response that carried it', { todo: 'a passed reset clears a later rejection' }, t => {
+test('a passed reset that ends a held reading keeps the rejection on the response that carried it', t => {
   const got = {}, want = {};
   for (const [dropped, rejected] of [['unified5h', 'unified7d'], ['unified7d', 'unified5h']]) {
     t.mock.timers.reset();
@@ -1167,34 +1256,46 @@ test('a damaged weekly reading restored as absent ends its rejection at its rese
 // a weekly rejection: past its money cap, the account would be picked again.
 // At master there is no damaged-window state for this to protect, so it passes
 // there trivially; it fails a fix to the row above that only treats a 0 reset
-// as absent.
+// as absent. A rejection that names the weekly window outlasts a session reset
+// on its own, so the overall-only rejection is the case that fix would end.
 test('a spend-capped account with no session window stays out after a 0-reset probe and a weekly rejection', t => {
-  t.mock.timers.enable({ apis: ['Date'], now: NOW });
-  const sessionReset = NOW + 90_000;
-  const am = restoredPair({
-    a: { sessionWindowStated: false, unified5h: 'n/a', unified5hReset: sessionReset, unified7d: 0.5, unified7dReset: NOW + 3 * DAY },
-  }, { maxSpend: 10, allowExtraUsage: true });
-  am.applyUsageData(0, normalizeUsagePayload({
-    five_hour: { utilization: null, resets_at: 0 },
-    seven_day: { utilization: 50, resets_at: iso(NOW + 3 * DAY) },
-    extra_usage: { is_enabled: true },
-    spend: { used: { amount_minor: 1000, currency: 'USD', exponent: 2 } },
-  }));
-  t.mock.timers.tick(2000);
-  am.updateQuota(0, {
-    'anthropic-ratelimit-unified-status': 'rejected',
-    'anthropic-ratelimit-unified-7d-status': 'rejected',
-    'anthropic-ratelimit-unified-5h-reset': secs(sessionReset),
-  }, null, 429);
-  const a = am.accounts[0];
-  const seen = {};
-  for (const at of [63_000, 90_000, 91_000]) {
-    t.mock.timers.setTime(NOW + at);
-    // Picked before capExceeded is read: capExceeded sweeps the quota first.
-    seen[at] = { picked: am.getActiveAccount()?.name, capped: am.capExceeded(a) != null };
+  const rejections = {
+    weekly: { 'anthropic-ratelimit-unified-status': 'rejected', 'anthropic-ratelimit-unified-7d-status': 'rejected' },
+    overallOnly: { 'anthropic-ratelimit-unified-status': 'rejected' },
+  };
+  const seen = {}, want = {};
+  for (const [label, rejection] of Object.entries(rejections)) {
+    t.mock.timers.reset();
+    t.mock.timers.enable({ apis: ['Date'], now: NOW });
+    const sessionReset = NOW + 90_000;
+    const am = restoredPair({
+      a: { sessionWindowStated: false, unified5h: 'n/a', unified5hReset: sessionReset, unified7d: 0.5, unified7dReset: NOW + 3 * DAY },
+    }, { maxSpend: 10, allowExtraUsage: true });
+    am.applyUsageData(0, normalizeUsagePayload({
+      five_hour: { utilization: null, resets_at: 0 },
+      seven_day: { utilization: 50, resets_at: iso(NOW + 3 * DAY) },
+      extra_usage: { is_enabled: true },
+      spend: { used: { amount_minor: 1000, currency: 'USD', exponent: 2 } },
+    }));
+    t.mock.timers.tick(2000);
+    am.updateQuota(0, { ...rejection, 'anthropic-ratelimit-unified-5h-reset': secs(sessionReset) }, null, 429);
+    const a = am.accounts[0];
+    seen[label] = {};
+    for (const at of [63_000, 90_000, 91_000]) {
+      t.mock.timers.setTime(NOW + at);
+      // Picked before capExceeded is read: capExceeded sweeps the quota first.
+      // The rejection and the stated absence are read after both sweeps: a
+      // session window wrongly taken as metered caps the account on its own and
+      // would hide a lost rejection.
+      seen[label][at] = {
+        picked: am.getActiveAccount()?.name, capped: am.capExceeded(a) != null,
+        status: a.quota.unifiedStatus, sessionWindowStated: a.quota.sessionWindowStated,
+      };
+    }
+    const out = { picked: 'b', capped: true, status: 'rejected', sessionWindowStated: false };
+    want[label] = { 63000: out, 90000: out, 91000: out };
   }
-  const out = { picked: 'b', capped: true };
-  assert.deepEqual(seen, { 63000: out, 90000: out, 91000: out });
+  assert.deepEqual(seen, want);
 });
 
 // The live path stamps a reading or rejection with the time it saw it, and arms
