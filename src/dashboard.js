@@ -151,13 +151,80 @@ export function modelLabel(/** @type {string} */ id) {
 // so it is listed only when nothing else ran — otherwise it would crowd out
 // the model the sessions on that account are actually working with.
 export function recentModelLabels(/** @type {any} */ usage, /** @type {number} */ now) {
+  return recentModelBadges(usage, now).map(function (b) { return b.label; });
+}
+
+// The same models with what each stood in for: `from` is the model the client
+// asked for when `modelFallback` moved its requests to this one (the server's
+// `usage.recentMoved`), null when the account served the model as asked.
+export function recentModelBadges(/** @type {any} */ usage, /** @type {number} */ now) {
   /** @type {Record<string, number>} */
   var seen = (usage && usage.recentModels) || {};
+  /** @type {Record<string, any>} */
+  var moved = (usage && usage.recentMoved) || {};
   var at = now == null ? Date.now() : now;
   var ids = Object.keys(seen).filter(function (k) { return at - seen[k] < 15 * 60 * 1000; })
     .sort(function (x, y) { return seen[y] - seen[x]; });
   var main = ids.filter(function (k) { return k.toLowerCase().indexOf('haiku') < 0; });
-  return (main.length ? main : ids).slice(0, 3).map(modelLabel);
+  return (main.length ? main : ids).slice(0, 3).map(function (k) {
+    var m = moved[k];
+    return { label: modelLabel(k), from: m && m.from && at - m.at < 15 * 60 * 1000 ? modelLabel(String(m.from)) : null };
+  });
+}
+
+// Which account is serving which model: one row per model an account answered
+// with in the last 15 minutes, its accounts newest first. A model that stood
+// in for another (`modelFallback`) says which. Haiku rows go last: those are
+// Claude Code's side requests, not what a session is working with.
+/** @param {any} status @param {number} [now] */
+export function servingRows(status, now) {
+  var at = now == null ? Date.now() : now;
+  var windowMs = 15 * 60 * 1000;
+  /** @type {Record<string, Array<{ name: string, at: number, from: string|null }>>} */
+  var by = Object.create(null);
+  ((status && status.accounts) || []).forEach(function (/** @type {any} */ a) {
+    var usage = (a && a.usage) || {};
+    var seen = usage.recentModels || {};
+    var moved = usage.recentMoved || {};
+    Object.keys(seen).forEach(function (model) {
+      if (!(at - seen[model] < windowMs)) return;
+      var m = moved[model];
+      (by[model] || (by[model] = [])).push({
+        name: String(a.name), at: seen[model],
+        from: m && m.from && at - m.at < windowMs ? modelLabel(String(m.from)) : null,
+      });
+    });
+  });
+  return Object.keys(by).map(function (model) {
+    var accounts = by[model].sort(function (x, y) { return y.at - x.at; });
+    /** @type {string[]} */
+    var from = [];
+    accounts.forEach(function (x) { if (x.from && from.indexOf(x.from) < 0) from.push(x.from); });
+    return { model: model, label: modelLabel(model), side: model.toLowerCase().indexOf('haiku') >= 0, accounts: accounts, movedFrom: from, at: accounts[0].at };
+  }).sort(function (x, y) { return (Number(x.side) - Number(y.side)) || (y.at - x.at); });
+}
+
+// One line per `modelFallback` rule the server reports: which family goes out
+// as which model, when, and whether it is doing so now.
+/** @param {any} status */
+export function fallbackRows(status) {
+  var rules = status && Array.isArray(status.modelFallback) ? status.modelFallback : [];
+  return rules.filter(function (/** @type {any} */ r) { return r && typeof r === 'object' && r.family && r.to; }).map(function (/** @type {any} */ r) {
+    var family = String(r.family);
+    /** @type {string[]} */
+    var notes = [];
+    if (r.resetFirst === true) notes.push('its own reset first');
+    if (r.advisor === true) notes.push('advisor moves too');
+    if (r.ownOnLastResort === true) notes.push('own model on a last-resort account');
+    return {
+      family: family,
+      text: family.charAt(0).toUpperCase() + family.slice(1) + ' requests go out as ' + modelLabel(String(r.to))
+        + (Number.isFinite(r.maxPriority) ? ' once no account at priority ' + r.maxPriority + ' or better can serve them' : ' once no account can serve them'),
+      notes: notes,
+      active: r.active === true,
+      conversations: Number.isFinite(r.conversations) ? r.conversations : 0,
+    };
+  });
 }
 
 export function providerLabel(provider) {
@@ -1070,7 +1137,7 @@ export function usageFor(entry, view) {
 export const CARD_NOTE_MAX_AGE_MS = 60 * 1000;
 
 const SHARED_HELPERS = [
-  scopedWeeklyRows, accountTokens, modelLabel, recentModelLabels, providerLabel, accountGroups, thresholdBadgeText, accountBadges, sessionRows, sessionPinsText, filterSessionRows, sortRows, uniqSorted,
+  scopedWeeklyRows, accountTokens, modelLabel, recentModelLabels, recentModelBadges, servingRows, fallbackRows, providerLabel, accountGroups, thresholdBadgeText, accountBadges, sessionRows, sessionPinsText, filterSessionRows, sortRows, uniqSorted,
   switchRequest, switchOutcome, accountControlRequest, accountControlOutcome, thresholdRequest, thresholdPercentText, thresholdOutcome, routeRows, problems, usageFor,
   outsideSpendText, forecastText, fleetForecastText, showSessionRow, showWeeklyRow, callerCan, callerNotice, cardNoteKey, cardNoteFor, backendQuotaRows,
   creditText, heldResetKinds, heldResetCredits,
@@ -1155,6 +1222,11 @@ const PAGE = `<!doctype html>
   .quota .val { color: var(--dim); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
   .quota.models .names { grid-column: 2 / 4; display: flex; flex-wrap: wrap; gap: 6px; }
   .badge.model { color: var(--accent); border-color: var(--accent); }
+  .badge.model.moved { color: var(--warn); border-color: var(--warn); }
+  #serving td.model { white-space: nowrap; font-weight: 600; }
+  #serving .badge { margin: 2px 6px 2px 0; }
+  #serving tr.side td { color: var(--dim); font-weight: 400; }
+  #fallbacks .cardnote { margin: 6px 10px; }
   .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
   .bar i { display: block; height: 100%; border-radius: 4px; background: var(--ok); }
   .bar i.warn { background: var(--warn); }
@@ -1269,6 +1341,10 @@ const PAGE = `<!doctype html>
       <div id="loginMsg" class="cardnote" style="display:none"></div>
     </div>
     <div id="caller" style="display:none"><span id="callerText"></span> <button id="changeKey" class="act" type="button">Change key</button></div>
+    <div id="servingWrap" style="display:none">
+      <h2>Serving now</h2>
+      <div class="card" style="padding:4px 6px"><table id="serving"></table><div id="fallbacks"></div></div>
+    </div>
     <div id="routesWrap" style="display:none">
       <h2>Routing</h2>
       <div class="card" style="padding:4px 6px"><table id="routes"></table></div>
@@ -1391,14 +1467,59 @@ ${SHARED_HELPERS}
 
   // A "Model" row under Session: what this account is serving right now.
   function modelsRow(usage) {
-    var labels = recentModelLabels(usage);
-    if (!labels.length) return null;
+    var badges = recentModelBadges(usage);
+    if (!badges.length) return null;
     var row = el('div', 'quota models');
     row.appendChild(el('span', 'lbl', 'Model'));
     var names = el('span', 'names');
-    labels.forEach(function (l) { names.appendChild(el('span', 'badge model', l)); });
+    // A model that stood in for another says so: the account is serving one
+    // family's requests on a different model (modelFallback).
+    badges.forEach(function (b) {
+      names.appendChild(el('span', b.from ? 'badge model moved' : 'badge model', b.from ? b.label + ' for ' + b.from : b.label));
+    });
     row.appendChild(names);
     return row;
+  }
+
+  // "Serving now": which account answered with which model in the last 15
+  // minutes, and under it the modelFallback rules with their state.
+  function renderServing(s) {
+    var wrap = document.getElementById('servingWrap');
+    var rows = servingRows(s);
+    var rules = fallbackRows(s);
+    if (!rows.length && !rules.length) { wrap.style.display = 'none'; return; }
+    wrap.style.display = '';
+    var table = document.getElementById('serving');
+    table.textContent = '';
+    table.style.display = rows.length ? '' : 'none';
+    if (rows.length) {
+      var hr = el('tr');
+      ['Model', 'Accounts serving it (last 15 minutes)'].forEach(function (h) { hr.appendChild(el('th', '', h)); });
+      table.appendChild(hr);
+    }
+    rows.forEach(function (r) {
+      var tr = el('tr', r.side ? 'side' : '');
+      var model = el('td', 'model', r.label);
+      if (r.movedFrom.length) model.appendChild(el('span', 'warnt', ' for ' + r.movedFrom.join(', ') + ' requests'));
+      tr.appendChild(model);
+      var accounts = el('td');
+      r.accounts.forEach(function (a) {
+        accounts.appendChild(el('span', a.from ? 'badge model moved' : 'badge model', a.name));
+        accounts.appendChild(el('span', 'tag', fmtAgo(a.at) + ' '));
+      });
+      tr.appendChild(accounts);
+      table.appendChild(tr);
+    });
+    var box = document.getElementById('fallbacks');
+    box.textContent = '';
+    rules.forEach(function (r) {
+      var line = el('div', 'cardnote', r.text);
+      line.appendChild(r.active
+        ? el('span', 'warnt', ' \u00b7 in use now' + (r.conversations ? ' by ' + r.conversations + (r.conversations === 1 ? ' conversation' : ' conversations') : ''))
+        : el('span', 'tag', ' \u00b7 not in use'));
+      if (r.notes.length) line.appendChild(el('span', 'tag', ' \u00b7 ' + r.notes.join(', ')));
+      box.appendChild(line);
+    });
   }
 
   function renderAccount(a, current, currentAccounts, fleetThreshold, fleetThresholds, caller) {
@@ -1856,6 +1977,7 @@ ${SHARED_HELPERS}
       });
     });
     renderProblems(s);
+    renderServing(s);
     renderRoutes(s);
     renderClients(s.clients);
     renderDimensions(s.usageDimensions);

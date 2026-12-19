@@ -990,6 +990,10 @@ function makeAccount(acct, index, listener = null) {
     // subscriptionLost: it is a fact about the plan, not a passing observation.
     familyRefusals: /** @type {Record<string, FamilyRefusal>} */ (Object.create(null)),
     familyRefusalEpoch: 0,
+    // Model families this account's upstream throttled, by family, each with
+    // the time the hold ends (see throttleFamily). Ephemeral: a rate limit a
+    // moment ago says nothing after a restart.
+    familyThrottles: /** @type {Record<string, number>} */ (Object.create(null)),
     // The account's own routing proxy could not be reached (see
     // markRoutingFailed). Ephemeral for the same reason: a live observation.
     routingFailedUntil: /** @type {number|null} */ (null),
@@ -2126,6 +2130,47 @@ export class AccountManager {
       armedAt, epoch: ++account.familyRefusalEpoch,
     };
     return until;
+  }
+
+  /** Keep an account out of rotation for one model family for a while, after
+   * its upstream rate-limited a request of that family. For a backend that
+   * limits each model apart (Amazon Bedrock's quotas are per model): the 429
+   * says nothing about the account's other models, so holding the whole
+   * account (markRateLimited) would bar those too. Lapses by itself; a later
+   * throttle extends the hold, never shortens it. Returns when it ends, or
+   * null when there is nothing to hold.
+   * @param {number} index
+   * @param {string|null} model  the throttled model
+   * @param {number} seconds */
+  throttleFamily(index, model, seconds) {
+    const account = this.accounts[index];
+    if (!account || !model || !Number.isFinite(seconds) || seconds <= 0) return null;
+    const family = modelFamily(model);
+    const key = family === 'other' ? safeLine(model, 64) : family;
+    const records = (account.familyThrottles ??= Object.create(null));
+    if (!(key in records) && Object.keys(records).length >= MAX_FAMILY_REFUSALS) return null;
+    const until = Math.max(records[key] || 0, Date.now() + seconds * 1000);
+    records[key] = until;
+    const label = family === 'other' ? key : familyLabel(family);
+    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limited for ${label} for ${Math.ceil(seconds)}s; its other models are unaffected`);
+    return until;
+  }
+
+  /** True while `account` sits out `model`'s family after a throttle (see
+   * throttleFamily). Expiry is consumed lazily.
+   * @param {Record<string, any>|undefined} account
+   * @param {string|null} model
+   * @param {number} [now] */
+  _familyThrottled(account, model, now = Date.now()) {
+    const records = account?.familyThrottles;
+    if (!records || !model) return false;
+    const family = modelFamily(model);
+    const key = family === 'other' ? safeLine(model, 64) : family;
+    const until = records[key];
+    if (!until) return false;
+    if (now < until) return true;
+    delete records[key];
+    return false;
   }
 
   /** Move existing holds to the back of the re-check order without extending them.
@@ -4706,6 +4751,10 @@ export class AccountManager {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limit expired, marking active${still ? ` (still barred by its ${still} quota${until})` : ''}`);
     }
 
+    // Its upstream throttled this model's family a moment ago (throttleFamily):
+    // out for that family alone, until the hold ends.
+    if (this._familyThrottled(account, model)) return 'throttled';
+
     if (account.status === 'exhausted') return 'exhausted';
     if (account.status === 'error') return 'error';
     // Model-scoped: _isNearQuota checks the shared 5h bucket plus only the weekly
@@ -7203,23 +7252,31 @@ export class AccountManager {
 
   // `httpStatus` is the upstream response's status where the caller has one;
   // only the session-window inference reads it (see noteSessionWindow below).
-  updateQuota(accountIndex, headers, model = null, httpStatus = null) {
+  updateQuota(accountIndex, headers, model = null, httpStatus = null, { movedFrom = null } = {}) {
     const account = this.accounts[accountIndex];
     if (!account) return;
 
     // Which models this account served, and when each was last seen, so the
     // dashboard can say what an account is busy with right now. The model is
     // client-supplied, so it is stripped like every other rendered string, and
-    // the table keeps only the most recently seen few.
+    // the table keeps only the most recently seen few. A reply that refused the
+    // request served nothing: an account a plan bars from a model would
+    // otherwise read as busy with it.
     const modelName = typeof model === 'string' ? safeLine(model, 64) : '';
-    if (modelName) {
+    const served = httpStatus == null || (httpStatus >= 200 && httpStatus < 300);
+    if (modelName && served) {
       // `usage` is built without the table (see makeAccount), so it is added
       // here on first sight.
       const usage = /** @type {Record<string, any>} */ (account.usage);
-      /** @type {Record<string, number>} */
-      const seen = { ...(usage.recentModels || {}), [modelName]: Date.now() };
-      usage.recentModels = Object.fromEntries(
-        Object.entries(seen).sort((a, b) => b[1] - a[1]).slice(0, MAX_RECENT_MODELS));
+      const now = Date.now();
+      /** @type {(table: Record<string, any>|undefined, value: any, at: (v: any) => number) => Record<string, any>} */
+      const remember = (table, value, at) => Object.fromEntries(
+        Object.entries({ ...(table || {}), [modelName]: value }).sort((a, b) => at(b[1]) - at(a[1])).slice(0, MAX_RECENT_MODELS));
+      usage.recentModels = remember(usage.recentModels, now, v => v);
+      // The model the client asked for, when `modelFallback` moved the request
+      // here (model-fallback.js): the account is serving one family as another.
+      const asked = typeof movedFrom === 'string' ? safeLine(movedFrom, 64) : '';
+      if (asked && asked !== modelName) usage.recentMoved = remember(usage.recentMoved, { from: asked, at: now }, v => v?.at ?? 0);
     }
 
     // Codex reports the same information under its own header names, so it is
