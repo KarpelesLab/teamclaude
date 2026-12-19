@@ -67,6 +67,48 @@ test('quota survives an export → restore round-trip', () => {
   assert.equal(am2.accounts[0].probing, false); // weekly window known → not probing
 });
 
+test('restored with no weekly window, the first response naming one ends probing once', () => {
+  const fleet = () => [oauth('a', { accountUuid: 'p1' }), oauth('b', { accountUuid: 'p2' })];
+  const am1 = new AccountManager(fleet(), 0.98);
+  am1.accounts[0].quota.unified5h = 0.3;
+  Object.assign(am1.accounts[1].quota, { unified7d: 0.2, unified7dReset: Date.now() + 30 * 60_000 });
+  const am2 = new AccountManager(fleet(), 0.98);
+  am2.restoreQuotaState(am1.exportQuotaState());
+  const a = am2.accounts[0];
+  assert.equal(a.quota.unified5h, 0.3);
+  const flags = () => ({ probing: a.probing, requalify: !!a.requalify });
+  assert.deepEqual(flags(), { probing: true, requalify: false }, 'restore keeps probing an unknown weekly window');
+  assert.equal(am2.selectActiveAccount()?.name, 'a', 'startup probes the unknown window first');
+  assert.deepEqual(flags(), { probing: true, requalify: false }, 'startup selection probes it');
+
+  // a's window resets after b's, so the re-rank moves traffic to b.
+  const reset = String(Math.floor((Date.now() + 3600_000) / 1000));
+  am2.updateQuota(0, { 'anthropic-ratelimit-unified-7d-utilization': '0.4', 'anthropic-ratelimit-unified-7d-reset': reset });
+  assert.deepEqual(flags(), { probing: false, requalify: true }, 'the learned window asks for one re-rank');
+  assert.equal(am2.getActiveAccount()?.name, 'b', 'the re-rank picks the sooner reset');
+  assert.equal(a.requalify, false, 'selection consumes the re-rank');
+  am2.updateQuota(0, { 'anthropic-ratelimit-unified-7d-utilization': '0.5', 'anthropic-ratelimit-unified-7d-reset': reset });
+  assert.deepEqual(flags(), { probing: false, requalify: false }, 'a later reading does not re-rank again');
+  assert.equal(am2.getActiveAccount()?.name, 'b', 'b stays the active account');
+});
+
+// A saved weekly reset that has passed is swept at startup, so only startup
+// selection can arm the probe that re-ranks on the account's next window.
+test('restored with a weekly window that has since reset, startup selection probes it again', () => {
+  const am1 = new AccountManager([oauth('a', { accountUuid: 'p1' })], 0.98);
+  Object.assign(am1.accounts[0].quota, { unified7d: 0.4, unified7dReset: Date.now() - 3600_000 });
+  const am2 = new AccountManager([oauth('a', { accountUuid: 'p1' })], 0.98);
+  am2.restoreQuotaState(am1.exportQuotaState());
+  const a = am2.accounts[0];
+  assert.equal(a.probing, false, 'restore takes a saved window as known');
+  am2.selectActiveAccount();
+  assert.deepEqual({ reset: a.quota.unified7dReset, probing: a.probing }, { reset: null, probing: true });
+
+  const reset = String(Math.floor((Date.now() + 6 * 86400_000) / 1000));
+  am2.updateQuota(0, { 'anthropic-ratelimit-unified-7d-utilization': '0.1', 'anthropic-ratelimit-unified-7d-reset': reset });
+  assert.equal(a.requalify, true, 'the new window asks for a re-rank');
+});
+
 test('quota tier metadata survives an export → restore round-trip', () => {
   const am1 = new AccountManager([oauth('a', {
     accountUuid: 'p1', organizationType: 'claude_team',
