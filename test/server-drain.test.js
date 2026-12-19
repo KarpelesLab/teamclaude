@@ -110,7 +110,9 @@ test('a draining proxy refuses a new request with a 503, and an open stream runs
   assert.equal(refused.headers.get('connection'), 'close');
   const body = await refused.json();
   assert.equal(body.type, 'error');
-  assert.equal(body.error.type, 'overloaded_error');
+  // Not `overloaded_error`: Claude Code moves a conversation to its fallback
+  // model after a few of those, and a restarting proxy is no reason to.
+  assert.equal(body.error.type, 'api_error');
   assert.match(body.error.message, /draining/);
   assert.equal(body.error.details.error_code, 'draining');
   assert.equal(f.upstreamHits(), 1, 'the refused request never reached the upstream');
