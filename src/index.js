@@ -3516,12 +3516,12 @@ async function updateCommand() {
   let held = false;
   // `pnpmMinimumReleaseAge` is the only setting this command reads; with no
   // config, or one that cannot be read, the default applies.
-  const releaseAge = how.manager === 'pnpm' ? pnpmReleaseAge(await loadConfig({ applyProxy: false }).catch(() => null)) : 0;
+  const releaseAge = how.manager === 'pnpm' ? pnpmReleaseAge(await loadConfig({ applyProxy: false }).catch(() => null)) : null;
   const ok = await runUpdate(info.latest, how.manager === 'pnpm' ? { pnpm: how.pnpm, releaseAge, onHeld: () => { held = true; } } : {});
   if (ok) {
     console.log(`Updated to ${info.latest}. Restart teamclaude to use the new version.`);
   } else if (held) {
-    console.error(`pnpm is holding ${info.latest} back until it is older (${releaseAge == null ? 'its own minimumReleaseAge, which "pnpmMinimumReleaseAge": "inherit" leaves in charge' : 'the release age it was given'}). Run this again later.`);
+    console.error(`pnpm is holding ${info.latest} back until it is older (${releaseAge == null ? 'its own minimumReleaseAge; "pnpmMinimumReleaseAge": 0 in the config overrides it for this update' : 'the release age "pnpmMinimumReleaseAge" asks for'}). Run this again later.`);
     process.exitCode = 1;
   } else {
     console.error(`Update failed. Try manually: ${manualUpdateCommand(how)}`);

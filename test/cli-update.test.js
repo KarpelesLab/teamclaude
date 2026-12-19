@@ -162,13 +162,13 @@ for (const [name, layout] of /** @type {const} */ ([['a .pnpm store under the gl
     assert.equal(result.npmCalls, '');
     assert.deepEqual(result.pnpmCalls.trim().split('\n'), [
       'root -g | home=<tmp>/pnpm | bin-on-path=yes | age=unset',
-      `add -g ${PKG}@999.0.0 | home=<tmp>/pnpm | bin-on-path=yes | age=0`,
+      `add -g ${PKG}@999.0.0 | home=<tmp>/pnpm | bin-on-path=yes | age=unset`,
     ]);
   });
 }
 
-// pnpm 11 holds a release back a day by default. The update asks it for no
-// such wait unless `pnpmMinimumReleaseAge` says otherwise.
+// pnpm 11 can hold a release back. The update leaves that to pnpm's own
+// setting unless `pnpmMinimumReleaseAge` names an age.
 test('update tells pnpm the release age the config asks for, or leaves it to pnpm', { skip: process.platform === 'win32' }, async () => {
   const ages = async (/** @type {unknown} */ setting) => {
     const result = await runUpdate({ ...pnpmGlobal(GROUPED), files: { ...pnpmGlobal(GROUPED).files, 'config.json': JSON.stringify({ accounts: [], pnpmMinimumReleaseAge: setting }) } });
@@ -176,7 +176,9 @@ test('update tells pnpm the release age the config asks for, or leaves it to pnp
     return result.pnpmCalls.trim().split('\n').at(-1)?.split(' | ').at(-1);
   };
   assert.equal(await ages(1440), 'age=1440');
+  assert.equal(await ages(0), 'age=0');
   assert.equal(await ages('inherit'), 'age=unset');
+  assert.equal(await ages(undefined), 'age=unset');
 });
 
 // `npm install -g` would put a second copy in npm's global directory, report
@@ -240,7 +242,7 @@ test('update says so when pnpm holds the release back for its age', { skip: proc
   const result = await runUpdate({ ...pnpmGlobal(GROUPED), env: { PNPM_REFUSAL: refusal } });
   assert.equal(result.code, 1, 'a script running the update can tell it did not happen');
   assert.match(result.stderr, /ERR_PNPM_NO_MATURE_MATCHING_VERSION/, 'pnpm\'s own words are passed through');
-  assert.match(result.stderr, /^pnpm is holding 999\.0\.0 back until it is older \(the release age it was given\)\. Run this again later\.$/m);
+  assert.match(result.stderr, /^pnpm is holding 999\.0\.0 back until it is older \(its own minimumReleaseAge; "pnpmMinimumReleaseAge": 0 in the config overrides it for this update\)\. Run this again later\.$/m);
   assert.doesNotMatch(result.stdout, /^Updated to/m);
   const failed = await runUpdate({ ...pnpmGlobal(GROUPED), env: { PNPM_REFUSAL: 'ERR_PNPM_FETCH_404' } });
   assert.equal(failed.code, 1);

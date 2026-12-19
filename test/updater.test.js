@@ -270,11 +270,10 @@ test('runUpdate runs pnpm add -g for a pnpm copy, with its pnpm, its environment
   assert.equal(calls.length, 1, 'a version that is not a release reaches pnpm no more than npm');
 });
 
-// pnpm 11 holds a release back until it is a day old by default. The update is
-// one exact version the check just read, and npm installs it at once, so pnpm
-// is told to require no age unless the operator says otherwise. In its
-// environment, not as a flag: a pnpm that predates the setting ignores a
-// variable, and may refuse an option it does not know.
+// pnpm 11 can hold a release back until it is old enough. pnpm's own setting
+// stays in charge of that unless the operator names an age for this package's
+// update. In its environment, not as a flag: a pnpm that predates the setting
+// ignores a variable, and may refuse an option it does not know.
 test('runUpdate tells pnpm what release age to require, or nothing at all', async () => {
   const pnpm = { bin: 'pnpm', env: { PATH: '/p/bin' } };
   const envFor = async (releaseAge) => {
@@ -283,23 +282,25 @@ test('runUpdate tells pnpm what release age to require, or nothing at all', asyn
     assert.deepEqual(calls[0][1], ['add', '-g', `${PKG_NAME}@2.3.4`], 'never a flag');
     return calls[0][2].env;
   };
-  assert.equal((await envFor(undefined)).pnpm_config_minimum_release_age, '0');
-  assert.equal((await envFor(1440)).pnpm_config_minimum_release_age, '1440');
+  assert.equal(await envFor(undefined), pnpm.env, 'unset: pnpm\'s own setting is left in charge');
   assert.equal(await envFor(null), pnpm.env, 'inherit: pnpm\'s own setting is left in charge');
+  assert.equal((await envFor(0)).pnpm_config_minimum_release_age, '0');
+  assert.equal((await envFor(1440)).pnpm_config_minimum_release_age, '1440');
   // npm is told nothing: the setting is pnpm's.
   const calls = [];
   await runUpdate('2.3.4', { spawnImpl: fakeSpawn(calls), releaseAge: 1440 });
   assert.equal(calls[0][2].env, undefined);
 });
 
-test('pnpmReleaseAge reads pnpmMinimumReleaseAge: 0 unless set, minutes, or inherit', () => {
-  for (const config of [undefined, null, {}, { pnpmMinimumReleaseAge: undefined }, { pnpmMinimumReleaseAge: -5 }, { pnpmMinimumReleaseAge: 'soon' }, { pnpmMinimumReleaseAge: '' }, { pnpmMinimumReleaseAge: true }]) {
-    assert.equal(pnpmReleaseAge(config), 0, JSON.stringify(config));
+test('pnpmReleaseAge reads pnpmMinimumReleaseAge: minutes, and pnpm\'s own setting (null) for anything else', () => {
+  for (const config of [undefined, null, {}, { pnpmMinimumReleaseAge: undefined }, { pnpmMinimumReleaseAge: 'inherit' }, { pnpmMinimumReleaseAge: -5 }, { pnpmMinimumReleaseAge: 'soon' }, { pnpmMinimumReleaseAge: '' }, { pnpmMinimumReleaseAge: true }]) {
+    assert.equal(pnpmReleaseAge(config), null, JSON.stringify(config));
   }
+  assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: 0 }), 0);
+  assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: '0' }), 0);
   assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: 1440 }), 1440);
   assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: '60' }), 60);
   assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: 90.7 }), 90);
-  assert.equal(pnpmReleaseAge({ pnpmMinimumReleaseAge: 'inherit' }), null);
 });
 
 // A release pnpm declines for its age is not a failure of the update. Its
@@ -440,9 +441,9 @@ test('autoUpdate updates a pnpm global install with pnpm', async () => {
       install: async (v, opts) => { installs.push([v, opts.pnpm, opts.releaseAge]); return true; },
     });
     assert.equal(res.updated, true);
-    assert.deepEqual(installs, [['2.0.0', pnpm, 0]], 'no release age is required unless the config says so');
+    assert.deepEqual(installs, [['2.0.0', pnpm, null]], 'pnpm\'s own release age is left in charge unless the config says otherwise');
     assert.match(logs.at(-1), /Updated to 2\.0\.0\. Restart teamclaude/);
-    for (const [setting, expected] of [[1440, 1440], ['inherit', null]]) {
+    for (const [setting, expected] of [[0, 0], [1440, 1440], ['inherit', null]]) {
       installs.length = 0;
       await autoUpdate({
         root, uid: 1000, log: () => {}, config: { pnpmMinimumReleaseAge: setting },
@@ -471,7 +472,7 @@ test('autoUpdate says so when pnpm holds the release back, and names pnpm when i
     const held = await run(async (_v, opts) => { opts.onHeld(); return false; });
     assert.equal(held.res.updated, false);
     assert.equal(held.res.held, true);
-    assert.match(held.last, /pnpm is holding 2\.0\.0 back until it is older \(pnpmMinimumReleaseAge, or pnpm's own minimumReleaseAge under "inherit"\)\. It is tried again at the next check\.$/);
+    assert.match(held.last, /pnpm is holding 2\.0\.0 back until it is older \(pnpm's own minimumReleaseAge, or pnpmMinimumReleaseAge where that is set\)\. It is tried again at the next check\.$/);
     const failed = await run(async () => false);
     assert.equal(failed.res.held, undefined);
     assert.match(failed.last, /Auto-update failed\. Run manually: pnpm add -g @karpeleslab\/teamclaude@latest$/);

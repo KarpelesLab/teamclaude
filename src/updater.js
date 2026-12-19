@@ -332,21 +332,22 @@ const PNPM_HELD_BACK = /ERR_PNPM_NO_MATURE_MATCHING_VERSION/;
 
 /**
  * `pnpmMinimumReleaseAge`: how old, in minutes, a release has to be before
- * pnpm installs it as this package's update. 0 unless set: the update is one
- * exact version the check just read from the registry, and npm installs it at
- * once. Seen with pnpm 12.29: left unset, pnpm's own day applies to a tag or a
- * range and not to an exact version, so this changes nothing there; where the
- * operator set `minimumReleaseAge` in pnpm, an exact younger version is
- * refused, and 0 here overrides that for this one install. `"inherit"` says
- * nothing to pnpm, so its own setting applies (null here).
+ * pnpm installs it as this package's update. Unset, `"inherit"` or anything
+ * that is not such a number says nothing to pnpm, so its own setting applies
+ * (null here): an operator who set `minimumReleaseAge` in pnpm did so to keep
+ * a release that was just published off the machine, and this package's own
+ * update is not an exception to that unless they say so. Seen with pnpm
+ * 12.29: left unset in pnpm, its own day applies to a tag or a range and not
+ * to an exact version, which is what the update asks for, so the default
+ * holds nothing back there. A number, `0` included, is given to pnpm for this
+ * one install and overrides its setting.
  * @param {{ pnpmMinimumReleaseAge?: unknown }|null|undefined} config
  * @returns {number|null}
  */
 export function pnpmReleaseAge(config) {
   const raw = config?.pnpmMinimumReleaseAge;
-  if (raw === 'inherit') return null;
   const minutes = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
-  return Number.isFinite(minutes) && minutes >= 0 ? Math.floor(minutes) : 0;
+  return Number.isFinite(minutes) && minutes >= 0 ? Math.floor(minutes) : null;
 }
 
 /**
@@ -385,7 +386,7 @@ export function pnpmReleaseAge(config) {
  * @param {{ write?: Function }|null} [opts.err]
  * @returns {Promise<boolean>}
  */
-export function runUpdate(version = 'latest', { spawnImpl = spawn, pnpm = null, releaseAge = 0, onHeld = null, out = process.stdout, err = process.stderr } = {}) {
+export function runUpdate(version = 'latest', { spawnImpl = spawn, pnpm = null, releaseAge = null, onHeld = null, out = process.stdout, err = process.stderr } = {}) {
   if (version !== 'latest' && !isReleaseVersion(version)) return Promise.resolve(false);
   return new Promise((resolve) => {
     let child;
@@ -496,7 +497,7 @@ export async function autoUpdate({
   log(ok
     ? `[TeamClaude] Updated to ${info.latest}. Restart teamclaude to use the new version.`
     : held
-      ? `[TeamClaude] pnpm is holding ${info.latest} back until it is older (pnpmMinimumReleaseAge, or pnpm's own minimumReleaseAge under "inherit"). It is tried again at the next check.`
+      ? `[TeamClaude] pnpm is holding ${info.latest} back until it is older (pnpm's own minimumReleaseAge, or pnpmMinimumReleaseAge where that is set). It is tried again at the next check.`
       : `[TeamClaude] Auto-update failed. Run manually: ${manualUpdateCommand(how)}`);
   return { ...info, updated: ok, ...(held ? { held: true } : {}) };
 }
