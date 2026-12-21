@@ -7,7 +7,7 @@ import { AccountManager } from '../src/account-manager.js';
 // default: a cap from the shell at or above a test's Retry-After turns a relayed
 // 429 into a real inline wait of that many seconds.
 for (const prefix of ['TEAMCLAUDE_', 'TEAMROUTER_']) delete process.env[`${prefix}RATE_LIMIT_ABSORB_MAX_SECONDS`];
-const { createProxyServer } = await import('../src/server.js');
+const { createProxyServer, exhaustedLimitHeaders, retryWait } = await import('../src/server.js');
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -406,6 +406,60 @@ test('an eligible account with no reset clock is pool_exhausted with resets_at n
   assert.equal(details.error_code, 'pool_exhausted');
   assert.equal(details.resets_at, null, 'an untimed wait is not a reset');
   assert.equal(details.retry_after_seconds, Number(res.headers.get('retry-after')));
+});
+
+// ── the all-exhausted refusal states its reset as a usage limit ──────
+//
+// Claude Code reads a usage limit's reset off the unified headers, and only
+// reports one (with `resetsAt`) when `representative-claim` is present. Without
+// them a host that resumes a turn at the reset never learns when that is.
+
+test('an all-exhausted refusal with a real reset states it in the unified headers', async () => {
+  const { res, body } = await requestThroughProxy({ setup: m => m.markRateLimited(0, 300) });
+
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get('anthropic-ratelimit-unified-status'), 'rejected');
+  assert.equal(res.headers.get('anthropic-ratelimit-unified-representative-claim'), 'five_hour');
+  const reset = Number(res.headers.get('anthropic-ratelimit-unified-reset'));
+  assert.equal(reset, Math.ceil(Date.parse(body.error.details.resets_at) / 1000),
+    'the header names the reset the body does, in epoch seconds');
+});
+
+test('a 5-hour window at its threshold is stated with its own reset', () => {
+  const resetAt = Date.now() + 2 * 3600_000;
+  const am = new AccountManager(
+    [{ name: 'a', type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }],
+    0.98,
+  );
+  Object.assign(am.accounts[0].quota, { unified5h: 1, unified5hReset: resetAt, unified7d: 0.2 });
+
+  const wait = retryWait(am, am.accounts, 'claude-opus-5');
+  assert.equal(wait.resetAt, resetAt);
+  const headers = exhaustedLimitHeaders(wait.resetAt);
+  assert.equal(headers['anthropic-ratelimit-unified-representative-claim'], 'five_hour');
+  assert.equal(headers['anthropic-ratelimit-unified-reset'], String(Math.ceil(resetAt / 1000)));
+});
+
+test('an untimed wait or no eligible account states no usage-limit reset', async () => {
+  for (const setup of [
+    (/** @type {any} */ m) => { m.accounts[0].status = 'error'; },
+    (/** @type {any} */ m) => { m.accounts[0].disabled = true; },
+  ]) {
+    const { res } = await requestThroughProxy({ setup });
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get('anthropic-ratelimit-unified-reset'), null);
+    assert.equal(res.headers.get('anthropic-ratelimit-unified-representative-claim'), null);
+  }
+});
+
+test('exhaustedLimitHeaders names the window the wait fits in', () => {
+  const now = 1_000_000_000_000;
+  assert.deepEqual(exhaustedLimitHeaders(null, now), {});
+  assert.deepEqual(exhaustedLimitHeaders(now - 1, now), {}, 'a lapsed reset is not stated');
+  assert.equal(exhaustedLimitHeaders(now + 5 * 3600_000, now)['anthropic-ratelimit-unified-representative-claim'], 'five_hour');
+  const weekly = exhaustedLimitHeaders(now + 3 * 86400_000 + 500, now);
+  assert.equal(weekly['anthropic-ratelimit-unified-representative-claim'], 'seven_day');
+  assert.equal(weekly['anthropic-ratelimit-unified-reset'], String(Math.ceil((now + 3 * 86400_000 + 500) / 1000)));
 });
 
 test('no eligible account is no_eligible_account with resets_at null, since it is a configuration problem', async () => {

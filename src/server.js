@@ -4367,6 +4367,41 @@ export function exhaustedDetails(candidates, retryAfter, resetAt) {
   };
 }
 
+const FIVE_HOUR_WINDOW_MS = 5 * 3600_000;
+
+/**
+ * The all-exhausted refusal's reset, stated in the headers Claude Code reads a
+ * usage limit from.
+ *
+ * Without them Claude Code takes the synthetic 429 for a transient throttle
+ * ("Server is temporarily limiting requests (not your usage limit)") and
+ * reports a `rate_limit_event` that is `rejected` but has no `resetsAt` or
+ * `rateLimitType`. A host that resumes a turn once the limit resets (T3 Code's
+ * auto-resume, for one) then has no reset to wait for, and the turn stays
+ * failed after the pool has recovered. With `representative-claim` and `reset`
+ * present, Claude Code reports a usage limit with the pool's real reset, as it
+ * does for a single account's own limit.
+ *
+ * Only a real reset clock is stated. An untimed wait (a dead credential, an
+ * untimed block) or no eligible account at all keeps the old bare 429: there is
+ * no reset to name, and naming the 60s fallback would send a host to a reset
+ * that does not exist. The claim is the window the wait fits in: a reset within
+ * five hours is the session window's, anything longer is the weekly one's.
+ *
+ * @param {number|null} resetAt absolute epoch ms of the real reset, or null
+ * @param {number} [now]
+ * @returns {Record<string, string>}
+ */
+export function exhaustedLimitHeaders(resetAt, now = Date.now()) {
+  if (resetAt == null || !Number.isFinite(resetAt) || resetAt <= now) return {};
+  return {
+    'anthropic-ratelimit-unified-status': 'rejected',
+    // Rounded up, so a host that resumes at this second is not early.
+    'anthropic-ratelimit-unified-reset': String(Math.ceil(resetAt / 1000)),
+    'anthropic-ratelimit-unified-representative-claim': resetAt - now <= FIVE_HOUR_WINDOW_MS ? 'five_hour' : 'seven_day',
+  };
+}
+
 // ── A refusal reported inside a 200 stream ───────────────────────────────────
 //
 // Every failover in forwardRequest keys on the upstream status, and the
@@ -5258,6 +5293,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     res.writeHead(429, {
       'Content-Type': 'application/json',
       'retry-after': String(retryAfter),
+      ...exhaustedLimitHeaders(wait.resetAt),
     });
     res.end(JSON.stringify({
       type: 'error',

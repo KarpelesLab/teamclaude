@@ -534,6 +534,8 @@ By default, when all accounts are exhausted TeamClaude returns a `429` immediate
 
 The refusal is still a `rate_limit_error` with the same message and `retry-after` header. Its body also carries `error.details`, so a client or a monitoring system can tell it from an upstream rate limit without reading the sentence. `error_code` is `pool_exhausted` when eligible accounts exist but are blocked, and `no_eligible_account` when none can serve the request at all (a configuration problem, not exhaustion). `retry_after_seconds` matches the header. `resets_at` is the ISO-8601 time the blocking window actually lifts, or `null` when no reset is known: a dead credential, an untimed block, or no eligible account.
 
+When that reset is known, the refusal also states it in the headers Claude Code reads a usage limit from: `anthropic-ratelimit-unified-status: rejected`, `anthropic-ratelimit-unified-reset` (epoch seconds, rounded up) and `anthropic-ratelimit-unified-representative-claim` (`five_hour` for a reset within five hours, `seven_day` beyond). Claude Code then reports a usage limit with that reset ("You've hit your 5-hour limit · resets …", and a `rate_limit_event` with `resetsAt` and `rateLimitType` in stream-json) instead of a transient "Server is temporarily limiting requests (not your usage limit)" with no reset, so a host that resumes a turn once the limit lifts knows when to. With no known reset the headers are left out.
+
 Set it in the config file (`~/.config/teamclaude.json`):
 
 ```json
