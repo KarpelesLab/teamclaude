@@ -1419,3 +1419,74 @@ test('familyOnly: an attempt in flight is not taken for the unrestricted one', a
   assert.equal(any.redeemed, true, 'the refusal that may spend any reset makes its own attempt');
   assert.deepEqual(calls.grants, ['weekly']);
 });
+
+// ── …on an account with room left (autoRedeemExpiringAnyUsage) ──────────────
+
+const ANY_USAGE = { ...EXPIRING, autoRedeemExpiringAnyUsage: true };
+const roomLeft = account => Object.assign(account.quota, { unified5h: 0, unified7d: 0.5, unified7dFable: 0.2, unifiedStatus: null });
+function roomLeftAccount(account, expiringIn) {
+  roomLeft(holdsReset(account, expiringIn));
+  return account;
+}
+const NOT_LIMITED = () => ({ result: 'not_limited', reason: null, resetsLeft: 1, cleared: [], cooldownUntil: null });
+
+test('with any-usage on, a reset about to expire is spent on an account with room left', async () => {
+  const status = () => block({ at_limit: false, exhausted: [] }, { ends_at: endsIn(30 * MIN), use_requires_limit: false });
+  for (const [config, claims] of [[ANY_USAGE, ['a']], [EXPIRING, []], [{ ...EXPIRING, autoRedeemExpiringAnyUsage: 'yes' }, []], [{ ...ANY_USAGE, autoRedeemExpiringMinutes: 0 }, []]]) {
+    const { am, redeemer, calls } = harness({ config: { ...config }, status });
+    roomLeft(holdsReset(am.accounts[0], 30 * MIN));
+    await redeemer.redeemExpiring();
+    assert.deepEqual(calls.claim, claims, JSON.stringify(config));
+  }
+});
+
+test('with any-usage on, an account parked on its Fable weekly alone is not passed over', async () => {
+  const status = () => block({ at_limit: false, exhausted: [] }, { ends_at: endsIn(30 * MIN), use_requires_limit: false });
+  const { am, redeemer, calls } = harness({ config: { ...ANY_USAGE }, status });
+  Object.assign(holdsReset(am.accounts[0], 30 * MIN).quota, { unified7d: 0.5, unified7dFable: 0.99 });
+  await redeemer.redeemExpiring();
+  assert.deepEqual(calls.claim, ['a']);
+});
+
+test('with any-usage on, an unused account costs no call, and a reset that expires later is left alone', async () => {
+  const unused = harness({ config: { ...ANY_USAGE }, status: () => block({ at_limit: false, exhausted: [] }, { ends_at: endsIn(30 * MIN) }) });
+  Object.assign(roomLeft(holdsReset(unused.am.accounts[0], 30 * MIN)), { unified7d: 0, unified7dFable: 0 });
+  assert.deepEqual(await unused.redeemer.redeemExpiring(), []);
+  assert.equal(unused.calls.status, 0);
+
+  const later = harness({ config: { ...ANY_USAGE }, status: () => block({ at_limit: false, exhausted: [] }, { ends_at: endsIn(12 * DAY) }) });
+  roomLeft(holdsReset(later.am.accounts[0], 12 * DAY));
+  assert.deepEqual(await later.redeemer.redeemExpiring(), []);
+  assert.deepEqual(later.calls.claim, []);
+});
+
+test('with any-usage on, a grant that needs a limit reached is not tried without one', async () => {
+  const { am, redeemer, calls } = harness({ config: { ...ANY_USAGE }, status: () => block({ at_limit: false, exhausted: [] }, { ends_at: endsIn(30 * MIN), use_requires_limit: true }) });
+  roomLeft(holdsReset(am.accounts[0], 30 * MIN));
+  const [r] = await redeemer.redeemExpiring();
+  assert.match(r.reason, /needs a usage limit reached/);
+  assert.deepEqual(calls.claim, []);
+});
+
+test('with any-usage on, a reset that clears the wall still goes ahead of a cheaper one that does not', async () => {
+  const status = () => grantBlock([{ ...fableGrant, ends_at: endsIn(30 * MIN) }, { ...weeklyGrant, ends_at: endsIn(30 * MIN) }], { exhausted: ['seven_day'] });
+  const { am, redeemer, calls } = harness({ config: { ...ANY_USAGE }, status });
+  holdsReset(am.accounts[0], 30 * MIN);
+  await redeemer.redeemExpiring();
+  assert.deepEqual(calls.grants, ['weekly']);
+});
+
+test('a claim answered not_limited spends nothing, keeps the pool-dry walk open, and is asked again later', async () => {
+  const { am, redeemer, calls } = harness({ config: { ...ANY_USAGE }, claim: NOT_LIMITED, status: () => block({ at_limit: false, exhausted: [] }, { ends_at: endsIn(45 * MIN), use_requires_limit: false }) });
+  const account = roomLeftAccount(am.accounts[0], 45 * MIN);
+  const before = Date.now();
+  const [r] = await redeemer.redeemExpiring();
+  assert.equal(r.redeemed, false);
+  assert.equal(r.result, 'not_limited');
+  const state = redeemer._stateFor(account);
+  assert.equal(state.cooldownUntil, 0, 'the walk may still ask the account once it is at a limit');
+  assert.equal(redeemer.fleetHoldUntil, 0);
+  assert.ok(state.expiringUntil >= before + 14 * MIN, 'a third of the 45 minutes left');
+  assert.deepEqual(await redeemer.redeemExpiring(), [], 'not asked again at once');
+  assert.deepEqual(calls.claim, ['a']);
+});

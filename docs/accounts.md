@@ -973,19 +973,23 @@ spends the reset there.
 - It starts from the readings the proxy already holds: the expiry the last
   usage read reported for the account's resets, and a quota reading at its
   switch threshold or a stored upstream rejection. An account with nothing
-  about to expire, or with room left, costs no upstream call. With the
-  [quota probe](quota.md#quota-probe) off those readings are only as recent as
-  the account's last traffic.
+  about to expire costs no upstream call, nor does one with room left unless
+  the option below is on. With the [quota probe](quota.md#quota-probe) off
+  those readings are only as recent as the account's last traffic.
 - An account that passes is read afresh, and judged on that reading. A reset
   is spent only if it expires inside the window and clears every limit the
   account is at: the ones upstream reports, and the ones behind a weekly
   reading the proxy parks it on. Here a 5-hour wall counts too, since the
   reset is lost otherwise. A later-dated reset is never spent by this pass,
   even where it is the cheaper kind.
-- **It cannot save a reset on an account that is not limited.** Upstream
-  spends a reset only where a limit is reached (or, for a grant that allows
-  it, where the proxy holds the account at its weekly threshold), so a reset
-  on an account with room left when it expires is lost whatever the setting.
+- **A reset on an account that is not limited is left to expire**, unless
+  [`autoRedeemExpiringAnyUsage`](configuration.md) is on as well. The pass then
+  also tries it on an account with room left, provided the account has used
+  something the reset gives back: whatever that is, it is more than an expired
+  reset gives. Upstream decides. A grant that says it needs a limit reached is
+  not tried without one, and a claim answered `not_limited` spends nothing; the
+  pass asks again after a third of the time left. The reset is spent as soon as
+  the window opens, so use a short window to have more of the week behind it.
 - It does not wait out the one-hour hold a spent reset sets, since each of
   these resets is lost on its own account; several accounts whose resets
   expire together are all spent, a few per minute. Choose a window of an hour

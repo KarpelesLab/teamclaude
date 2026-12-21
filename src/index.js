@@ -813,6 +813,7 @@ async function serverCommand() {
     for (const line of redeemPolicyWarnings(config)) console.error(line);
     // Read by the Claude redeemer's timed pass off this object per tick.
     config.autoRedeemExpiringMinutes = diskConfig.autoRedeemExpiringMinutes;
+    config.autoRedeemExpiringAnyUsage = diskConfig.autoRedeemExpiringAnyUsage === true;
     const expiringOff = expiringWindowWarning(config);
     if (expiringOff) console.error(expiringOff);
     // Read by the prober off this object per cycle, like the switch above.
