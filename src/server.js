@@ -15,7 +15,7 @@ import { betaPrefixesFor, stripBetas } from './beta-sanitize.js';
 import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor, modelFallbackHeader, modelFallbackStatus, fallbackBody, lastResortKeepsOwnModel, mayHoldUnboundThinking, bindingBody, THINKING_BINDING_BETA } from './model-fallback.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
-import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
+import { TopLevelFieldFinder, backendWindowsOver, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
 import { upstreamFetch, upstreamPoolStatus, resolveHeadersTimeout } from './upstream-fetch.js';
@@ -7223,6 +7223,8 @@ function blockingResets(accountManager, account, model, advisorModel) {
     if (scoped?.utilization != null && scoped.utilization >= weeklyThreshold) resets.push(scoped.resetAt);
   }
 
+  for (const w of backendWindowsOver(q, key => accountManager.thresholdFor(key, account))) resets.push(w.resetAt);
+
   // `resetsAt` is the tokens/requests clock (it is set from those headers), so
   // it answers for those two gates and only while one of them binds. An API-key
   // account throttled for a minute with most of its tokens left is not held
@@ -7248,6 +7250,11 @@ function blockingResets(accountManager, account, model, advisorModel) {
   if (capped('unified5h', q.unified5h)) resets.push(q.unified5hReset);
   if (capped('unified7d', q.unified7d)) resets.push(q.unified7dReset);
   if (bucket !== 'unified7d' && capped(bucket, q[bucket])) resets.push(q[`${bucket}Reset`]);
+  const liftingCap = (/** @type {string} */ key) => {
+    const cap = accountManager.capFor(key, account);
+    return cap != null && cap > 0 ? cap : null;
+  };
+  for (const w of backendWindowsOver(q, liftingCap)) resets.push(w.resetAt);
 
   return resets;
 }
