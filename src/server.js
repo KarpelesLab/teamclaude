@@ -16,7 +16,7 @@ import { hasExactRequestOrigin } from './dashboard-same-origin.js';
 import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor, modelFallbackHeader, modelFallbackStatus, fallbackBody, lastResortKeepsOwnModel, mayHoldUnboundThinking, bindingBody, THINKING_BINDING_BETA } from './model-fallback.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
-import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
+import { TopLevelFieldFinder, backendWindowsOver, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
 import { upstreamFetch, upstreamPoolStatus, resolveHeadersTimeout } from './upstream-fetch.js';
@@ -4369,6 +4369,41 @@ export function exhaustedDetails(candidates, retryAfter, resetAt) {
   };
 }
 
+/**
+ * The all-exhausted refusal's reset, stated in the headers Claude Code reads a
+ * usage limit from.
+ *
+ * Without them Claude Code takes the synthetic 429 for a transient throttle
+ * ("Server is temporarily limiting requests (not your usage limit)") and
+ * reports a `rate_limit_event` that is `rejected` but has no `resetsAt` or
+ * `rateLimitType`. A host that resumes a turn once the limit resets (T3 Code's
+ * auto-resume, for one) then has no reset to wait for, and the turn stays
+ * failed after the pool has recovered. With `representative-claim` and `reset`
+ * present, Claude Code reports a usage limit with the pool's real reset, as it
+ * does for a single account's own limit.
+ *
+ * They are sent only when a usage window is what holds the pool (`window`, from
+ * `retryWait`), and then name that window. A pool held by anything else (a 429
+ * pause, an entitlement denial, a dead credential, an untimed block) keeps the
+ * bare 429, which Claude Code reports as "not your usage limit", and for those
+ * that is the accurate message. The caller sends them only for an Anthropic
+ * request: they are Anthropic's headers, and a Codex client reads none of them.
+ *
+ * @param {number|null} resetAt absolute epoch ms the pool frees at, or null
+ * @param {UsageWindow|null} window the usage window holding the pool, or null
+ * @param {number} [now]
+ * @returns {Record<string, string>}
+ */
+export function exhaustedLimitHeaders(resetAt, window, now = Date.now()) {
+  if (!window || resetAt == null || !Number.isFinite(resetAt) || resetAt <= now) return {};
+  return {
+    'anthropic-ratelimit-unified-status': 'rejected',
+    // Rounded up, so a host that resumes at this second is not early.
+    'anthropic-ratelimit-unified-reset': String(Math.ceil(resetAt / 1000)),
+    'anthropic-ratelimit-unified-representative-claim': window,
+  };
+}
+
 // ── A refusal reported inside a 200 stream ───────────────────────────────────
 //
 // Every failover in forwardRequest keys on the upstream status, and the
@@ -5260,6 +5295,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     res.writeHead(429, {
       'Content-Type': 'application/json',
       'retry-after': String(retryAfter),
+      ...((ctx.provider || DEFAULT_PROVIDER) === DEFAULT_PROVIDER ? exhaustedLimitHeaders(wait.resetAt, wait.window) : {}),
     });
     res.end(JSON.stringify({
       type: 'error',
@@ -7170,6 +7206,18 @@ export function rewriteModel(body, modelMap) {
 }
 
 /**
+ * The usage window a reset belongs to, in the vocabulary of Anthropic's
+ * `anthropic-ratelimit-unified-representative-claim` header.
+ *
+ * @typedef {'five_hour' | 'seven_day'} UsageWindow
+ */
+
+// The usage window each backend plan window (model.js, backendWindowsOver) is
+// stated as. The month is left out: no representative claim names one.
+/** @type {Record<string, UsageWindow>} */
+const BACKEND_USAGE_WINDOW = { backendFiveHour: 'five_hour', backendWeekly: 'seven_day' };
+
+/**
  * The resets that are actually holding `account` back, each read off the window
  * that imposes it.
  *
@@ -7184,24 +7232,33 @@ export function rewriteModel(body, modelMap) {
  * as the header spelled it. `new Date` takes either, and the caller drops
  * anything that will not parse or has already passed.
  *
+ * Each reset also says which usage window it is (`window`): `five_hour` for the
+ * session window, `seven_day` for every weekly bucket, null for everything else
+ * (a 429 pause, an entitlement, routing, credential or billing hold, a family
+ * refusal, the tokens/requests clock). The all-exhausted refusal states a usage
+ * limit only when the block it waits on is one of the windows.
+ *
  * @param {import('./account-manager.js').AccountManager} accountManager
  * @param {Record<string, any>} account
  * @param {string|null|undefined} model
  * @param {string|null|undefined} advisorModel
- * @returns {any[]}
+ * @returns {{ at: any, window: UsageWindow | null }[]}
  */
 function blockingResets(accountManager, account, model, advisorModel) {
   const q = account.quota || {};
-  /** @type {any[]} */
+  /** @type {{ at: any, window: UsageWindow | null }[]} */
   const resets = [account.rateLimitedUntil, account.entitlementDeniedUntil, account.routingFailedUntil,
     account.credentialRejectedUntil, account.billingRejectedUntil,
-    accountManager.familyRefusal(account, model ?? null)?.until, accountManager.familyRefusal(account, advisorModel ?? null)?.until];
+    accountManager.familyRefusal(account, model ?? null)?.until, accountManager.familyRefusal(account, advisorModel ?? null)?.until]
+    .map(at => ({ at, window: null }));
+  /** @param {any} at @param {UsageWindow|null} window */
+  const add = (at, window) => { resets.push({ at, window }); };
 
   // Each threshold is the one that applies to this account (its own
   // `switchThreshold` where it sets one), as the gate reads it: an account held
   // at a threshold below the fleet's is held to that window's reset too.
   if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h', account)) {
-    resets.push(q.unified5hReset);
+    add(q.unified5hReset, 'five_hour');
   }
 
   // The weekly gate, asked of `_governingWeekly` so the question is
@@ -7217,12 +7274,19 @@ function blockingResets(accountManager, account, model, advisorModel) {
   const weeklyThreshold = accountManager.thresholdFor(bucket, account);
   const weekly = accountManager._governingWeekly(account, model);
   if (weekly != null && weekly >= weeklyThreshold) {
-    if (q[bucket] != null && q[bucket] >= weeklyThreshold) resets.push(q[`${bucket}Reset`]);
+    if (q[bucket] != null && q[bucket] >= weeklyThreshold) add(q[`${bucket}Reset`], 'seven_day');
     if (bucket !== 'unified7d' && q.unified7d != null && q.unified7d >= weeklyThreshold) {
-      resets.push(q.unified7dReset);
+      add(q.unified7dReset, 'seven_day');
     }
     const scoped = bucket === 'unified7d' ? accountManager._scopedWeekly(account, model) : null;
-    if (scoped?.utilization != null && scoped.utilization >= weeklyThreshold) resets.push(scoped.resetAt);
+    if (scoped?.utilization != null && scoped.utilization >= weeklyThreshold) add(scoped.resetAt, 'seven_day');
+  }
+
+  // A third-party backend's own plan windows hold it the same way. Its 5-hour
+  // and weekly windows are the usage windows the refusal can name; a monthly
+  // one has no claim of its own, so it names none.
+  for (const w of backendWindowsOver(q, key => accountManager.thresholdFor(key, account))) {
+    add(w.resetAt, BACKEND_USAGE_WINDOW[w.bucket] ?? null);
   }
 
   // `resetsAt` is the tokens/requests clock (it is set from those headers), so
@@ -7235,21 +7299,27 @@ function blockingResets(accountManager, account, model, advisorModel) {
     ? 1 - q.requestsRemaining / q.requestsLimit : null;
   if ((tokens != null && tokens >= accountManager.thresholdFor('tokens', account))
       || (requests != null && requests >= accountManager.thresholdFor('requests', account))) {
-    resets.push(q.resetsAt);
+    add(q.resetsAt, null);
   }
 
   // A usage cap (`accounts[].maxUsage`) holds the account out as a threshold
   // does, and can bind below every threshold: each window at its cap names its
   // reset, since the account frees only when the last of them rolls. A cap of
-  // 0 never lifts, so it names none.
+  // 0 never lifts, so it names none. The block is still that window's, so it
+  // carries the window.
   /** @param {string} key @param {unknown} used */
   const capped = (key, used) => {
     const cap = accountManager.capFor(key, account);
     return cap != null && cap > 0 && typeof used === 'number' && used >= cap;
   };
-  if (capped('unified5h', q.unified5h)) resets.push(q.unified5hReset);
-  if (capped('unified7d', q.unified7d)) resets.push(q.unified7dReset);
-  if (bucket !== 'unified7d' && capped(bucket, q[bucket])) resets.push(q[`${bucket}Reset`]);
+  if (capped('unified5h', q.unified5h)) add(q.unified5hReset, 'five_hour');
+  if (capped('unified7d', q.unified7d)) add(q.unified7dReset, 'seven_day');
+  if (bucket !== 'unified7d' && capped(bucket, q[bucket])) add(q[`${bucket}Reset`], 'seven_day');
+  const liftingCap = (/** @type {string} */ key) => {
+    const cap = accountManager.capFor(key, account);
+    return cap != null && cap > 0 ? cap : null;
+  };
+  for (const w of backendWindowsOver(q, liftingCap)) add(w.resetAt, BACKEND_USAGE_WINDOW[w.bucket] ?? null);
 
   return resets;
 }
@@ -7257,6 +7327,20 @@ function blockingResets(accountManager, account, model, advisorModel) {
 // What a block with no clock is worth: the interval the synthetic 429 always
 // fell back to, short enough that a transient fault is retried promptly.
 const UNTIMED_RETRY_AFTER_SECONDS = 60;
+
+// How much later than a usage window's reset another block on the same account
+// may lift and still leave the window as the reason the account is held.
+//
+// A quota rejection arms a 429 hold on the account as well as recording the
+// spent window, and when the window resets within the hour the hold is
+// upstream's own `retry-after` for that reset: counted from when the response
+// arrived, in whole seconds, against a reset stated in whole epoch seconds. So
+// the hold can lift a second or two AFTER the window it was armed for.
+// Read strictly, that pause would be the latest block, the refusal would name
+// no window, and a host waiting on the usage limit would never be told when it
+// ends. Two minutes covers the rounding and the latency with room to spare,
+// and is far short of any block that holds the account for a reason of its own.
+const WINDOW_RESET_SLACK_MS = 120_000;
 
 /**
  * How long before this request is worth sending again: the seconds that become
@@ -7321,24 +7405,38 @@ export function computeRetryAfter(accountManager, candidates, model = null) {
  * the untimed fallback (or there was no candidate to ask). Both come from one
  * loop, so the seconds and the clock always name the same account.
  *
+ * `window` is the usage window that block is, when it is one: the window of
+ * the account's latest-lifting window block, provided nothing else on that
+ * account outlasts it by more than WINDOW_RESET_SLACK_MS. Otherwise null — a
+ * pool held by a 429 pause, an entitlement denial or any other hold is not at
+ * a usage limit, even when a window is spent behind it.
+ *
  * @param {import('./account-manager.js').AccountManager} accountManager
  * @param {Record<string, any>[]} candidates
  * @param {string|null|undefined} [model]
  * @param {string|null|undefined} [advisorModel]
- * @returns {{ seconds: number, resetAt: number | null }}
+ * @returns {{ seconds: number, resetAt: number | null, window: UsageWindow | null }}
  */
 export function retryWait(accountManager, candidates, model = null, advisorModel = null) {
   const now = Date.now();
   let soonest = Infinity;
   let soonestResetAt = null;
+  /** @type {UsageWindow | null} */
+  let soonestWindow = null;
   for (const acct of candidates) {
     if (acct.disabled || acct.cordoned || acct.status === 'error') continue;
     let blockedFor = 0;
+    // The latest-lifting block that is a usage window, and which window.
+    let windowFor = 0;
+    /** @type {UsageWindow | null} */
+    let window = null;
     for (const reset of blockingResets(accountManager, acct, model, advisorModel)) {
-      const ms = new Date(reset).getTime() - now;
-      // Skips what will not parse (NaN fails both comparisons) and what has
+      const ms = new Date(reset.at).getTime() - now;
+      // Skips what will not parse (NaN fails the comparison) and what has
       // already lapsed: a hold that expired is not a hold.
-      if (ms > 0 && ms > blockedFor) blockedFor = ms;
+      if (!(ms > 0)) continue;
+      if (ms > blockedFor) blockedFor = ms;
+      if (reset.window && ms > windowFor) { windowFor = ms; window = reset.window; }
     }
     // No live clock means blocked by something untimed, which is worth a retry
     // at the default interval rather than being silent in the minimum.
@@ -7347,8 +7445,9 @@ export function retryWait(accountManager, candidates, model = null, advisorModel
     if (blockedFor < soonest) {
       soonest = blockedFor;
       soonestResetAt = timed ? now + blockedFor : null;
+      soonestWindow = timed && window && blockedFor - windowFor <= WINDOW_RESET_SLACK_MS ? window : null;
     }
   }
-  if (soonest === Infinity) return { seconds: UNTIMED_RETRY_AFTER_SECONDS, resetAt: null };
-  return { seconds: Math.max(1, Math.ceil(soonest / 1000)), resetAt: soonestResetAt };
+  if (soonest === Infinity) return { seconds: UNTIMED_RETRY_AFTER_SECONDS, resetAt: null, window: null };
+  return { seconds: Math.max(1, Math.ceil(soonest / 1000)), resetAt: soonestResetAt, window: soonestWindow };
 }
