@@ -76,10 +76,14 @@ test('the exhausted answer waits for the window\'s own reset, not the untimed de
   const wait = retryWait(am, am.accounts, K3);
   assert.equal(wait.resetAt, resetAt);
   assert.ok(wait.seconds > 3 * 24 * 3600, `waits days, not a minute: ${wait.seconds}s`);
+  assert.equal(wait.window, 'seven_day', 'a spent weekly window is a usage limit, and is named as one');
+  const month = withWindows({ monthly: { utilization: 1, resetAt } });
+  assert.deepEqual([retryWait(month.am, month.am.accounts, K3).resetAt, retryWait(month.am, month.am.accounts, K3).window], [resetAt, null],
+    'the month has no claim of its own: its reset is named in the body, and no usage-limit header is sent');
   const capped = withWindows({ weekly: { utilization: 0.6, resetAt } }, kimi({ maxUsage: 0.5 }));
   assert.equal(retryWait(capped.am, capped.am.accounts, K3).resetAt, resetAt, 'a capped window names its reset too');
   const stopped = withWindows({ weekly: { utilization: 0.6, resetAt } }, kimi({ maxUsage: 0 }));
-  assert.deepEqual(retryWait(stopped.am, stopped.am.accounts, K3), { seconds: 60, resetAt: null }, 'a cap of 0 never lifts, so no reset speaks for it');
+  assert.deepEqual(retryWait(stopped.am, stopped.am.accounts, K3), { seconds: 60, resetAt: null, window: null }, 'a cap of 0 never lifts, so no reset speaks for it');
 });
 
 test('a lapsed rate-limit hold names the backend window still holding the account', (t) => {
