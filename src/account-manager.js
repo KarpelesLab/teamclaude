@@ -3043,7 +3043,8 @@ export class AccountManager {
       if (account) return account;
     }
     // An untagged request has no session to pin, so the walk below rests every
-    // one of them on the current account. Spread them too, on their own cursor.
+    // one of them on the current account. Spread them too, on their own cursor,
+    // past any account in a rate-limit pause while the tier has another.
     if (!sessionId && this.distributeSessions && !this._pinnedAccountForModel(model, advisorModel)) {
       const acc = this._selectUntagged(exclude, model, advisorModel);
       if (acc) return acc;
@@ -3185,6 +3186,14 @@ export class AccountManager {
    * quota (#472). A lower tier sees untagged traffic once nothing above it is
    * available.
    *
+   * Within the tier it passes over an account inside a rate-limit pause while
+   * an unpaused one remains. A pause leaves the account selectable on purpose
+   * (pauseAccount), and admit() then holds whatever is sent there until the
+   * retry-after window passes: a catalog fetch, which spends no quota and has
+   * no conversation to keep on that account, waited out another request's 429
+   * while a sibling sat idle. With the whole tier paused it spreads across the
+   * tier as before; a pause is not a reason to reach a lower one.
+   *
    * @param {Set<number>|null} exclude
    * @param {string|null} model
    * @param {string|null} advisorModel
@@ -3194,7 +3203,10 @@ export class AccountManager {
     const banded = this._bandedCandidates(exclude, model, advisorModel);
     if (banded.length === 0) return null;
     const topPriority = Math.min(...banded.map(a => a.priority || 0));
-    const candidates = banded.filter(a => (a.priority || 0) === topPriority);
+    const tier = banded.filter(a => (a.priority || 0) === topPriority);
+    const now = Date.now();
+    const unpaused = tier.filter(a => !this.isPaused(a.index, now));
+    const candidates = unpaused.length ? unpaused : tier;
     const cursor = this._untaggedCursor;
     this._untaggedCursor = cursor + 1;
     return candidates[cursor % candidates.length];

@@ -395,3 +395,42 @@ test('distribution on: an untagged request on an exhausted fleet gets the same p
   assert.equal(off?.name, 'b', 'the fixture must probe the less-spent account');
   assert.equal(fleet({ distributeSessions: true }).getActiveAccount(null, null, null, null)?.name, off.name);
 });
+
+// A rate-limit pause holds every request sent to the account in admit() until
+// the retry-after window passes, and selection does not rotate away from it on
+// its own (pauseAccount). An untagged request has no conversation to keep there,
+// so landing on the paused account bought a wait of up to a minute for a
+// catalog fetch that spends no quota, while a sibling in the same tier was idle.
+test('untagged spreading skips an account inside a rate-limit pause', () => {
+  const am = mgr(['a', 'b', 'c'], { distributeSessions: true });
+  am.pauseAccount(0, 3600);
+  const names = [];
+  for (let i = 0; i < 6; i++) names.push(am.getActiveAccount(null, null, null, null).name);
+  assert.deepEqual([...new Set(names)].sort(), ['b', 'c']);
+});
+
+// With the whole tier paused there is nowhere better in it to go, and a pause is
+// not a reason to reach a lower tier (#472): the request waits on an account of
+// the tier, and the cursor keeps spreading those waits across it.
+test('untagged spreading falls back to the paused tier when every account in it is paused', () => {
+  const am = new AccountManager([
+    oauth('a'), oauth('b'), oauth('fallback', { priority: 200 }),
+  ], 0.98, { distributeSessions: true });
+  am.pauseAccount(0, 3600);
+  am.pauseAccount(1, 3600);
+  const names = [];
+  for (let i = 0; i < 6; i++) names.push(am.getActiveAccount(null, null, null, null).name);
+  assert.deepEqual([...new Set(names)].sort(), ['a', 'b']);
+});
+
+// Skipping a paused account is not a status change: once its pause is over it
+// takes its turn again.
+test('untagged spreading returns to an account once its pause is over', () => {
+  const am = mgr(['a', 'b'], { distributeSessions: true });
+  am.pauseAccount(0, 3600);
+  for (let i = 0; i < 2; i++) assert.equal(am.getActiveAccount(null, null, null, null).name, 'b');
+  am.accounts[0].pausedUntil = null;
+  const names = [];
+  for (let i = 0; i < 4; i++) names.push(am.getActiveAccount(null, null, null, null).name);
+  assert.deepEqual([...new Set(names)].sort(), ['a', 'b']);
+});
