@@ -1,6 +1,6 @@
 import { createWriteStream } from 'node:fs';
 import { RESET_OPEN_TTL_MS } from './reset-readings.js';
-import { gatingUtilization, familyLabel, heldFamilyRefusals } from './model.js';
+import { gatingUtilization, familyLabel, heldFamilyRefusals, backendWindowsOver } from './model.js';
 import { importCredentials, fetchProfile, formatMoney } from './oauth.js';
 import {
   sameIdentity,
@@ -440,11 +440,11 @@ function creditColor(credit) {
 }
 
 // What a blocked bucket's bar label reads instead of its name: the same width
-// as the label it replaces (`Wk `, `S7`, `F7`), so marking the bar costs the
+// as the label it replaces (`Wk `, `Mon`, `S7`, `F7`), so marking the bar costs the
 // row nothing and the trailing `⊘` tag is only needed for a bar the row does
 // not draw.
 /** @type {Record<string, string>} */
-const BLOCKED_MARKS = { Wk: '⊘Wk', Sonnet: '⊘S', Fable: '⊘F' };
+const BLOCKED_MARKS = { Wk: '⊘Wk', Mon: '⊘Mo', Sonnet: '⊘S', Fable: '⊘F' };
 // The quota key behind each family bar (S7, F7).
 /** @type {Record<string, string>} */
 const FAMILY_BAR_KEYS = { Sonnet: 'unified7dSonnet', Fable: 'unified7dFable' };
@@ -455,6 +455,11 @@ export function blockedFamilies(quota, threshold) {
   // all traffic on it. Naming a family here blamed the wrong bucket (a row at
   // Wk 100% / F7 83% read `⊘ Fable`), so the tag names the bucket instead.
   if (quota.unified7d != null && quota.unified7d >= at('unified7d')) return ['Wk'];
+  // A backend's weekly or monthly window bars every model the same way. Its
+  // five-hour window is the Ses bar's to show, as a unified one is.
+  const backend = backendWindowsOver(quota, at)
+    .flatMap(w => (w.bucket === 'backendWeekly' ? ['Wk'] : w.bucket === 'backendMonthly' ? ['Mon'] : []));
+  if (backend.length) return backend;
   const out = [];
   for (const [label, key] of [['Sonnet', 'unified7dSonnet'], ['Fable', 'unified7dFable']]) {
     if (quota[key] == null) continue;      // family not metered separately here
@@ -3500,13 +3505,18 @@ export class TUI {
       // leaves undrawn: nothing when every bar is drawn, the families once
       // their bars go, and the weekly too on a one-bar row that starts at Ses.
       // The weekly bar is drawn wherever _renderAcct draws it: first on a list
-      // or row without a session window, else second when two bars fit.
+      // or row without a session window, else second when two bars fit. A
+      // backend's month takes the weekly slot when it has no weekly window,
+      // and is a column of its own, budgeted like a family bar, when it does.
       const tagWFor = (/** @type {boolean} */ familyBars, /** @type {boolean} */ twoBars) => members.reduce((w, a) => {
-        const names = barredFamilies(a, key => this.am.thresholdFor(key, a))
-          .filter(n => !(n === 'Wk' ? !shortBar || !showSessionRow(a.quota) || twoBars
+        const weeklyDrawn = !shortBar || !showSessionRow(a.quota) || twoBars;
+        const monthInWkSlot = a.quota.unified7d == null && bwLive(a.quota.backend?.windows?.weekly) == null;
+        const names = barredFamilies(a, this._limFor(a))
+          .filter(n => !(n === 'Wk' ? weeklyDrawn
+            : n === 'Mon' ? (monthInWkSlot ? weeklyDrawn : familyBars)
             // A family bar is drawn only once its bucket is reported, and a
             // family with no bar of its own (Opus, a refused one) never is.
-            : familyBars && a.quota[FAMILY_BAR_KEYS[n]] != null));
+              : familyBars && a.quota[FAMILY_BAR_KEYS[n]] != null));
         return names.length ? Math.max(w, 4 + vw(names.join(' '))) : w;
       }, 0);
       // Same rule for the money tag (`$`, or the billed amount with its `/cap`):
@@ -3779,6 +3789,31 @@ export class TUI {
     return this._displayOrder({ arranged: true }).filter((/** @type {number} */ i) => !isLocalUpstream(this.am.accounts[i]));
   }
 
+  /** Where each of the account's bars stops: the bar reddens there and its
+   *  bucket is marked blocked, and the row budget reserves the marks by it.
+   *
+   *  The live routing threshold, so a bucket the rotation already refuses to
+   *  use reads red however healthy its pace looks. Each bar reddens at ITS
+   *  bucket's threshold (a per-bucket table may set the weekly one lower than
+   *  the 5-hour one), further overridden by THIS account's own switchThreshold
+   *  (#409) when it has one; the attach-mode manager mirrors
+   *  thresholdFor(bucket, account), so both dashboards agree with the gate.
+   *
+   *  A per-account cap (accounts[].maxUsage) is the lower ceiling when it is
+   *  set, and it is the harder one — past it the account is sent nothing at
+   *  all. Reddening at the cap keeps the bar honest about where this account
+   *  actually stops. Read straight off the account so the attached dashboard,
+   *  which has the payload but no AccountManager, agrees with the server.
+   *  @param {any} a */
+  _limFor(a) {
+    const thFor = (/** @type {string} */ k) => (typeof this.am.thresholdFor === 'function' ? this.am.thresholdFor(k, a) : this.am.switchThreshold);
+    return (/** @type {string} */ k) => {
+      const cap = resolveMaxUsage(a.maxUsage, k);
+      const th = thFor(k);
+      return cap == null ? th : (typeof th === 'number' ? Math.min(th, cap) : cap);
+    };
+  }
+
   /** The rows that carry ►: the cursor, or in a mixed pool each provider's current
    *  account, since `currentIndex` only names the pool that moved last. */
   _currentRows() {
@@ -3910,8 +3945,7 @@ export class TUI {
     const credit = category === 'metered' ? this._credit(a) : null;
     if (category !== 'metered') {
       // A third-party backend has no unified readings; its probed windows fill
-      // the same slots. No threshold: rotation gates nothing on a backend, so
-      // its bars never redden at one.
+      // the same slots.
       r1 = q.unified5h ?? backendWindows?.fiveHour?.utilization ?? null;
       r2 = q.unified7d ?? backendWindows?.weekly?.utilization ?? null;
       t1 = q.unified5hReset ?? backendWindows?.fiveHour?.resetAt ?? null;
@@ -3938,30 +3972,17 @@ export class TUI {
       t2 = t1;
     }
 
-    // The live routing threshold, so a bucket the rotation already refuses to
-    // use reads red however healthy its pace looks.
-    // Each bar reddens at ITS bucket's threshold (a per-bucket table may set
-    // the weekly one lower than the 5-hour one), further overridden by THIS
-    // account's own switchThreshold (#409) when it has one; the attach-mode
-    // manager mirrors thresholdFor(bucket, account), so both dashboards agree
-    // with the gate.
-    const thFor = (k) => (typeof this.am.thresholdFor === 'function' ? this.am.thresholdFor(k, a) : this.am.switchThreshold);
-    // A per-account cap (accounts[].maxUsage) is the lower ceiling when it is
-    // set, and it is the harder one — past it the account is sent nothing at
-    // all. Reddening at the cap keeps the bar honest about where this account
-    // actually stops. Read straight off the account so the attached dashboard,
-    // which has the payload but no AccountManager, agrees with the server.
-    const limFor = (k) => {
-      const cap = resolveMaxUsage(a.maxUsage, k);
-      const th = thFor(k);
-      return cap == null ? th : (typeof th === 'number' ? Math.min(th, cap) : cap);
-    };
-    // Per slot, not per row: a slot filled from a backend window carries no
-    // threshold (rotation gates nothing on it), whatever its neighbour holds.
+    const limFor = this._limFor(a);
+    // Per slot, not per row: a slot filled from a backend window reddens at the
+    // limit of the bucket it answers to (backendWindowsOver), and only while
+    // the window has a reset clock, without which nothing gates on it.
+    const backendLim = (/** @type {any} */ w, /** @type {string} */ key) => (w?.resetAt != null ? limFor(key) : null);
     const r1Backend = q.unified5h == null && backendWindows?.fiveHour != null;
     const r2Backend = q.unified7d == null && backendWindows?.weekly != null;
-    let th1 = r1Backend ? null : limFor(r1 === q.unified5h ? 'unified5h' : 'tokens');
-    const th2 = (r2Backend || r2BackendMonthly) ? null : limFor(r2 === q.unified7d ? 'unified7d' : 'requests');
+    let th1 = r1Backend ? backendLim(backendWindows?.fiveHour, 'unified5h') : limFor(r1 === q.unified5h ? 'unified5h' : 'tokens');
+    const th2 = r2Backend ? backendLim(backendWindows?.weekly, 'unified7d')
+      : r2BackendMonthly ? backendLim(backendWindows?.monthly, 'unified7d')
+        : limFor(r2 === q.unified7d ? 'unified7d' : 'requests');
 
     // A list with no five-hour window to draw (see _listLayout) starts the row
     // at the weekly bar.
@@ -4020,7 +4041,7 @@ export class TUI {
       marked.add(bucket);
       return red(BLOCKED_MARKS[bucket]);
     };
-    const slotLabel = (/** @type {string} */ label) => (label === 'Wk ' ? mark('Wk', label) : label);
+    const slotLabel = (/** @type {string} */ label) => (label === 'Wk ' ? mark('Wk', label) : label === 'Mon' ? mark('Mon', label) : label);
 
     const firstCell = unstretched && weeklyOnly ? blankCell : `${slotLabel(l1)} ${bar(r1, bw1, t1, w1, th1, pctInBar)}`;
     let line = ` ${sel}${cur} ${startSlot}${name} ${type}${status} ${firstCell}`;
@@ -4033,7 +4054,7 @@ export class TUI {
       // A backend's monthly window has no unified slot; it draws its own bar
       // and is budgeted as a family column, like S7/F7.
       if (showFamily && backendWindows?.monthly != null && l2 !== 'Mon') {
-        line += `  Mon ${bar(backendWindows.monthly.utilization, bw, backendWindows.monthly.resetAt, MONTH_MS, null, pctInBar)}`;
+        line += `  ${mark('Mon', 'Mon')} ${bar(backendWindows.monthly.utilization, bw, backendWindows.monthly.resetAt, MONTH_MS, backendLim(backendWindows.monthly, 'unified7d'), pctInBar)}`;
       }
       // Sonnet weekly bar — only shown when the usage probe has populated it. A
       // leading ► (in place of a padding space) marks a Sonnet route on this account.

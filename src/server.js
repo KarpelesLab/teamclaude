@@ -15,7 +15,7 @@ import { betaPrefixesFor, stripBetas } from './beta-sanitize.js';
 import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor, modelFallbackHeader, modelFallbackStatus, fallbackBody, lastResortKeepsOwnModel, mayHoldUnboundThinking, bindingBody, THINKING_BINDING_BETA } from './model-fallback.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
-import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
+import { TopLevelFieldFinder, backendWindowsOver, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
 import { BodyWriter, truncationNote } from './request-log.js';
 import { upstreamFetch, upstreamPoolStatus, resolveHeadersTimeout } from './upstream-fetch.js';
@@ -7210,6 +7210,11 @@ export function rewriteModel(body, modelMap) {
  * @typedef {'five_hour' | 'seven_day'} UsageWindow
  */
 
+// The usage window each backend plan window (model.js, backendWindowsOver) is
+// stated as. The month is left out: no representative claim names one.
+/** @type {Record<string, UsageWindow>} */
+const BACKEND_USAGE_WINDOW = { backendFiveHour: 'five_hour', backendWeekly: 'seven_day' };
+
 /**
  * The resets that are actually holding `account` back, each read off the window
  * that imposes it.
@@ -7275,6 +7280,13 @@ function blockingResets(accountManager, account, model, advisorModel) {
     if (scoped?.utilization != null && scoped.utilization >= weeklyThreshold) add(scoped.resetAt, 'seven_day');
   }
 
+  // A third-party backend's own plan windows hold it the same way. Its 5-hour
+  // and weekly windows are the usage windows the refusal can name; a monthly
+  // one has no claim of its own, so it names none.
+  for (const w of backendWindowsOver(q, key => accountManager.thresholdFor(key, account))) {
+    add(w.resetAt, BACKEND_USAGE_WINDOW[w.bucket] ?? null);
+  }
+
   // `resetsAt` is the tokens/requests clock (it is set from those headers), so
   // it answers for those two gates and only while one of them binds. An API-key
   // account throttled for a minute with most of its tokens left is not held
@@ -7301,6 +7313,11 @@ function blockingResets(accountManager, account, model, advisorModel) {
   if (capped('unified5h', q.unified5h)) add(q.unified5hReset, 'five_hour');
   if (capped('unified7d', q.unified7d)) add(q.unified7dReset, 'seven_day');
   if (bucket !== 'unified7d' && capped(bucket, q[bucket])) add(q[`${bucket}Reset`], 'seven_day');
+  const liftingCap = (/** @type {string} */ key) => {
+    const cap = accountManager.capFor(key, account);
+    return cap != null && cap > 0 ? cap : null;
+  };
+  for (const w of backendWindowsOver(q, liftingCap)) add(w.resetAt, BACKEND_USAGE_WINDOW[w.bucket] ?? null);
 
   return resets;
 }

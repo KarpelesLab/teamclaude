@@ -321,6 +321,51 @@ export function gatingUtilization(quota, bucketKey) {
 export const WEEKLY_BUCKET_KEYS = Object.freeze(
   [...new Set([...Object.values(FAMILY_WEEKLY_BUCKET), 'unified7d'])]);
 
+// A third-party backend's plan windows (backend-quota.js), each with the
+// unified bucket whose threshold and cap it answers to, and the unified reading
+// that replaces it when upstream reports one. The month has no unified
+// counterpart and takes the weekly bucket's settings: both are the long window.
+const BACKEND_WINDOWS = Object.freeze([
+  { window: 'fiveHour', bucket: 'backendFiveHour', gatedAs: 'unified5h', unified: 'unified5h' },
+  { window: 'weekly', bucket: 'backendWeekly', gatedAs: 'unified7d', unified: 'unified7d' },
+  { window: 'monthly', bucket: 'backendMonthly', gatedAs: 'unified7d', unified: null },
+]);
+
+/**
+ * The backend windows in `quota` at or over `ceilingOf(gatedAs)`, as
+ * `{ bucket, utilization, resetAt }`. A null ceiling leaves its window out.
+ * So does a window with no reset clock: nothing would ever say the account
+ * was free again, and a probe that returns no reset is not a reading to park
+ * an account on.
+ * @param {any} quota
+ * @param {(gatedAs: string) => number|null} ceilingOf
+ * @param {number} [now]
+ * @returns {{ bucket: string, utilization: number, resetAt: number }[]}
+ */
+export function backendWindowsOver(quota, ceilingOf, now = Date.now()) {
+  const windows = quota?.backend?.windows;
+  if (!windows) return [];
+  const over = [];
+  for (const { window, bucket, gatedAs, unified } of BACKEND_WINDOWS) {
+    const w = windows[window];
+    if (typeof w?.utilization !== 'number' || !(w.resetAt > now)) continue;
+    if (unified && quota[unified] != null) continue;
+    const ceiling = ceilingOf(gatedAs);
+    if (ceiling != null && w.utilization >= ceiling) over.push({ bucket, utilization: w.utilization, resetAt: w.resetAt });
+  }
+  return over;
+}
+
+/**
+ * The backend window a `backendWindowsOver` bucket name refers to, or null.
+ * @param {any} quota
+ * @param {string} bucket
+ */
+export function backendWindowFor(quota, bucket) {
+  const entry = BACKEND_WINDOWS.find(w => w.bucket === bucket);
+  return entry ? quota?.backend?.windows?.[entry.window] ?? null : null;
+}
+
 // Match a shell-style glob against a model id. Only `*` is special (matches any
 // run of characters, including none); every other character is literal. The
 // comparison is case-insensitive. Used by configurable routes so a pattern like
