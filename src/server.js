@@ -1882,10 +1882,12 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
  * Whether a control-plane POST did NOT come from a cross-origin web page.
  *
  * `Sec-Fetch-Site` stays authoritative where the browser supplies it: only
- * `same-origin` and `none` pass. Some browsers and filtering proxies omit that
- * header on an otherwise same-origin dashboard request, so the Origin-only
- * fallback accepts an exact scheme/host/port match with the request authority
- * when that authority is verified to name this listener. Loopback and the
+ * `same-origin` and `none` pass. A browser sends fetch metadata only to a
+ * potentially trustworthy URL (https, or http on loopback), so a dashboard
+ * opened over plain http at a LAN address never carries it, and a filtering
+ * proxy can strip it anywhere. The Origin-only fallback therefore accepts an
+ * exact scheme/host/port match with the request authority when that authority
+ * is verified to name this listener. Loopback and the
  * configured non-wildcard bind address use isLocalHostHeader; a wildcard bind
  * can still prove a LAN authority from the socket's actual local address.
  *
