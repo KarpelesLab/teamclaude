@@ -12,6 +12,7 @@ import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-cont
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
 import { sanitizeTools, toolPrefixesToStrip, stripToolBetas, stripsAdvisorTool } from './tool-sanitize.js';
 import { betaPrefixesFor, stripBetas } from './beta-sanitize.js';
+import { hasExactRequestOrigin } from './dashboard-same-origin.js';
 import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor, modelFallbackHeader, modelFallbackStatus, fallbackBody, lastResortKeepsOwnModel, mayHoldUnboundThinking, bindingBody, THINKING_BINDING_BETA } from './model-fallback.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
@@ -971,7 +972,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       // this costs legitimate callers nothing. Deliberately not a content-type
       // requirement, which would also close the hole but would break the
       // documented `curl -X POST .../teamclaude/reload` that sends no body.
-      const crossOrigin = !isSameOriginControlRequest(req);
+      const crossOrigin = !isSameOriginControlRequest(req, boundHost());
       if (crossOrigin && req.method === 'POST' && (req.url || '').startsWith('/teamclaude/')) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
@@ -1878,30 +1879,31 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
 }
 
 /**
- * Whether a control-plane POST did NOT come from a web page.
+ * Whether a control-plane POST did NOT come from a cross-origin web page.
  *
- * Both headers are browser-set and unforgeable from page JavaScript:
- *   - `Sec-Fetch-Site` is the explicit answer where it exists (Chrome, Safari,
- *     Firefox). Anything but `same-origin` / `none` is a page reaching across.
- *   - `Origin` is the fallback for browsers that send no Sec-Fetch-Site. Its
- *     mere presence on a POST to a local control endpoint means a page issued
- *     it; matching it against our own host would mean guessing which of
- *     localhost / 127.0.0.1 / [::1] / a LAN address the caller used, so the
- *     Origin-only fallback admits no page at all.
+ * `Sec-Fetch-Site` stays authoritative where the browser supplies it: only
+ * `same-origin` and `none` pass. A browser sends fetch metadata only to a
+ * potentially trustworthy URL (https, or http on loopback), so a dashboard
+ * opened over plain http at a LAN address never carries it, and a filtering
+ * proxy can strip it anywhere. The Origin-only fallback therefore accepts an
+ * exact scheme/host/port match with the request authority when that authority
+ * is verified to name this listener. Loopback and the
+ * configured non-wildcard bind address use isLocalHostHeader; a wildcard bind
+ * can still prove a LAN authority from the socket's actual local address.
  *
- * The dashboard's switch button is a browser-issued same-origin call and is
- * admitted by the Sec-Fetch-Site branch alone. A browser that sends Origin
- * without Sec-Fetch-Site (or a proxy that strips it) lands in the fallback
- * and is refused — deliberately: widening the fallback to guess our own host
- * is the trade this comment declines.
+ * Origin matching Host alone is deliberately insufficient: a DNS-rebound page
+ * owns both names. A scheme, host, port, or locality mismatch — and every
+ * malformed or opaque Origin — is refused. Forwarded headers are not trusted.
+ * TLS terminated by a reverse proxy still needs fetch metadata because
+ * X-Forwarded-Proto is deliberately not trusted here.
  *
- * Non-browser callers (curl, the CLI, `teamclaude attach`) send neither and are
- * unaffected.
+ * Non-browser callers (curl, the CLI, `teamclaude attach`) send neither header
+ * and remain accepted.
  */
-export function isSameOriginControlRequest(req) {
+export function isSameOriginControlRequest(req, boundHost = null) {
   const site = req.headers['sec-fetch-site'];
   if (site) return site === 'same-origin' || site === 'none';
-  return !req.headers.origin;
+  return !req.headers.origin || hasExactRequestOrigin(req, authority => isLocalHostHeader(authority, boundHost));
 }
 
 // Names a browser can reach this machine by. `::ffff:127.0.0.1` is how a
