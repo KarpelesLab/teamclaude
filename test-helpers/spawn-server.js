@@ -232,9 +232,9 @@ function spawnChild(configPath, extraEnv, args, port) {
   let output = '';
   let stdout = '';
   // The headless banner's Bind line, printed once listen() has succeeded. Only
-  // a whole stdout line that starts with it counts: an account name can carry
-  // the same text into a warning printed before the bind.
-  const listening = new RegExp(`^  Bind: +\\S+:${port}(?: |$)`, 'm');
+  // a whole stdout line that starts with it (after its timestamp) counts: an
+  // account name can carry the same text into a warning printed before the bind.
+  const listening = new RegExp(`^\\S+   Bind: +\\S+:${port}(?: |$)`, 'm');
   /** @type {(bound: boolean) => void} */
   let markBound = () => {};
   const bound = new Promise(resolve => { markBound = resolve; });

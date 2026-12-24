@@ -29,6 +29,7 @@ import { createDrainState, DRAIN_RETRY_AFTER_SECONDS, DRAIN_ERROR_TYPE } from '.
 import { resolveCompactBeforeSwitch, decideCompactBeforeSwitch, promptTooLongBody } from './compact-before-switch.js';
 import { isRoutingFailure, describeRouting } from './account-routing.js';
 import { safeLine } from './safe-text.js';
+import { stampLines } from './log-timestamps.js';
 import { oauthAccount as holdsResets } from './reset-actions.js';
 import { upstreamErrorType } from './error-type.js';
 import { forwardRefusal, guardedLookup, FORBIDDEN_FORWARD } from './forward-target.js';
@@ -3040,7 +3041,7 @@ function reportFailure(...args) {
     console.error(...args);
   } catch {
     try {
-      writeSync(2, `${args.map(a => a?.stack || String(a)).join(' ')}\n`);
+      writeSync(2, `${stampLines(args.map(a => a?.stack || String(a)).join(' '))}\n`);
     } catch { /* nothing left to report with */ }
   }
 }

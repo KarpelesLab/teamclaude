@@ -55,6 +55,7 @@ import { formatWarmupScheduleConfirmation, resolveWarmupConfig } from './warmup-
 import { TUI, ACCOUNT_SORTS } from './tui.js';
 import { SessionTitles } from './session-titles.js';
 import { captureEarlyConsole } from './early-log.js';
+import { stampConsole, stampedWriter } from './log-timestamps.js';
 import { RemoteControl, createAttachSession } from './tui-remote.js';
 import { SxManager } from './sx.js';
 import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installInfo, updateAvailableFromCache, updateCommandFor, manualUpdateCommand, isReleaseVersion, pnpmReleaseAge } from './updater.js';
@@ -404,7 +405,14 @@ async function serverCommand() {
   // takes every routed session with it. Without this, a proxy that vanished
   // overnight leaves nothing behind to explain why.
   const crashLog = getCrashLogPath();
-  installCrashHandlers(crashLog);
+  // The same test `useTUI` applies below, taken here because the first lines are
+  // printed long before that one is reached.
+  const tuiExpected = !(args.includes('--headless') || args.includes('--no-tui'))
+    && process.stdout.isTTY && process.stdin.isTTY;
+  // Without a TUI the output is a plain log, so what the server writes is stamped.
+  const stderr = tuiExpected ? process.stderr : stampedWriter(process.stderr);
+  installCrashHandlers(crashLog, { log: stderr });
+  if (!tuiExpected) stampConsole();
   // Same motive as the crash log: when the process is wedged, the status
   // endpoint cannot say so. The monitor leaves the evidence (one bounded warning
   // per stall in the service log, lag figures under `server.eventLoop`).
@@ -412,10 +420,6 @@ async function serverCommand() {
 
   // With a TUI coming, hold what startup prints until the TUI owns the console,
   // then replay it into the activity pane (and its log file) — see early-log.js.
-  // The same test `useTUI` applies below, taken here because the first lines are
-  // printed long before that one is reached.
-  const tuiExpected = !(args.includes('--headless') || args.includes('--no-tui'))
-    && process.stdout.isTTY && process.stdin.isTTY;
   const earlyConsole = tuiExpected ? captureEarlyConsole() : null;
 
   // Token writes below pair rows by entry id against a re-read of the file, so
@@ -993,7 +997,7 @@ async function serverCommand() {
   if (!tui && activityLogPath) {
     // 0600, matching the request log and the config (see tui.js for why).
     const aStream = createWriteStream(activityLogPath, { flags: 'a', mode: 0o600 });
-    aStream.on('error', err => process.stderr.write(`[TeamClaude] activity log error: ${err.message}\n`));
+    aStream.on('error', err => stderr.write(`[TeamClaude] activity log error: ${err.message}\n`));
     const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
     const writeActivity = msg => {
       // Strip [TeamClaude] prefix to match TUI behaviour. Sanitized because a
@@ -1319,7 +1323,22 @@ async function serverCommand() {
   // Not awaited, and nothing inside it is synchronous: the npm probe and the
   // install are child processes the loop runs beside (#353), so this never
   // holds up a request.
-  if (!tui) autoUpdate({ config }).catch(() => {});
+  // pnpm's output passes through this process and is stamped on the way. npm
+  // writes to the log itself: piping it too would break an install that outlives
+  // the server.
+  if (!tui) {
+    autoUpdate({
+      config,
+      install: async (/** @type {string} */ version, /** @type {Parameters<typeof runUpdate>[1]} */ opts) => {
+        const out = stampedWriter(process.stdout);
+        const err = stampedWriter(process.stderr);
+        const ok = await runUpdate(version, { ...opts, out, err });
+        out.end();
+        err.end();
+        return ok;
+      },
+    }).catch(() => {});
+  }
 
   // One idempotent shutdown funnel for BOTH modes and BOTH triggers: POSIX
   // signals (SIGINT/SIGTERM/SIGHUP) and the TUI's ctrl-c / q keypress (which in
