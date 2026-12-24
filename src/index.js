@@ -47,7 +47,7 @@ import { Prober, probeApplicable } from './prober.js';
 import { CreditMonitor } from './api-credit.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { redeemPolicyWarnings } from './codex-reset-policy.js';
-import { ClaudeResetRedeemer, expiringWindowWarning } from './claude-resets.js';
+import { ClaudeResetRedeemer, expiringTimingWarning, expiringWindowWarning } from './claude-resets.js';
 import { createResetActions } from './reset-actions.js';
 import { createDashboardLogin, WrongAccountError } from './dashboard-login.js';
 import { Warmer, warmApplicable } from './warmer.js';
@@ -813,8 +813,12 @@ async function serverCommand() {
     for (const line of redeemPolicyWarnings(config)) console.error(line);
     // Read by the Claude redeemer's timed pass off this object per tick.
     config.autoRedeemExpiringMinutes = diskConfig.autoRedeemExpiringMinutes;
+    config.autoRedeemExpiringAnyUsage = diskConfig.autoRedeemExpiringAnyUsage === true;
+    config.autoRedeemExpiringTiming = diskConfig.autoRedeemExpiringTiming;
     const expiringOff = expiringWindowWarning(config);
     if (expiringOff) console.error(expiringOff);
+    const expiringTiming = expiringTimingWarning(config);
+    if (expiringTiming) console.error(expiringTiming);
     // Read by the prober off this object per cycle, like the switch above.
     config.probeDisabledAccounts = diskConfig.probeDisabledAccounts === true;
     config.blockedModels = Array.isArray(diskConfig.blockedModels) ? diskConfig.blockedModels : [];
@@ -909,6 +913,8 @@ async function serverCommand() {
   const claudeRedeemer = new ClaudeResetRedeemer(accountManager, { config, log: redeemerLog });
   const expiringWarning = expiringWindowWarning(config);
   if (expiringWarning) console.error(expiringWarning);
+  const timingWarning = expiringTimingWarning(config);
+  if (timingWarning) console.error(timingWarning);
   const resetActions = createResetActions({ accountManager, claudeRedeemer, codexRedeemer: redeemer });
 
   let tui = null;

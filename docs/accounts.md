@@ -974,19 +974,44 @@ spends the reset there.
 - It starts from the readings the proxy already holds: the expiry the last
   usage read reported for the account's resets, and a quota reading at its
   switch threshold or a stored upstream rejection. An account with nothing
-  about to expire, or with room left, costs no upstream call. With the
-  [quota probe](quota.md#quota-probe) off those readings are only as recent as
-  the account's last traffic.
+  about to expire costs no upstream call, nor does one with room left unless
+  the option below is on. With the [quota probe](quota.md#quota-probe) off
+  those readings are only as recent as the account's last traffic.
 - An account that passes is read afresh, and judged on that reading. A reset
   is spent only if it expires inside the window and clears every limit the
   account is at: the ones upstream reports, and the ones behind a weekly
   reading the proxy parks it on. Here a 5-hour wall counts too, since the
   reset is lost otherwise. A later-dated reset is never spent by this pass,
   even where it is the cheaper kind.
-- **It cannot save a reset on an account that is not limited.** Upstream
-  spends a reset only where a limit is reached (or, for a grant that allows
-  it, where the proxy holds the account at its weekly threshold), so a reset
-  on an account with room left when it expires is lost whatever the setting.
+- **A reset on an account that is not limited is left to expire**, unless
+  [`autoRedeemExpiringAnyUsage`](configuration.md) is on as well. The pass then
+  also tries it on an account with room left, provided the account has used
+  something the reset gives back: whatever that is, it is more than an expired
+  reset gives. Upstream decides. A grant that says it needs a limit reached is
+  not tried without one. A claim answered `not_limited` spends nothing, and
+  since that is upstream's rule and not the one account's state, no other
+  account with room left is tried until that reset has expired; accounts at a
+  limit still are. The reset is spent as soon as the window opens, so use a
+  short window to have more of the week behind it, or the timing below.
+- **When inside the window it is spent** is
+  [`autoRedeemExpiringTiming`](configuration.md). By default that is as soon as
+  the window opens. A reset gives back what the week has used and does not move
+  the weekly timer, so that can be too early, and `"best"` waits instead, for
+  the first of these:
+  - the account is at the limit of the week the reset gives back;
+  - what it has used of that week is as much as it could still use before the
+    week rolls over, going by the faster of its average pace this week and the
+    pace of its latest readings;
+  - 30 minutes are left before the expiry.
+
+  Where the week rolls over before the reset expires, the rollover is free and
+  the reset can give back the next week instead. It is kept for that, on an
+  account at its limit too, when the time after the rollover is worth at least
+  as much as the time before it. An account whose reset is being kept costs no
+  upstream call. `"best"` has nothing to choose from in a short window: give it
+  a day or two (`autoRedeemExpiringMinutes: 2880`). It applies with and without
+  `autoRedeemExpiringAnyUsage`, and never to a reset spent because no account
+  can serve a request.
 - It does not wait out the one-hour hold a spent reset sets, since each of
   these resets is lost on its own account; several accounts whose resets
   expire together are all spent, a few per minute. Choose a window of an hour
