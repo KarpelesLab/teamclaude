@@ -988,9 +988,11 @@ spends the reset there.
   also tries it on an account with room left, provided the account has used
   something the reset gives back: whatever that is, it is more than an expired
   reset gives. Upstream decides. A grant that says it needs a limit reached is
-  not tried without one, and a claim answered `not_limited` spends nothing; the
-  pass asks again after a third of the time left. The reset is spent as soon as
-  the window opens, so use a short window to have more of the week behind it.
+  not tried without one. A claim answered `not_limited` spends nothing, and
+  since that is upstream's rule and not the one account's state, no other
+  account with room left is tried until that reset has expired; accounts at a
+  limit still are. The reset is spent as soon as the window opens, so use a
+  short window to have more of the week behind it.
 - It does not wait out the one-hour hold a spent reset sets, since each of
   these resets is lost on its own account; several accounts whose resets
   expire together are all spent, a few per minute. Choose a window of an hour
