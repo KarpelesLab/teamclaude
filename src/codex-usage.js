@@ -129,6 +129,7 @@ export function normalizeCodexUsagePayload(data) {
   const modelBuckets = [];
   /** @type {{utilization: number, resetAt: number|null, seconds: number}|null} */
   let extraFiveHour = null;
+  let extraFiveHourSeconds = 0;
   for (const { slug, name, rateLimit: extra } of additionalLimits(data?.additional_rate_limits)) {
     const reading = classify(extra);
     // Taken before the weekly guard below, so an extra limit stating a 5-hour
@@ -137,6 +138,9 @@ export function normalizeCodexUsagePayload(data) {
     if (reading.fiveHour && (!extraFiveHour || reading.fiveHour.utilization > extraFiveHour.utilization)) {
       extraFiveHour = reading.fiveHour;
     }
+    // A less spent limit with a longer window may still gate after the
+    // tightest one's window ends, so the reading is held for the longest.
+    if (reading.fiveHour && reading.fiveHour.utilization > 0) extraFiveHourSeconds = Math.max(extraFiveHourSeconds, reading.fiveHour.seconds);
     if (reading.sevenDay) {
       modelBuckets.push({
         slug,
@@ -156,8 +160,8 @@ export function normalizeCodexUsagePayload(data) {
   const fiveHour = shared.fiveHour || extraFiveHour;
 
   return {
-    fiveHour: fiveHour && { utilization: fiveHour.utilization, resetAt: fiveHour.resetAt },
-    sevenDay: shared.sevenDay && { utilization: shared.sevenDay.utilization, resetAt: shared.sevenDay.resetAt },
+    fiveHour: fiveHour && { utilization: fiveHour.utilization, resetAt: fiveHour.resetAt, windowMs: (shared.fiveHour ? fiveHour.seconds : Math.max(fiveHour.seconds, extraFiveHourSeconds)) * 1000 },
+    sevenDay: shared.sevenDay && { utilization: shared.sevenDay.utilization, resetAt: shared.sevenDay.resetAt, windowMs: shared.sevenDay.seconds * 1000 },
     modelBuckets,
     planType: data?.plan_type || null,
     resetCredits: resetCredits(data?.rate_limit_reset_credits),
@@ -173,9 +177,10 @@ export function normalizeCodexUsagePayload(data) {
  * Fetch Codex quota without sending an inference request.
  *
  * @param {Record<string, any>|null|undefined} account
- * @param {{ fetchImpl?: Function, timeoutMs?: number, url?: string }} [opts]
+ * @param {{ fetchImpl?: Function, timeoutMs?: number, url?: string, onAdmitted?: () => void }} [opts]
+ *   `onAdmitted`: called just before a read that can queue is sent
  */
-export async function fetchCodexUsage(account, { fetchImpl = proxyFetch, timeoutMs = 10_000, url = CODEX_USAGE_URL } = {}) {
+export async function fetchCodexUsage(account, { fetchImpl = proxyFetch, timeoutMs = 10_000, url = CODEX_USAGE_URL, onAdmitted = undefined } = {}) {
   if (!account?.credential || !account?.accountId) return { error: 'missing Codex account identity' };
   try {
     const res = await fetchImpl(url, {
@@ -185,6 +190,7 @@ export async function fetchCodexUsage(account, { fetchImpl = proxyFetch, timeout
         Accept: 'application/json',
       },
       signal: AbortSignal.timeout(timeoutMs),
+      onAdmitted,
       // The account's own egress proxy, when it has one (account-routing.js);
       // null on every other account, where this key is inert.
       routing: account.routing ?? null,

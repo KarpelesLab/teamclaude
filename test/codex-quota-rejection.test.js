@@ -237,6 +237,52 @@ test('a lone spent Codex subscription is not asked a second time', async () => {
   }
 });
 
+// Such an answer is about the usage the redemption cleared.
+test('an answer to a request sent before a redemption neither sets nor clears an account hold', async t => {
+  const log = t.mock.method(console, 'log', () => {});
+  /** @param {number} status  the late answer @param {Record<string, string>} headers @param {number} [holdS]  a hold set after the redemption */
+  const answeredLate = async (status, headers, holdS) => {
+    /** @type {(v?: unknown) => void} */
+    let sent = () => {}, answer = () => {};
+    const isSent = new Promise(resolve => { sent = resolve; });
+    const isAnswered = new Promise(resolve => { answer = resolve; });
+    const upstream = http.createServer(async (req, res) => {
+      const late = req.headers.authorization === 'Bearer t-codex-1';
+      if (late) { sent(); await isAnswered; }
+      res.writeHead(late ? status : 200, late ? headers : { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    const upstreamPort = await listen(upstream);
+    const am = new AccountManager([codexAccount('codex-1', upstreamPort), codexAccount('codex-2', upstreamPort)], 0.98);
+    const proxy = createProxyServer(am, { proxy: { apiKey: 'k' } });
+    const proxyPort = await listen(proxy);
+    try {
+      const response = codexRequest(proxyPort);
+      await isSent;
+      am.clearRateLimited(0);
+      am.forgetCodexResets(0);
+      if (holdS) am.markRateLimited(0, holdS);
+      const held = am.accounts[0].rateLimitedUntil;
+      answer();
+      const res = await response;
+      await res.text();
+      return { client: res.status, holdUnchanged: am.accounts[0].rateLimitedUntil === held, status: am.accounts[0].status };
+    } finally {
+      proxy.close();
+      upstream.close();
+    }
+  };
+  assert.deepEqual({
+    refused: await answeredLate(429, spentWeekly),
+    logged: log.mock.calls.map(c => String(c.arguments[0])).filter(l => l.includes('Quota rejection')).map(l => l.split(' — ')[1]),
+    served: await answeredLate(200, { 'content-type': 'application/json' }, 3600),
+  }, {
+    refused: { client: 200, holdUnchanged: true, status: 'active' },
+    logged: ['switching account'],
+    served: { client: 200, holdUnchanged: true, status: 'throttled' },
+  });
+});
+
 test('a spent session window is a rejection even though it is model-scoped', async () => {
   let upstreamHits = 0;
   const upstream = http.createServer((_req, res) => {

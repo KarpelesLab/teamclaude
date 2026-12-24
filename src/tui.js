@@ -2028,6 +2028,11 @@ export class TUI {
     }
   }
 
+  /** An account's quota with each window's reset as its end. @param {any} a */
+  _quotaOf(a) {
+    return this.am.quotaView?.(a) ?? a.quota ?? {};
+  }
+
   // ── account operations ─────────────────────────────
 
   // On-demand fleet-wide quota refresh (the `p` key): probe every OAuth
@@ -3763,8 +3768,8 @@ export class TUI {
         if (px !== py) return px - py;
         if (sx !== sy) return sx - sy;
         if (resetOf) {
-          const tx = resetRank(resetOf(this.am.accounts[x].quota || {}), now);
-          const ty = resetRank(resetOf(this.am.accounts[y].quota || {}), now);
+          const tx = resetRank(resetOf(this._quotaOf(this.am.accounts[x])), now);
+          const ty = resetRank(resetOf(this._quotaOf(this.am.accounts[y])), now);
           if (tx !== ty) return tx < ty ? -1 : 1; // Infinity - Infinity is NaN, so compare
         }
         const rx = listRank(this.am.accounts[x]);
@@ -3840,7 +3845,7 @@ export class TUI {
     // will land — and the row start keeps a dim `>` so the row stays easy to
     // find. The move only happens when the row draws that bar; a row without
     // it keeps the cursor at the start, since there is nothing to point at.
-    const q = a.quota;
+    const q = this._quotaOf(a);
     const selFamily = isSel && this.selAction === 'switch' && this.selRoute ? routeFamily(this.selRoute) : null;
     const barShown = fam => showBoth && showFamily && q[fam === 'fable' ? 'unified7dFable' : 'unified7dSonnet'] != null;
     const cursorAt = selFamily && barShown(selFamily) ? selFamily : null;

@@ -46,7 +46,7 @@ test('an unparseable 5h reset is ignored, so the bucket still clears on the rese
   assert.equal(am.accounts[0].quota.unified5hReset, past * 1000, 'the valid reset survives');
   assert.equal(am._isNearQuota(am.accounts[0]), true, 'still spent before the reset');
 
-  am.accounts[0].quota.unified5hReset = Date.now() - 1; // the window rolls over
+  Object.assign(am.accounts[0].quota, { unified5hReset: Date.now() - 1, resetMarks: null }); // the window rolls over
   assert.equal(am._isNearQuota(am.accounts[0]), false, 'and the bucket clears');
   assert.equal(am.accounts[0].quota.unified5h, null);
 });

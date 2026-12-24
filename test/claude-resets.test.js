@@ -160,6 +160,27 @@ test('armed: one reset is spent on the account that would otherwise wait longest
   assert.ok(blockedUntil(am.accounts[0]) > 0);
 });
 
+// A spent weekly reading with no reset waits for its window end, a week after
+// it was seen: that account waits longest, not least.
+test('armed: the walk ranks a spent resetless weekly reading by its window end', async () => {
+  const { am, redeemer, calls } = harness({ accounts: [oauth('resetless'), oauth('late'), oauth('mid')] });
+  Object.assign(am.accounts[0].quota, { unified7d: 1, unified7dSeenAt: Date.now() });
+  const r = await redeemer.maybeRedeemForPool(am.accounts);
+  assert.equal(r.redeemed, true);
+  assert.deepEqual(calls.claim, ['resetless']);
+});
+
+// A family reading under no cap is let go half an hour after it was seen, so
+// the order the accounts were read in must not decide.
+test('armed: the walk ranks a spent family reading by its reset, not by when it was seen', async () => {
+  const { am, redeemer, calls } = harness({ accounts: [oauth('threeDays'), oauth('oneHour')] });
+  [[3 * DAY, 60_000], [H, 0]].forEach(([resetIn, ago], i) => {
+    Object.assign(am.accounts[i].quota, { unified7dFableReset: Date.now() + resetIn, unified7dFableSeenAt: Date.now() - ago });
+  });
+  await redeemer.maybeRedeemForPool(am.accounts, { model: 'claude-fable-5' });
+  assert.deepEqual(calls.claim, ['threeDays']);
+});
+
 // A long-lived token carries `user:inference` alone: the status read and the
 // claim would both draw a scope denial, and a refused claim is treated as one
 // that may have landed, which holds the resets of the whole fleet.

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
-import { candidateAccounts, computeRetryAfter } from '../src/server.js';
+import { normalizeUsagePayload } from '../src/oauth.js';
+import { candidateAccounts, computeRetryAfter, retryWait } from '../src/server.js';
 
 // Every account had spent its weekly window, three days from resetting, and the
 // proxy answered `retry-after: 60`. Claude Code honours that to the letter: it
@@ -121,6 +122,26 @@ test('a learned scoped weekly bucket is a blocking window like any other', () =>
     scopedWeekly: { opus: { utilization: 1, resetAt: Date.now() + 12 * HOUR } },
   });
   near(computeRetryAfter(am, am.accounts, 'claude-opus-5'), 12 * HOUR, 'the scoped bucket was not consulted');
+});
+
+test('a scoped weekly bucket at the usage cap is waited out, below the switch threshold too', t => {
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  /** @type {Record<string, any>} */
+  const got = {};
+  for (const [name, pct] of Object.entries({ 'at the cap': 95, 'under it': 85 })) {
+    const am = new AccountManager([oauth('a', { maxUsage: 0.9 })], 0.98);
+    am.applyUsageData(0, normalizeUsagePayload({
+      five_hour: { utilization: 95, resets_at: null },
+      seven_day: { utilization: 20, resets_at: null },
+      limits: [{ kind: 'weekly_scoped', group: 'weekly', percent: pct, resets_at: new Date(now + 5 * DAY).toISOString(), scope: { model: { display_name: 'Opus' } } }],
+    }));
+    got[name] = retryWait(am, am.accounts, 'claude-opus-5');
+  }
+  assert.deepEqual(got, {
+    'at the cap': { seconds: 5 * 24 * 3600, resetAt: now + 5 * DAY, window: 'seven_day' },
+    'under it': { seconds: 5 * 3600, resetAt: now + 5 * HOUR, window: 'five_hour' },
+  });
 });
 
 test('a tokens window answers only while it is the thing running out', () => {
@@ -336,3 +357,42 @@ for (const { what, model = null, key = false, blocks, spare, until } of BUCKETS)
       `${what} named a reset while it had headroom — an optimistic wait is the 60s loop again`);
   });
 }
+
+test('a stored refusal is waited out to its own end, or until it goes stale', t => {
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const X = 'anthropic-ratelimit-unified-';
+  /** @type {Record<string, any>} */
+  const got = {};
+  for (const [name, end] of /** @type {[string, number][]} */ ([['ends first', now + 15 * MINUTE], ['stale first', now + 3 * DAY]])) {
+    const am = new AccountManager([oauth('a')], 0.98, { statusStaleMs: 30 * MINUTE });
+    quota(am, 'a', { unified5h: 1, unified5hReset: now + 5 * MINUTE, unified5hSeenAt: now });
+    am.updateQuota(0, {
+      [`${X}status`]: 'rejected', [`${X}7d-status`]: 'rejected',
+      [`${X}7d-utilization`]: '0.5', [`${X}7d-reset`]: String(end / 1000),
+    }, null, 429);
+    got[name] = retryWait(am, am.accounts);
+  }
+  assert.deepEqual(got, {
+    'ends first': { seconds: 15 * 60, resetAt: now + 15 * MINUTE, window: 'seven_day' },
+    'stale first': { seconds: 30 * 60, resetAt: now + 30 * MINUTE, window: null },
+  });
+});
+
+test('a refusal naming no window is waited out only where every window outlasts it', t => {
+  const now = 1_800_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const X = 'anthropic-ratelimit-unified-', reset = String((now + 3 * HOUR) / 1000);
+  /** @type {Record<string, any>} */
+  const got = {};
+  for (const [name, week] of Object.entries({ 'both outlast it': { [`${X}7d-reset`]: reset }, 'the week states no reset': {} })) {
+    const am = new AccountManager([oauth('a')], 0.98, { statusStaleMs: 30 * MINUTE });
+    am.updateQuota(0, { [`${X}5h-utilization`]: '0.2', [`${X}5h-reset`]: reset, [`${X}7d-utilization`]: '0.2', ...week }, null, 200);
+    am.updateQuota(0, { [`${X}status`]: 'rejected' }, null, 429);
+    got[name] = retryWait(am, am.accounts);
+  }
+  assert.deepEqual(got, {
+    'both outlast it': { seconds: 30 * 60, resetAt: now + 30 * MINUTE, window: null },
+    'the week states no reset': { seconds: 60, resetAt: null, window: null },
+  });
+});
