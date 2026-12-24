@@ -531,6 +531,11 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
     const intercept = () => getServer(pin || '', auth.client).then((srv) => {
       reply200Raw(clientSocket);
       if (head && head.length) clientSocket.unshift(head);
+      // An http.Server accepts its sockets half-open; the server taking this one
+      // over never ends its side. Left so, a client that exits while an h2
+      // response waits on it goes unnoticed: no 'close' reaches the response,
+      // and the upstream socket stays open with its unread data in the kernel.
+      clientSocket.allowHalfOpen = false;
       srv.emit('connection', clientSocket);
     }).catch((err) => { log(`[TeamClaude] MITM ${host}: ${err.message}`); reply502Raw(clientSocket); clientSocket.destroy(); });
 
