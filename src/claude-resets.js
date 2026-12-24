@@ -4,7 +4,8 @@
 // the Codex reset credits. With `autoRedeemExpiringMinutes` set as well, a
 // timed pass spends a reset that is about to expire on an account it returns
 // to service (redeemExpiring), and with `autoRedeemExpiringAnyUsage` on one
-// with room left too.
+// with room left too. `autoRedeemExpiringTiming: "best"` has that pass keep a
+// reset inside the window while it is worth more later (resetWorthKeeping).
 //
 // The Codex counterpart is codex-reset-credits.js. Anthropic's version differs
 // in ways that matter for a call that cannot be undone:
@@ -64,6 +65,10 @@ export const CLAUDE_REDEEM_BUDGET_MS = 15_000;
 // Between two reads of one account by the pass over expiring resets, unless a
 // third of the window is shorter.
 const EXPIRING_RETRY_MS = 10 * 60 * 1000;
+// With `autoRedeemExpiringTiming: "best"`, how long before its expiry a reset
+// is spent at the latest: enough for a second and a third try.
+const EXPIRING_LAST_CALL_MS = 30 * 60 * 1000;
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * `autoRedeemExpiringMinutes` as a window in ms: how long before a banked
@@ -97,6 +102,61 @@ export function expiringWindowWarning(config) {
  * @param {Record<string, any>|null|undefined} config
  */
 const expiringAnyUsage = config => config?.autoRedeemExpiringAnyUsage === true;
+
+/**
+ * `autoRedeemExpiringTiming`: whether the timed pass waits for the best moment
+ * inside the window ("best") or spends as soon as it opens ("window", the
+ * default, and what any other value reads as).
+ *
+ * @param {Record<string, any>|null|undefined} config
+ */
+const expiringTimingBest = config => config?.autoRedeemExpiringTiming === 'best';
+
+/**
+ * The log line for an `autoRedeemExpiringTiming` that names no timing, or null.
+ *
+ * @param {Record<string, any>|null|undefined} config
+ */
+export function expiringTimingWarning(config) {
+  const raw = config?.autoRedeemExpiringTiming;
+  if (raw == null || raw === 'window' || raw === 'best') return null;
+  return `[TeamClaude] autoRedeemExpiringTiming is ${safeLine(JSON.stringify(raw) ?? String(raw), 40)}, which is neither "window" nor "best", so an expiring Claude reset is redeemed as soon as its window opens`;
+}
+
+/**
+ * Whether an expiring reset is worth more later than now (the "best" timing).
+ *
+ * A reset gives back what the week has used and leaves the weekly timer where
+ * it is, so spent now it is worth the smaller of two amounts: what has been
+ * used, and what the account can still use before its week rolls over. The
+ * first grows and the second shrinks, so the best moment is where they meet,
+ * or where the account is full and could use nothing more without it.
+ *
+ * A week that rolls over before the reset expires changes that: the rollover
+ * is free, and the reset can then give the next week back instead. It is kept
+ * for that where the time between the two is worth at least as much.
+ *
+ * What the account can use in a given time goes by its pace: the faster of its
+ * average over this week and the rate learned from its latest readings.
+ *
+ * @param {{ used: number|null|undefined, resetAt: number|null|undefined, ratePerMs?: number|null, endsAt: number, full: boolean, now: number }} input
+ *   `used` and `resetAt` are the reading of the week the reset gives back,
+ *   `full` whether the account is held out at that limit
+ */
+export function resetWorthKeeping({ used, resetAt, ratePerMs = null, endsAt, full, now }) {
+  const lastCall = endsAt - EXPIRING_LAST_CALL_MS;
+  if (now >= lastCall) return false;
+  // With no dated reading, or no pace to go by, there is nothing to weigh:
+  // spend on an account that is out, and otherwise wait for the last call.
+  if (typeof used !== 'number' || typeof resetAt !== 'number' || resetAt <= now) return !full;
+  const left = resetAt - now;
+  const elapsed = WEEK_MS - left;
+  const pace = Math.max(ratePerMs ?? 0, elapsed > 0 ? used / elapsed : 0);
+  if (!(pace > 0)) return !full;
+  const usable = (/** @type {number} */ ms) => Math.min(1, pace * ms);
+  if (resetAt < lastCall && usable(lastCall - resetAt) >= Math.min(used, usable(left))) return true;
+  return !full && used < usable(left);
+}
 const BUDGET_LAPSED = Symbol('redeem budget lapsed');
 
 // The upstream limit behind each quota reading, in the names a grant's `clears`
@@ -763,6 +823,10 @@ export class ClaudeResetRedeemer {
    * there: a claim it answers `not_limited` spends nothing, and ends those
    * attempts for the whole pool until that reset has expired.
    *
+   * With `autoRedeemExpiringTiming: "best"` a reset inside the window is kept
+   * while it is worth more later, judged first on the held readings, so an
+   * account whose reset is being kept costs no upstream call either.
+   *
    * @returns {Promise<ClaudeRedeemResult[]>} one per account that was read
    */
   async redeemExpiring() {
@@ -811,9 +875,35 @@ export class ClaudeResetRedeemer {
     if (!held || !(held.available > 0)) return false;
     const soon = (/** @type {unknown} */ at) => typeof at === 'number' && at > now && at - now <= windowMs;
     if (!soon(held.expiresAt) && !soon(held.fableExpiresAt)) return false;
-    if (q.unifiedStatus === 'rejected') return true;
-    if (this._anyUsage(now) && this._usedLimits(account).length) return true;
-    return Object.keys(LIMIT_FOR_BUCKET).some(bucket => typeof q[bucket] === 'number' && q[bucket] >= (this.am.thresholdFor?.(bucket, account) ?? 1));
+    const rejected = q.unifiedStatus === 'rejected';
+    const over = (/** @type {string} */ bucket) => typeof q[bucket] === 'number' && q[bucket] >= (this.am.thresholdFor?.(bucket, account) ?? 1);
+    if (!rejected && !(this._anyUsage(now) && this._usedLimits(account).length) && !Object.keys(LIMIT_FOR_BUCKET).some(over)) return false;
+    // A 5-hour wall is left to the fresh read: only that tells a reset for the
+    // session, which is spent there, from one that also gives back the week.
+    if (over('unified5h')) return true;
+    const keep = (/** @type {number} */ endsAt, /** @type {string} */ bucket) => this._keepForLater(account, bucket, endsAt, rejected || over(bucket), now);
+    return (soon(held.expiresAt) && !keep(held.expiresAt, 'unified7d'))
+      || (soon(held.fableExpiresAt) && !keep(held.fableExpiresAt, 'unified7dFable'));
+  }
+
+  /**
+   * Whether the "best" timing keeps a reset that gives back `bucket` for later.
+   *
+   * @param {Record<string, any>} account
+   * @param {string|null} bucket  the weekly reading, or null for a reset that gives back no week
+   * @param {number} endsAt
+   * @param {boolean} full
+   * @param {number} now
+   */
+  _keepForLater(account, bucket, endsAt, full, now) {
+    if (!expiringTimingBest(this.config)) return false;
+    const week = bucket ? this.am.forecastStatus?.(account, now)?.[bucket] : null;
+    return resetWorthKeeping({
+      used: bucket ? account.quota?.[bucket] : null,
+      resetAt: week?.resetAt,
+      ratePerMs: week?.ratePerHour == null ? null : week.ratePerHour / 3_600_000,
+      endsAt, full, now,
+    });
   }
 
   /**
@@ -846,6 +936,8 @@ export class ClaudeResetRedeemer {
    *
    * With `autoRedeemExpiringAnyUsage` on, a reset that gives back any usage
    * will do where none clears a limit, or where there is no limit to clear.
+   * With `autoRedeemExpiringTiming: "best"` neither is spent while it is worth
+   * more later.
    *
    * @param {Record<string, any>} account
    * @param {number} deadline
@@ -878,6 +970,17 @@ export class ClaudeResetRedeemer {
     // Short of any upstream limit, a grant that says it needs one reached
     // would answer `not_limited`.
     const grants = atLimit ? expiring : expiring.filter((/** @type {ResetGrant} */ g) => g.useRequiresLimit !== true);
+    // The week a grant gives back is what its timing goes by. An account out on
+    // another limit (Fable's week, or the 5 hours) still has room in that one.
+    const keep = (/** @type {ResetGrant} */ g) => {
+      const bucket = ['unified7d', 'unified7dFable'].find(b => g.clears.includes(LIMIT_FOR_BUCKET[b])) ?? null;
+      return this._keepForLater(account, bucket, g.endsAt ?? now, exhausted.includes(LIMIT_FOR_BUCKET[bucket ?? 'unified5h']), now);
+    };
+    const kept = (/** @type {ResetGrant} */ g) => {
+      const state = this._stateFor(account);
+      state.expiringUntil = Math.min(state.expiringUntil, (g.endsAt ?? now) - EXPIRING_LAST_CALL_MS);
+      return pass(`it is worth more later, and does not expire for ${Math.round(((g.endsAt ?? now) - now) / 60_000)} min`);
+    };
     let grant = exhausted.length ? chooseAutoGrant({ ...status, grants, exhausted }, now) : null;
     // Whether the claim rests on usage alone, with no limit that it clears.
     const onUsage = !grant && anyUsage;
@@ -885,10 +988,14 @@ export class ClaudeResetRedeemer {
       const used = this._usedLimits(account);
       if (!used.length) return pass('nothing used that a reset would give back');
       if (!grants.length) return pass('its reset about to expire needs a usage limit reached, and none is');
-      grant = chooseAutoGrant({ ...status, grants: grants.filter((/** @type {ResetGrant} */ g) => g.clears.some((/** @type {string} */ limit) => used.includes(limit))), exhausted: [] }, now);
-      if (!grant) return pass(`no reset about to expire gives back ${used.join(', ')}`);
+      const givesBack = grants.filter((/** @type {ResetGrant} */ g) => g.clears.some((/** @type {string} */ limit) => used.includes(limit)));
+      if (!givesBack.length) return pass(`no reset about to expire gives back ${used.join(', ')}`);
+      const due = givesBack.filter((/** @type {ResetGrant} */ g) => !keep(g));
+      if (!due.length) return kept(givesBack.reduce((/** @type {ResetGrant} */ a, /** @type {ResetGrant} */ b) => ((b.endsAt ?? 0) < (a.endsAt ?? 0) ? b : a)));
+      grant = chooseAutoGrant({ ...status, grants: due, exhausted: [] }, now);
     }
     if (!grant) return pass(`no reset about to expire clears ${exhausted.join(', ')}`);
+    if (!onUsage && keep(grant)) return kept(grant);
     if (status.cooldownUntil != null && status.cooldownUntil > now) return pass('upstream reports a reset cooldown');
     if (!this.am.accounts?.includes(account)) return pass('account is no longer listed');
     const state = this._stateFor(account);

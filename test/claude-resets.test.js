@@ -4,7 +4,7 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { createDefaultConfig } from '../src/config.js';
-import { parseResetStatus, chooseAutoGrant, claimClaudeReset, blockedUntil, ClaudeResetRedeemer, expiringWindowMs, expiringWindowWarning } from '../src/claude-resets.js';
+import { parseResetStatus, chooseAutoGrant, claimClaudeReset, blockedUntil, ClaudeResetRedeemer, expiringWindowMs, expiringWindowWarning, expiringTimingWarning, resetWorthKeeping } from '../src/claude-resets.js';
 
 // Banked Claude usage-limit resets. Nothing here reaches the network: the claim
 // spends a real reset on a real account, so every test injects its own fetch.
@@ -47,7 +47,7 @@ function harness({ accounts = [oauth('a')], status = () => block(), claim = () =
   const calls = { status: 0, claim: [], grants: [], keys: [], logs: [] };
   const reading = (account) => {
     const q = calls.claim.includes(account.name) ? { unified5h: 0, unified7d: 0, unified7dFable: 0 } : account.quota;
-    return { fiveHour: { utilization: q.unified5h }, sevenDay: { utilization: q.unified7d }, sevenDayFable: { utilization: q.unified7dFable } };
+    return { fiveHour: { utilization: q.unified5h }, sevenDay: { utilization: q.unified7d }, sevenDayFable: { utilization: q.unified7dFable, resetAt: account.quota.unified7dFableReset ?? null } };
   };
   const redeemer = new ClaudeResetRedeemer(am, {
     config, log: line => calls.logs.push(line),
@@ -1524,4 +1524,118 @@ test('after such a refusal, accounts at a limit are still served, and a later re
   now = base + 46 * MIN;
   await redeemer.redeemExpiring();
   assert.deepEqual(calls.claim, ['a', 'b', 'c']);
+});
+
+// ── …at the best moment in the window (autoRedeemExpiringTiming) ────────────
+
+const BEST = { ...ANY_USAGE, autoRedeemExpiringMinutes: 3 * 24 * 60, autoRedeemExpiringTiming: 'best' };
+
+test('the best timing: when a reset is worth more later', () => {
+  const now = Date.now();
+  // Hours from now; the pace is the week's average unless `rate` (of the week per hour) is faster.
+  const keeps = ({ used, rollover, expiry, full = false, rate = null }) => resetWorthKeeping({
+    used, full, now, endsAt: now + expiry * H, resetAt: rollover == null ? null : now + rollover * H, ratePerMs: rate == null ? null : rate / H,
+  });
+  // The week outlasts the reset: kept until the used half meets the half still usable.
+  assert.equal(keeps({ used: 0.3, rollover: 100, expiry: 48 }), true, 'early in the week');
+  assert.equal(keeps({ used: 0.5, rollover: 80, expiry: 48 }), false, 'past the middle of it, at an even pace');
+  assert.equal(keeps({ used: 0.5, rollover: 80, expiry: 48, rate: 0.02 }), true, 'a faster recent pace can still use more than it has');
+  assert.equal(keeps({ used: 0.9, rollover: 40, expiry: 30, rate: 0.02 }), false, 'nearly full, and less than that left to use');
+  assert.equal(keeps({ used: 0.99, rollover: 150, expiry: 48, full: true }), false, 'full: nothing more is used without it');
+  // It rolls over first: the rollover is free, and the reset is for the week after.
+  assert.equal(keeps({ used: 0.99, rollover: 5, expiry: 58, full: true }), true, 'full, but the free rollover comes first');
+  assert.equal(keeps({ used: 0.6, rollover: 5, expiry: 58 }), true);
+  assert.equal(keeps({ used: 0.99, rollover: 50, expiry: 58, full: true }), false, 'more is left before the rollover than after it');
+  // The last call, and readings that say nothing.
+  assert.equal(keeps({ used: 0.1, rollover: 100, expiry: 0.5 }), false, '30 minutes before the expiry it goes in any case');
+  assert.equal(keeps({ used: 0.1, rollover: 100, expiry: 0.6 }), true);
+  assert.equal(keeps({ used: 0.5, rollover: null, expiry: 48 }), true, 'no dated reading: wait');
+  assert.equal(keeps({ used: 0.5, rollover: null, expiry: 48, full: true }), false, '…but not on an account that is out');
+  assert.equal(keeps({ used: 0.5, rollover: 180, expiry: 48 }), true, 'a window longer than a week, and no pace');
+});
+
+test('the timing setting names its values, and warns of any other', () => {
+  for (const quiet of [undefined, null, 'window', 'best']) assert.equal(expiringTimingWarning({ autoRedeemExpiringTiming: quiet }), null, String(quiet));
+  assert.equal(expiringTimingWarning(null), null);
+  assert.match(expiringTimingWarning({ autoRedeemExpiringTiming: 'late' }), /autoRedeemExpiringTiming is "late", which is neither "window" nor "best"/);
+});
+
+// One account with a full reset, both ends given in hours from the start.
+function timed({ config = BEST, quota, rollover, expiry, exhausted = [], grants = null }) {
+  const base = Date.now();
+  let now = base;
+  const at = h => new Date(base + h * H).toISOString();
+  const status = () => grantBlock(grants?.(at) ?? [{ ...weeklyGrant, ends_at: at(expiry), use_requires_limit: false }], { at_limit: exhausted.length > 0, exhausted });
+  const { am, redeemer, calls } = harness({ config: { ...config }, status });
+  redeemer.now = () => now;
+  Object.assign(holdsReset(am.accounts[0], 0, { expiresAt: base + expiry * H }).quota,
+    { unified5h: 0, unified7d: 0.3, unified7dFable: 0.2, unifiedStatus: null, unified7dReset: base + rollover * H, unified7dFableReset: base + rollover * H }, quota);
+  return { quota: am.accounts[0].quota, calls, redeemer, at: async (h) => { now = base + h * H; return redeemer.redeemExpiring(); } };
+}
+
+test('with the best timing a reset inside the window is kept without a call, and spent once the account fills up', async () => {
+  const kept = timed({ rollover: 100, expiry: 48 });
+  assert.deepEqual(await kept.at(0), []);
+  assert.equal(kept.calls.status, 0);
+  kept.quota.unified7d = 0.98;
+  const [r] = await kept.at(1);
+  assert.equal(r.redeemed, true);
+  assert.deepEqual(kept.calls.claim, ['a']);
+
+  const window = timed({ config: { ...BEST, autoRedeemExpiringTiming: 'window' }, rollover: 100, expiry: 48 });
+  await window.at(0);
+  assert.deepEqual(window.calls.claim, ['a'], 'the default spends as the window opens');
+});
+
+test('with the best timing a reset still kept is spent half an hour before it expires', async () => {
+  const { at, calls } = timed({ quota: { unified7d: 0.1 }, rollover: 160, expiry: 48 });
+  assert.deepEqual(await at(47.4), []);
+  const [r] = await at(47.5);
+  assert.equal(r.redeemed, true);
+  assert.deepEqual(calls.claim, ['a']);
+});
+
+test('with the best timing a full account waits for a rollover that comes well before the expiry', async () => {
+  const { at, calls } = timed({ quota: { unified7d: 0.99 }, rollover: 5, expiry: 58, exhausted: ['seven_day'] });
+  assert.deepEqual(await at(0), []);
+  assert.equal(calls.status, 0);
+  const later = timed({ quota: { unified7d: 0.99 }, rollover: 50, expiry: 58, exhausted: ['seven_day'] });
+  const [r] = await later.at(0);
+  assert.equal(r.redeemed, true, 'and not for one that comes just before it');
+});
+
+test('with the best timing the week a reset gives back decides, not another limit', async () => {
+  // Out on the 5 hours alone, or on Fable's week: the shared week has room.
+  for (const [exhausted, quota] of [[['five_hour'], { unified5h: 1 }], [['seven_day_overage_included'], { unified5h: 1, unified7dFable: 1 }]]) {
+    const { at, calls, redeemer } = timed({ quota, rollover: 100, expiry: 48, exhausted });
+    const [r] = await at(0);
+    assert.match(r.reason, /worth more later, and does not expire for 2880 min/);
+    assert.deepEqual(calls.claim, [], exhausted[0]);
+    assert.equal(redeemer.fleetHoldUntil, 0);
+  }
+  // A reset for the session alone has no week to wait for.
+  const session = timed({ quota: { unified5h: 1 }, rollover: 100, expiry: 48, exhausted: ['five_hour'], grants: at => [{ id: 'session', type: 'session', clears: ['five_hour'], ends_at: at(48) }] });
+  await session.at(0);
+  assert.deepEqual(session.calls.grants, ['session']);
+});
+
+test('with the best timing an account read just before the last call is looked at again on it', async () => {
+  const { at, calls, quota } = timed({ quota: { unified5h: 1, unified7d: 0.1 }, rollover: 160, expiry: 48, exhausted: ['five_hour'] });
+  const [r] = await at(47.45);
+  assert.match(r.reason, /worth more later/);
+  quota.unified5h = 0;
+  await at(47.5);
+  assert.deepEqual(calls.claim, ['a']);
+});
+
+test('with the best timing a Fable reset goes by the Fable week, and a shared one kept does not hold it back', async () => {
+  const { at, calls, quota } = timed({
+    quota: { unified7d: 0.3, unified7dFable: 0.99 }, rollover: 100, expiry: 48, exhausted: [],
+    grants: at => [{ ...weeklyGrant, ends_at: at(48), use_requires_limit: false }, { ...fableGrant, ends_at: at(48), use_requires_limit: false }],
+  });
+  Object.assign(quota.resetCredits, { fable: 1, fableExpiresAt: quota.resetCredits.expiresAt });
+  // Fable at 99% of its week, more than it could use again in the time left.
+  quota.unified7dFableReset = Date.now() + 60 * H;
+  await at(0);
+  assert.deepEqual(calls.grants, ['fable']);
 });
