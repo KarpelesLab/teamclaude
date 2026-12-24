@@ -980,8 +980,9 @@ spends the reset there.
 - An account that passes is read afresh, and judged on that reading. A reset
   is spent only if it expires inside the window and clears every limit the
   account is at: the ones upstream reports, and the ones behind a weekly
-  reading the proxy parks it on. Here a 5-hour wall counts too, since the
-  reset is lost otherwise. A later-dated reset is never spent by this pass,
+  reading the proxy parks it on. With none of those, an account parked for
+  Fable alone counts as at Fable's weekly limit. Here a 5-hour wall counts too,
+  since the reset is lost otherwise. A later-dated reset is never spent by this pass,
   even where it is the cheaper kind.
 - **It cannot save a reset on an account that is not limited.** Upstream
   spends a reset only where a limit is reached (or, for a grant that allows

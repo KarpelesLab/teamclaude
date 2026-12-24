@@ -1264,7 +1264,8 @@ test('a Fable reset about to expire is found by its own expiry', async () => {
 });
 
 test('the expiring pass spends nothing where the fresh reading shows no limit, and waits before it reads again', async () => {
-  const { am, redeemer, calls } = harness({ config: { ...EXPIRING }, status: () => block({ at_limit: false, exhausted: [] }, { ends_at: endsIn(30 * MIN) }) });
+  const status = (account) => { account.quota.unified7dFable = 0.2; return block({ at_limit: false, exhausted: [] }, { ends_at: endsIn(30 * MIN) }); };
+  const { am, redeemer, calls } = harness({ config: { ...EXPIRING }, status });
   holdsReset(am.accounts[0], 30 * MIN);
   const [first] = await redeemer.redeemExpiring();
   assert.equal(first.redeemed, false);
@@ -1272,10 +1273,40 @@ test('the expiring pass spends nothing where the fresh reading shows no limit, a
   assert.deepEqual(calls.claim, []);
   assert.equal(calls.status, 1);
   assert.ok(calls.logs.some(l => l.includes('Account "a": expiring banked reset not redeemed: not at a usage limit')), calls.logs.join('\n'));
+  am.accounts[0].quota.unified7dFable = 1;
   assert.deepEqual(await redeemer.redeemExpiring(), [], 'the account is not read again at once');
   assert.equal(calls.status, 1);
   // Its own wait: the pool-dry walk still asks the account.
   assert.equal(redeemer._stateFor(am.accounts[0]).cooldownUntil, 0);
+});
+
+test('the expiring pass spends on an account parked for Fable alone, on the cheapest reset that clears that week', async () => {
+  // At the proxy's threshold and not at upstream's limit: the account still
+  // serves every other model.
+  const parkedOnFable = (grants) => {
+    const h = harness({ config: { ...EXPIRING }, status: () => grantBlock(grants, { at_limit: false, exhausted: [] }) });
+    Object.assign(holdsReset(h.am.accounts[0], 30 * MIN).quota, { unified7dFable: 0.99 });
+    Object.assign(h.am.accounts[0], { status: 'active', rateLimitedUntil: 0 });
+    return h;
+  };
+  const soon = { ends_at: endsIn(30 * MIN), use_requires_limit: false };
+  const full = parkedOnFable([{ ...weeklyGrant, ...soon }]);
+  const [r] = await full.redeemer.redeemExpiring();
+  assert.equal(r.redeemed, true);
+  assert.deepEqual(full.calls.grants, ['weekly']);
+
+  const both = parkedOnFable([{ ...weeklyGrant, ...soon }, { ...fableGrant, ...soon }]);
+  await both.redeemer.redeemExpiring();
+  assert.deepEqual(both.calls.grants, ['fable']);
+
+  const session = parkedOnFable([{ id: 'session', type: 'session', clears: ['five_hour'], ...soon }]);
+  const [kept] = await session.redeemer.redeemExpiring();
+  assert.match(kept.reason, /no reset about to expire clears seven_day_overage_included/);
+  assert.deepEqual(session.calls.claim, []);
+
+  const needsLimit = parkedOnFable([{ ...weeklyGrant, ...soon, use_requires_limit: true }]);
+  await needsLimit.redeemer.redeemExpiring();
+  assert.deepEqual(needsLimit.calls.claim, [], 'upstream would answer not_limited');
 });
 
 test('the expiring pass spends on a 5-hour wall, which the pool-dry walk never does', async () => {
