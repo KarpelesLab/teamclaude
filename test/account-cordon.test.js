@@ -208,6 +208,35 @@ test('the refusal for a conversation kept on a cordoned account is not "no eligi
   });
 });
 
+// The wait for a conversation kept on a cordoned account counts that account. A
+// resetless 5-hour reading is held one window from when it was seen, not to a
+// later reset stated alone.
+test('the refusal for a conversation kept on a cordoned account names its window end', async () => {
+  await withProxy(2, {}, async ({ port, am }) => {
+    assert.equal(await post(port, 'running'), 200);
+    am.setCordoned(0, true);
+    am.setDisabled(1, true);
+    const now = Date.now();
+    am.updateQuota(0, { 'anthropic-ratelimit-unified-7d-utilization': '0.1', 'anthropic-ratelimit-unified-7d-reset': String(Math.floor((now + 2 * 86_400_000) / 1000)) }, null, 200);
+    am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-reset': String(Math.floor((now + 6 * 3600_000) / 1000)) }, null, 200);
+    am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-utilization': '0.99' }, null, 200);
+    const refusal = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/v1/messages',
+        headers: { 'content-type': 'application/json', 'x-api-key': 'k', 'x-claude-code-session-id': SESSION } }, res => {
+        let text = ''; res.setEncoding('utf8'); res.on('data', c => { text += c; }); res.on('end', () => resolve({ status: res.statusCode, retryAfter: res.headers['retry-after'], text }));
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ model: 'claude-opus-5', messages: [{ role: 'user', content: 'running' }, ...turn(2)] }));
+    });
+    assert.equal(refusal.status, 429);
+    const { details } = JSON.parse(refusal.text).error;
+    const end = am.windowEnd(am.accounts[0], 'unified5h')?.at;
+    assert.equal(end, am.accounts[0].quota.unified5hSeenAt + 5 * 3600_000, 'one window after the reading, not the later reset');
+    assert.equal(details.resets_at, new Date(end).toISOString());
+    assert.equal(refusal.retryAfter, String(details.retry_after_seconds));
+  });
+});
+
 test('cordonRemaining counts the conversations a cordon keeps there, or what is open there if more', () => {
   const am = new AccountManager(accounts(2), 0.98);
   am.setCordoned(0, true);

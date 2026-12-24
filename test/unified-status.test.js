@@ -115,15 +115,19 @@ test('the status view spells the reason out for an operator', () => {
   assert.equal(unavailableLine({ unavailable: null }, paint), null, 'a healthy account gets no line');
 });
 
-test('a rejection does not outlive the 5-hour window that produced it', () => {
+test('a rejection does not outlive the 5-hour window that produced it', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const am = manager();
   healthy(am.accounts[0]);
-  am.accounts[0].quota.unified5hReset = Date.now() + 1000;
+  am.accounts[0].quota.unified5hReset = Date.now() + 500;
   am.updateQuota(0, { 'anthropic-ratelimit-unified-status': 'rejected' });
   assert.equal(am._isAvailable(am.accounts[0]), false);
-  am.accounts[0].quota.unified5hReset = Date.now() - 1; // the session window rolled over
+  // The session window rolls over while the rejection is still younger than
+  // the staleness limit, so only the window's end can clear it.
+  t.mock.timers.tick(501);
   assert.equal(am._isAvailable(am.accounts[0]), true, 'the rejection went with the window');
   assert.equal(am.accounts[0].quota.unifiedStatus, null);
+  assert.equal(am.accounts[0].quota.unified5h, null);
 });
 
 // A rejection names the window(s) that refused it in the per-window status

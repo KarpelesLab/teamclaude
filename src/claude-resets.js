@@ -275,15 +275,20 @@ export async function claimClaudeReset(account, { grantId, requestId }, { fetchI
  * since a fleet parks at those and not at 1, and leaves out the windows that
  * do not bar that model.
  *
+ * A window ends at `endOf(bucket)`: its stored reset unless the caller knows
+ * the end of one held with none (AccountManager.holdEnd).
+ *
  * @param {Record<string, any>} account
  * @param {number} now
  * @param {(bucket: string) => number} [spentAt]
+ * @param {(bucket: string) => number|null|undefined} [endOf]
  */
-export function blockedUntil(account, now = Date.now(), spentAt = () => 1) {
+export function blockedUntil(account, now = Date.now(), spentAt = () => 1, endOf = bucket => account?.quota?.[`${bucket}Reset`]) {
   const q = account?.quota || {};
   let until = 0;
-  for (const [use, reset] of [['unified5h', 'unified5hReset'], ['unified7d', 'unified7dReset'], ['unified7dFable', 'unified7dFableReset'], ['unified7dSonnet', 'unified7dSonnetReset']]) {
-    if (q[use] != null && q[use] >= spentAt(use) && q[reset] > now) until = Math.max(until, q[reset]);
+  for (const use of ['unified5h', 'unified7d', 'unified7dFable', 'unified7dSonnet']) {
+    const end = endOf(use);
+    if (q[use] != null && q[use] >= spentAt(use) && end != null && end > now) until = Math.max(until, end);
   }
   return until;
 }
@@ -544,7 +549,7 @@ export class ClaudeResetRedeemer {
       const at = (/** @type {string} */ b) => this.am.thresholdFor?.(b, a) ?? 1;
       if (bucket === 'unified5h' || !governing) return at(bucket);
       return bucket === 'unified7d' || bucket === governing ? at(governing) : Infinity;
-    });
+    }, bucket => (this.am.holdEnd ? this.am.holdEnd(a, bucket) : a.quota?.[`${bucket}Reset`]));
     const candidates = accounts
       // Not a cordoned account: a reset there would buy new work it takes none of.
       // Nor a long-lived one (long-lived.js): its token cannot read reset status

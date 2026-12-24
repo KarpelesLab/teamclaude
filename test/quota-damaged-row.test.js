@@ -121,9 +121,11 @@ for (const [field, minutes] of [['unified7d', '10080'], ['unified5h', '300']]) {
   });
 }
 
-test('a Fable reading between its cap and the switch threshold, arriving with no reset as the stored one passes, does not cap the family', t => {
+// The stored reset ends its window at that instant, so the reading is the next
+// window's, which nothing dates.
+test('a Fable reading at its cap, arriving with no reset as the stored one passes, caps the family for one window', t => {
   const start = clock(t);
-  const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', maxUsage: { unified7dFable: 0.9 } })], 0.98, STALE);
+  const am = new AccountManager([oauth('a', { id: 'id-a', accountUuid: 'p1', maxUsage: { unified7dFable: 0.9 } })], 0.98, { ...STALE, familyStaleMs: 7 * DAY });
   am.updateQuota(0, {
     'anthropic-ratelimit-unified-7d_oi-utilization': '0.5', 'anthropic-ratelimit-unified-7d_oi-reset': secs(start + H),
   }, FABLE, 200);
@@ -131,8 +133,9 @@ test('a Fable reading between its cap and the switch threshold, arriving with no
   assert.equal(am.getActiveAccount(null, FABLE)?.name, 'a');
   t.mock.timers.tick(1000);
   am.updateQuota(0, { 'anthropic-ratelimit-unified-7d_oi-utilization': '0.95' }, FABLE, 200);
-  assert.equal(am.getActiveAccount(null, FABLE)?.name, 'a');
-  t.mock.timers.tick(7 * DAY + 60_000);
+  t.mock.timers.tick(7 * DAY - 1);
+  assert.equal(am.getActiveAccount(null, FABLE)?.name, undefined);
+  t.mock.timers.tick(1);
   assert.equal(am.getActiveAccount(null, FABLE)?.name, 'a');
 });
 
@@ -149,8 +152,9 @@ test('a damaged weekly row whose reset passes does not offer a Fable-exhausted a
 
 // A header reading, or a Claude probe of the shared weekly window, that arrives
 // without a reset before the damaged row's reset takes that reset, so the cap
-// it sets ends there, also after a restart. A Codex usage probe or a Claude
-// family probe replaces the reset instead, with null when it states none.
+// it sets ends there, also after a restart. A Codex 5-hour header, a Codex usage
+// probe or a Claude family probe replaces the reset instead, with null when it
+// states none.
 const replacements = [
   { path: 'Claude header', field: 'unified7d', accounts: () => [oauth('a', { id: 'id-a', accountUuid: 'p1', maxUsage: 0.9 })],
     row: { id: 'id-a', accountUuid: 'p1' },
@@ -161,9 +165,6 @@ const replacements = [
   { path: 'Codex header', field: 'unified7d', accounts: () => [codex('a', { id: 'id-a', maxUsage: 0.9 })],
     row: { id: 'id-a', provider: 'codex', accountId: 'w-a', userId: 'u-a' }, select: [null, null, null, null, 'codex'],
     read: am => am.updateQuota(0, { 'x-codex-primary-used-percent': '99', 'x-codex-primary-window-minutes': '10080' }, 'gpt-5.6-sol', 200) },
-  { path: 'Codex 5-hour header', field: 'unified5h', accounts: () => [codex('a', { id: 'id-a', maxUsage: 0.9 })],
-    row: { id: 'id-a', provider: 'codex', accountId: 'w-a', userId: 'u-a' }, select: [null, null, null, null, 'codex'],
-    read: am => am.updateQuota(0, { 'x-codex-primary-used-percent': '99', 'x-codex-primary-window-minutes': '300' }, 'gpt-5.6-sol', 200) },
   { path: 'Fable header', field: 'unified7dFable', accounts: () => [oauth('a', { id: 'id-a', accountUuid: 'p1', maxUsage: { unified7dFable: 0.9 } })],
     row: { id: 'id-a', accountUuid: 'p1' }, select: [null, FABLE],
     read: am => am.updateQuota(0, { 'anthropic-ratelimit-unified-7d_oi-utilization': '0.95' }, FABLE, 200) },
@@ -191,6 +192,27 @@ for (const { path, field, accounts, row, read, select = [] } of replacements) {
     }
   });
 }
+
+// A Codex session reading is the tightest of several limits, and a restored
+// reset does not say which limit stated it, so a resetless one that follows is
+// held to its own window end rather than to that reset.
+test('a cap set by a Codex 5-hour header reading on a restored damaged row ends one window after it', t => {
+  const start = clock(t);
+  const accounts = () => [codex('a', { id: 'id-a', maxUsage: 0.9 })];
+  const select = [null, null, null, null, 'codex'];
+  const am = new AccountManager(accounts(), 0.98, STALE);
+  am.restoreQuotaState(roundTrip([{ id: 'id-a', provider: 'codex', accountId: 'w-a', userId: 'u-a', quota: { unified5h: 'n/a', unified5hReset: start + H } }]));
+  t.mock.timers.tick(H / 2);
+  assert.equal(am.getActiveAccount(...select)?.name, 'a');
+  am.updateQuota(0, { 'x-codex-primary-used-percent': '99', 'x-codex-primary-window-minutes': '300' }, 'gpt-5.6-sol', 200);
+  const a = am.accounts[0];
+  assert.equal(am.capExceeded(a, null), 'unified5h');
+  assert.equal(am.statedEnd(a, 'unified5h'), null);
+  t.mock.timers.tick(5 * H - 1);
+  assert.equal(am.getActiveAccount(...select)?.name, undefined);
+  t.mock.timers.tick(1);
+  assert.equal(am.getActiveAccount(...select)?.name, 'a');
+});
 
 for (const probed of [false, true]) {
   test(`a rejection saved with a damaged weekly row ends at its weekly reset${probed ? ', after an idle probe' : ''}`, t => {
@@ -350,3 +372,28 @@ test('a weekly rejection restating the session reset a probe cleared from a dama
   assert.equal(am.getActiveAccount()?.name, 'b');
   assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected');
 });
+
+// The stored length is the shorter window's, so the saved reset is all that
+// still says how long the account is held.
+for (const [field, first, second] of /** @type {const} */ ([['high', 330, 300], ['own', 300, 280]])) {
+  test(`a Codex session record with an unreadable ${field} keeps a reset stated for a window of ${first} minutes after one of ${second}`, t => {
+    const MIN = 60_000;
+    const start = clock(t);
+    const accounts = () => [codex('a', { id: 'id-a', maxUsage: 0.9 })];
+    const select = [null, null, null, null, 'codex'];
+    const read = (/** @type {number} */ minutes, reset = {}) => am.updateQuota(0, { 'x-codex-primary-used-percent': '99', 'x-codex-primary-window-minutes': String(minutes), ...reset }, 'gpt-5.6-sol', 200);
+    const am = new AccountManager(accounts(), 0.98, STALE);
+    read(first, { 'x-codex-primary-reset-at': String((start + first * MIN) / 1000) });
+    t.mock.timers.tick(10 * MIN);
+    read(second);
+    t.mock.timers.tick(MIN);
+    const saved = roundTrip(am.exportQuotaState());
+    saved[0].quota.resetMarks.unified5h[field] = 'n/a';
+    const again = new AccountManager(accounts(), 0.98, STALE);
+    again.restoreQuotaState(saved);
+    t.mock.timers.tick((first - 11) * MIN - 1);
+    for (const m of [am, again]) assert.equal(m.getActiveAccount(...select)?.name, undefined);
+    t.mock.timers.tick(1);
+    for (const m of [am, again]) assert.equal(m.getActiveAccount(...select)?.name, 'a');
+  });
+}

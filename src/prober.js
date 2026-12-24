@@ -326,17 +326,22 @@ export class Prober {
   async _probeCodex(account, startedAt) {
     try {
       await this.am.ensureTokenFresh(account.index);
-      let usage = await this._withTimeout(this.codexProbeFn(account));
+      // The count as of each send: a reset redeemed before one, while the token
+      // refreshed or the read waited for a socket, does not make its answer old.
+      let { redemptionEpoch } = account;
+      const onAdmitted = () => { ({ redemptionEpoch } = account); };
+      const read = () => { onAdmitted(); return this._withTimeout(this.codexProbeFn(account, { onAdmitted })); };
+      let usage = await read();
       if (usage?.status === 401) {
         await this.am.ensureTokenFresh(account.index, true);
-        usage = await this._withTimeout(this.codexProbeFn(account));
+        usage = await read();
       }
       if (!usage || usage.error) {
         const finishedAt = Date.now();
         this._recordAccount(account, { status: usage?.error ? 'error' : 'timeout', error: usage?.error || 'probe timed out', startedAt, finishedAt, durationMs: finishedAt - startedAt });
         return;
       }
-      this.am.applyCodexUsageData(account.index, usage);
+      if (account.redemptionEpoch === redemptionEpoch) this.am.applyCodexUsageData(account.index, usage);
       const finishedAt = Date.now();
       this._recordAccount(account, { status: 'ok', error: null, startedAt, finishedAt, durationMs: finishedAt - startedAt });
     } catch (err) {

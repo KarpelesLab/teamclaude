@@ -361,7 +361,7 @@ export function answerApiCall(accountManager, request) {
   // A window whose reset has passed is cleared first, so a reading from before
   // it is not reported as current — the same sweep /teamclaude/status runs.
   accountManager.sweepExpiredQuotas();
-  return providerReply(200, provider === 'claude' ? claudeUsagePayload(account.quota) : codexUsagePayload(account.quota));
+  return providerReply(200, provider === 'claude' ? claudeUsagePayload(accountManager.quotaView(account)) : codexUsagePayload(accountManager.quotaView(account)));
 }
 
 /**

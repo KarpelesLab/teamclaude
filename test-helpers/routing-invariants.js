@@ -15,7 +15,7 @@
 // for a todo test instead of failing the row.
 
 import {
-  FABLE, SOONER_MARGIN, band, bucketOf, capOf, deadline, governing, heldOff,
+  FABLE, SOONER_MARGIN, band, bucketOf, capOf, deadline, governing, governingEnd, heldOff, weeklyEnd,
   pressure, recentOn, activeOn, thresholdOf, unavailable, atCap, routeOf, globMatches,
   familyCapped, servesAdvisor, held, advisorMode, rampOf, BURST, startable,
 } from './routing-model.js';
@@ -119,8 +119,8 @@ function classify(ctx, { av, reason, outranked, p }) {
 /** The deadline ranking and the soonest-reset rule compare (_rankingReset).
  * @param {any} a @param {string} model @param {number} now @param {any} ex */
 export function rankingDeadline(a, model, now, ex) {
-  const weekly = ex.enabled ? governing(a, model).reset
-    : (model === FABLE ? (a.fr || a.r7d) : a.r7d) || null;
+  const weekly = ex.enabled ? governingEnd(a, model, now)
+    : (model === FABLE ? (a.fr || weeklyEnd(a, now)) : weeklyEnd(a, now)) || null;
   return deadline(a, weekly ?? null, now);
 }
 
@@ -206,7 +206,7 @@ function placementPressure(a, ctx) {
     / ((/** @type {number} */ (deadline(a, now + WEEK_MS, now)) - now) / 1000);
   const pr = pressure(a, model, now);
   if (pr.kind === 'known') {
-    const dl = deadline(a, governing(a, model).reset ?? null, now);
+    const dl = deadline(a, governingEnd(a, model, now), now);
     return pr.value > 0 || (dl != null && dl > now) ? pr.value : fresh();
   }
   return pr.bound == null ? fresh() : pr.bound;
