@@ -60,6 +60,19 @@ reads accounted for about 90% of the difference. Only 1.28% of the gap
 came from model and hour combinations with no file record. The rest fell
 in hours with usage on both sides.
 
+I checked two possible explanations for the difference. Nearly every
+Claude message had a single nested usage entry. In every case that entry
+repeated all four parent counters. Six messages in the week had no entry
+or stop reason. Their top-level usage still counted.
+
+I also tested whether the proxy could have recorded exact copies of the
+file counters more than once. I took the largest uncached input count in
+any Claude file row that week, including duplicates. Even assigning that
+maximum to every proxy call on the last day would cover only 1.49% of
+the proxy's uncached input. Exact copies alone cannot explain this field.
+This calculation cannot separate missing calls from changes to counters.
+It says nothing about the larger cache-read difference.
+
 For Codex, two extra T3 records accounted for the difference on one
 model in all reported counters. A second model still had a proxy call
 with no file record. Equal totals alone cannot establish which calls the
