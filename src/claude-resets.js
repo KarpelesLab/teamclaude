@@ -827,7 +827,11 @@ export class ClaudeResetRedeemer {
     const expiring = status.grants.filter((/** @type {ResetGrant} */ g) => usableGrant(g, now) && g.endsAt != null && g.endsAt - now <= windowMs);
     if (!expiring.length) return pass('it holds no usable reset about to expire');
     const atLimit = status.atLimit && status.exhausted.length > 0;
-    const parked = this._parkedLimits(account, null);
+    // With no other limit in the way, an account parked for Fable alone counts
+    // as well: _expiringCandidate lets it in on that reading. Beside another
+    // limit Fable's need not be cleared, since a reset that clears the other
+    // returns the account to service for every other model.
+    const parked = this._parkedLimits(account, null) ?? (atLimit ? null : this._parkedLimits(account, 'fable'));
     const exhausted = [...new Set([...(parked?.limits ?? []), ...(atLimit ? status.exhausted : [])])];
     if (!exhausted.length) return pass('not at a usage limit, nor held out of rotation by its weekly switch threshold');
     // Short of any upstream limit, a grant that says it needs one reached
