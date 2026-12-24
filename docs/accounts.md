@@ -756,9 +756,10 @@ so an account holding both shows each date beside its kind, and one kind past
 its date drops out while the other stays.
 
 A bucket the account cannot serve from right now is marked on its own bar:
-`⊘Wk` in place of `Wk`, `⊘F` in place of `F7`, `⊘S` in place of `S7`. Only a
-bucket whose bar the row does not draw (a terminal too narrow for the family
-bars) falls back to the trailing tag, `⊘ Fable`.
+`⊘Wk` in place of `Wk`, `⊘F` in place of `F7`, `⊘S` in place of `S7`, and
+`⊘Mo` in place of a third-party backend's `Mon`. Only a bucket whose bar the
+row does not draw (a terminal too narrow for the family bars) falls back to the
+trailing tag, `⊘ Fable`.
 
 The probe is off by default, so the count is only as fresh as the last probe:
 `p` in the TUI, or `curl -X POST localhost:3456/teamclaude/probe`, refreshes

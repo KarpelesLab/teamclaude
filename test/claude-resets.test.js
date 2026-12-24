@@ -1365,7 +1365,9 @@ test('familyOnly: an account whose reading shows no family reset is not even rea
   assert.equal(r.redeemed, false);
   assert.equal(r.reason, 'no Claude account holds a usable reset for the family alone');
   assert.equal(calls.status, 0);
-  am.accounts[0].quota.resetCredits = { available: 1, applicable: 1, expiresAt: null, fable: 1, fableExpiresAt: Date.now() - 1 };
+  // On the redeemer's clock, which the harness holds still: Date.now() - 1
+  // runs ahead of it once the test has taken two milliseconds.
+  am.accounts[0].quota.resetCredits = { available: 1, applicable: 1, expiresAt: null, fable: 1, fableExpiresAt: redeemer.now() - 1 };
   await redeemer.maybeRedeemForPool(am.accounts, { model: FABLE, familyOnly: true });
   assert.equal(calls.status, 0, 'nor one whose family reset has lapsed');
 });

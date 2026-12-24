@@ -5,7 +5,7 @@ import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider, 
 import { refreshCodexToken } from './codex-auth.js';
 import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit, parseCodexCredits, codexCreditsSpendable } from './codex-quota.js';
 import { sameIdentity, sameOrg, distinctAccounts } from './identity.js';
-import { weeklyBucketForModel, familyLabel, modelGlobMatches, modelFamily, gatingUtilization, resolveMaxUsage, spendCapReached, resolveSwitchThreshold, sanitizeSwitchThreshold, WEEKLY_BUCKET_KEYS } from './model.js';
+import { weeklyBucketForModel, familyLabel, modelGlobMatches, modelFamily, gatingUtilization, resolveMaxUsage, spendCapReached, resolveSwitchThreshold, sanitizeSwitchThreshold, WEEKLY_BUCKET_KEYS, backendWindowsOver, backendWindowFor } from './model.js';
 import { SessionTracker } from './session-tracker.js';
 import { SessionPins, MAX_SESSION_PINS } from './session-pins.js';
 import { normalizeSessionAdvice, decideAdvice } from './session-advice.js';
@@ -1450,6 +1450,9 @@ export class AccountManager {
     // family has one. A Fable cap stops Fable and leaves Opus alone.
     const family = this._familyCapBucket(account, model);
     if (family) return family;
+
+    const backend = backendWindowsOver(q, key => this.capFor(key, account))[0];
+    if (backend) return backend.bucket;
 
     const tokensCap = this.capFor('tokens', account);
     if (tokensCap != null && q.tokensLimit != null && q.tokensRemaining != null
@@ -3043,7 +3046,8 @@ export class AccountManager {
       if (account) return account;
     }
     // An untagged request has no session to pin, so the walk below rests every
-    // one of them on the current account. Spread them too, on their own cursor.
+    // one of them on the current account. Spread them too, on their own cursor,
+    // past any account in a rate-limit pause while the tier has another.
     if (!sessionId && this.distributeSessions && !this._pinnedAccountForModel(model, advisorModel)) {
       const acc = this._selectUntagged(exclude, model, advisorModel);
       if (acc) return acc;
@@ -3185,6 +3189,14 @@ export class AccountManager {
    * quota (#472). A lower tier sees untagged traffic once nothing above it is
    * available.
    *
+   * Within the tier it passes over an account inside a rate-limit pause while
+   * an unpaused one remains. A pause leaves the account selectable on purpose
+   * (pauseAccount), and admit() then holds whatever is sent there until the
+   * retry-after window passes: a catalog fetch, which spends no quota and has
+   * no conversation to keep on that account, waited out another request's 429
+   * while a sibling sat idle. With the whole tier paused it spreads across the
+   * tier as before; a pause is not a reason to reach a lower one.
+   *
    * @param {Set<number>|null} exclude
    * @param {string|null} model
    * @param {string|null} advisorModel
@@ -3194,7 +3206,10 @@ export class AccountManager {
     const banded = this._bandedCandidates(exclude, model, advisorModel);
     if (banded.length === 0) return null;
     const topPriority = Math.min(...banded.map(a => a.priority || 0));
-    const candidates = banded.filter(a => (a.priority || 0) === topPriority);
+    const tier = banded.filter(a => (a.priority || 0) === topPriority);
+    const now = Date.now();
+    const unpaused = tier.filter(a => !this.isPaused(a.index, now));
+    const candidates = unpaused.length ? unpaused : tier;
     const cursor = this._untaggedCursor;
     this._untaggedCursor = cursor + 1;
     return candidates[cursor % candidates.length];
@@ -4243,8 +4258,8 @@ export class AccountManager {
   /** Highest utilization across the quota dimensions that govern `model` (0-1),
    * used to pick the least-exhausted probe target. Mirrors _isNearQuota: the
    * shared 5-hour bucket plus the weekly value that gates the model, which is
-   * the higher of its family bucket and the shared weekly one. With no model it
-   * falls back to the shared weekly.
+   * the higher of its family bucket and the shared weekly one, and a backend's
+   * own windows. With no model it falls back to the shared weekly.
    * @param {Record<string, any>} account
    * @param {string|null} [model] */
   _maxUtilization(account, model = null) {
@@ -4253,6 +4268,8 @@ export class AccountManager {
     if (q.unified5h != null) max = Math.max(max, q.unified5h);
     const weeklyVal = this._governingWeekly(account, model);
     if (weeklyVal != null) max = Math.max(max, weeklyVal);
+    // A ceiling of 0 lists every live backend window.
+    for (const w of backendWindowsOver(q, () => 0)) max = Math.max(max, w.utilization);
     if (q.tokensLimit != null && q.tokensRemaining != null) {
       max = Math.max(max, 1 - q.tokensRemaining / q.tokensLimit);
     }
@@ -4746,7 +4763,7 @@ export class AccountManager {
       // spent still bars the account. Say so: "marking active" alone read as an
       // account back in rotation that the quota gate kept out for hours (#641).
       const still = this._nearQuotaBucket(account, model);
-      const resetAt = still ? account.quota[`${still}Reset`] : null;
+      const resetAt = still ? (backendWindowFor(account.quota, still)?.resetAt ?? account.quota[`${still}Reset`]) : null;
       const until = Number.isFinite(resetAt) && resetAt > Date.now() ? ` until ${new Date(resetAt).toISOString()}` : '';
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limit expired, marking active${still ? ` (still barred by its ${still} quota${until})` : ''}`);
     }
@@ -6827,7 +6844,8 @@ export class AccountManager {
   /**
    * The quota bucket whose switch threshold this account is over:
    * 'unified5h', the governing weekly bucket's name ('unified7d' or a
-   * family bucket), 'tokens' or 'requests' — or null when every bucket
+   * family bucket), a backend window's ('backendWeekly' and the like, see
+   * backendWindowsOver), 'tokens' or 'requests' — or null when every bucket
    * is under. Log sites print this bucket beside its own number, so the
    * number shown is the number that fired, never a different bucket's.
    * @param {Record<string, any>} account
@@ -6852,6 +6870,10 @@ export class AccountManager {
     if (weeklyVal != null && weeklyVal >= this.thresholdFor(this._weeklyBucketFor(model), account)) {
       return this._weeklyBucketFor(model);
     }
+
+    // A third-party backend's own plan windows, where its probe publishes them.
+    const backend = backendWindowsOver(q, key => this.thresholdFor(key, account))[0];
+    if (backend) return backend.bucket;
 
     // Standard quotas (API key accounts)
     if (q.tokensLimit != null && q.tokensRemaining != null) {
@@ -6937,6 +6959,8 @@ export class AccountManager {
     if (bucket === 'requests' && q.requestsLimit != null && q.requestsRemaining != null) {
       return Math.round((1 - q.requestsRemaining / q.requestsLimit) * 100);
     }
+    const backend = backendWindowFor(q, bucket);
+    if (backend) return Math.round(backend.utilization * 100);
     const weekly = this._governingWeekly(account, model);
     return weekly == null ? null : Math.round(weekly * 100);
   }

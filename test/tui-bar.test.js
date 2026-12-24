@@ -334,9 +334,9 @@ test('an elapsed window falls back to the raw scale instead of reading green', (
 // A third-party backend account's probed windows (quota.backend.windows) are
 // the only quota it has: no unified readings, no metered Tok/Req. The row must
 // draw them in the Ses/Wk slots, plus a Mon bar when a monthly window exists.
-function renderBackendRow(backend, config = { quotaBarPercent: true }, width = 140) {
+function renderBackendRow(backend, config = { quotaBarPercent: true }, width = 140, account = {}) {
   const am = new AccountManager(
-    [{ name: 'kimi', type: 'apikey', apiKey: 'k', upstream: 'https://api.kimi.com/coding' }],
+    [{ name: 'kimi', type: 'apikey', apiKey: 'k', upstream: 'https://api.kimi.com/coding', ...account }],
     0.98);
   am.accounts[0].quota.backend = backend;
   const tui = new TUI({
@@ -391,13 +391,13 @@ test('a backend account without a monthly window draws no Mon bar', () => {
   assert.match(row, /Ses.*13%/);
 });
 
-test('a monthly window in the Wk slot does not redden at the metered threshold either', () => {
-  // 99% a minute from reset: pace says green, so any red comes from a threshold
-  // a backend slot must not carry.
+test('a spent monthly window in the Wk slot reddens at the weekly threshold and reads ⊘Mo', () => {
+  // 99% a minute from reset: pace says green, so the red comes from the
+  // threshold that holds the account.
   const raw = renderBackendRow({ ...BACKEND, windows: { fiveHour: BACKEND.windows.fiveHour,
     monthly: { utilization: 0.99, resetAt: Date.now() + 60_000 } } }).row;
-  assert.match(plain(raw), /Mon/);
-  assert.doesNotMatch(raw.slice(raw.indexOf('Mon')), /\x1b\[41;97m/);
+  assert.match(plain(raw), /⊘Mo/);
+  assert.match(raw.slice(raw.indexOf('⊘Mo')), /\x1b\[41;97m/);
 });
 
 test('a backend with no weekly window draws its monthly one in the Wk slot', () => {
@@ -496,9 +496,9 @@ test('an expired monthly window reserves no Mon column', () => {
   assert.ok(live < without, 'a live one does');
 });
 
-test('a bar slot filled from a backend window never reddens, even beside a unified one', () => {
+test('a bar slot filled from a backend window reddens at its own bucket\'s threshold, beside a unified one', () => {
   // A (hypothetical) upstream reporting its own weekly but no session window:
-  // the Ses slot comes from the probe, so the fleet threshold must not paint it.
+  // the Ses slot comes from the probe and holds the account as unified5h would.
   const am = new AccountManager(
     [{ name: 'kimi', type: 'apikey', apiKey: 'k', upstream: 'https://api.kimi.com/coding' }],
     0.98);
@@ -512,7 +512,7 @@ test('a bar slot filled from a backend window never reddens, even beside a unifi
   const raw = tui._renderAcct(0, 12, true, [], [], {}, true);
   const afterSes = raw.slice(raw.indexOf('Ses'));
   const beforeWk = afterSes.slice(0, afterSes.indexOf('Wk'));
-  assert.doesNotMatch(beforeWk, /\x1b\[41;97m/, 'the backend-filled Ses bar does not redden at the fleet threshold');
+  assert.match(beforeWk, /\x1b\[41;97m/, 'the backend-filled Ses bar reddens at the fleet threshold');
 });
 
 test('an expired backend window is not drawn as current', () => {
@@ -525,10 +525,75 @@ test('an expired backend window is not drawn as current', () => {
   assert.match(row, /3%/);
 });
 
-test('backend bars never redden at a threshold: rotation gates nothing on them', () => {
+test('backend bars redden at the threshold that holds the account', () => {
   const raw = renderBackendRow({ ...BACKEND, windows: { fiveHour: { utilization: 0.99, resetAt: Date.now() + 60_000 } } }).row;
-  assert.doesNotMatch(raw, /\x1b\[41;97m/);
+  assert.match(raw, /\x1b\[41;97m/);
   assert.match(plain(raw), /99%/);
+});
+
+test('a spent backend weekly reads ⊘Wk, and a spent monthly beside it ⊘Mo', () => {
+  const live = Date.now() + 60_000;
+  const row = plain(renderBackendRow({ ...BACKEND, windows: { fiveHour: BACKEND.windows.fiveHour,
+    weekly: { utilization: 1, resetAt: live }, monthly: { utilization: 1, resetAt: live } } }).row);
+  assert.match(row, /⊘Wk.*⊘Mo/);
+  assert.doesNotMatch(row, /⊘ /, 'both bars are drawn, so neither needs the trailing tag');
+});
+
+test('a held Mon bar reserves no width for a trailing tag the row never draws', () => {
+  const live = Date.now() + 60_000;
+  const beside = (/** @type {number} */ u, /** @type {number} */ w) => renderBackendRow({ ...BACKEND,
+    windows: { ...BACKEND.windows, monthly: { utilization: u, resetAt: live } } }, undefined, w).bw;
+  const inWkSlot = (/** @type {number} */ u, /** @type {number} */ w) => renderBackendRow({ ...BACKEND,
+    windows: { fiveHour: BACKEND.windows.fiveHour, monthly: { utilization: u, resetAt: live } } }, undefined, w).bw;
+  for (const w of [80, 90, 100]) {
+    assert.equal(beside(0.99, w), beside(0.5, w), `a Mon column beside the weekly, ${w} columns`);
+    assert.equal(inWkSlot(0.99, w), inWkSlot(0.5, w), `the month in the Wk slot, ${w} columns`);
+  }
+  // Two bars and no room for the Mon column: the mark becomes the tag, and is
+  // budgeted. The account's own threshold widens the row with its `switch` tag
+  // into the band where two bars fit and three do not.
+  for (let w = 70; w <= 82; w += 2) {
+    const row = plain(renderBackendRow({ ...BACKEND, windows: { ...BACKEND.windows, monthly: { utilization: 1, resetAt: live } } },
+      undefined, w, { switchThreshold: 0.99 }).row);
+    assert.ok([...row].length <= w, `${[...row].length} columns at ${w}: ${row}`);
+  }
+  // One bar: the month in the undrawn Wk slot is the tag, and is budgeted.
+  const oneBar = plain(renderBackendRow({ ...BACKEND, windows: { fiveHour: BACKEND.windows.fiveHour,
+    monthly: { utilization: 1, resetAt: live } } }, undefined, 60).row);
+  assert.match(oneBar, /⊘ Mon/);
+  assert.ok([...oneBar].length <= 60, `${[...oneBar].length} columns at 60: ${oneBar}`);
+});
+
+test('a tag held by a maxUsage cap below the threshold is budgeted, not cut off', () => {
+  // One bar at 60 columns: the weekly is not drawn, so its mark is the tag.
+  const width = 60;
+  const { row } = renderBackendRow({ ...BACKEND, windows: { ...BACKEND.windows, weekly: { utilization: 0.6, resetAt: Date.now() + 60_000 } } },
+    undefined, width, { maxUsage: { unified7d: 0.5 } });
+  assert.match(plain(row), /⊘ Wk/);
+  assert.ok([...plain(row)].length <= width, `${[...plain(row)].length} columns: ${plain(row)}`);
+});
+
+test('the separate Mon bar reddens at the weekly threshold', () => {
+  // 99% a minute from the month's reset reads yellow by pace alone.
+  const raw = renderBackendRow({ ...BACKEND, windows: { ...BACKEND.windows,
+    monthly: { utilization: 0.99, resetAt: Date.now() + 60_000 } } }).row;
+  // The first colour after the label's own reset is the bar's fill.
+  assert.equal(/\x1b\[(?!0m)([\d;]+)m/.exec(raw.slice(raw.indexOf('⊘Mo') + 3))?.[1], '41;97');
+});
+
+test('a backend window with no reset clock carries no threshold', () => {
+  // At a 0.5 threshold a 60% bar would redden; with no reset nothing gates on
+  // it, so it keeps the raw-scale colour.
+  const am = new AccountManager(
+    [{ name: 'kimi', type: 'apikey', apiKey: 'k', upstream: 'https://api.kimi.com/coding' }],
+    0.5);
+  am.accounts[0].quota.backend = { label: 'Plan', text: 'x', utilization: 0.6, at: Date.now(),
+    windows: { fiveHour: { utilization: 0.6, resetAt: null } } };
+  const tui = new TUI({
+    accountManager: am, config: { proxy: { port: 1 }, accounts: [], routes: [], quotaBarPercent: true }, sx: null,
+    saveConfig: async () => {}, syncAccounts: async () => 0, onQuit: () => {}, probeQuota: () => {},
+  });
+  assert.doesNotMatch(tui._renderAcct(0, 12, true, [], [], {}, true), /\x1b\[41;97m/);
 });
 
 test('the percentage switch covers the backend bars too', () => {
