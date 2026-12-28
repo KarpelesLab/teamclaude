@@ -2,7 +2,7 @@ import { TUI } from './tui.js';
 import { SessionTitles } from './session-titles.js';
 import { modelGlobMatches, resolveSwitchThreshold } from './model.js';
 import { safeLine } from './safe-text.js';
-import { providerOf } from './provider.js';
+import { providerOf, canServeProvider } from './provider.js';
 import { sanitizeCreditView } from './api-credit.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -196,6 +196,11 @@ export class RemoteAccountManager {
     this.currentAccounts = null;
     /** @type {Record<string, number|null>|null} */
     this.currentIndexes = null;
+    // Provider → default target, the same two ways.
+    /** @type {Record<string, string|null>|null} */
+    this.defaultTargets = null;
+    /** @type {Record<string, number|null>|null} */
+    this.defaultIndexes = null;
     this.switchThreshold = 0.98;
     // The per-bucket table when the server sent one, so the attached dashboard
     // marks the same families blocked as the server's own TUI does.
@@ -286,14 +291,16 @@ export class RemoteAccountManager {
     // -1 when the payload names an account that is no longer listed: nothing is
     // marked current, which is the truth, rather than defaulting to the first row.
     this.currentIndex = this.accounts.findIndex(a => a.name === text(status?.currentAccount, NAME_MAX));
-    const perProvider = status?.currentAccounts;
-    this.currentAccounts = perProvider && typeof perProvider === 'object' && !Array.isArray(perProvider)
-      ? Object.fromEntries(Object.entries(perProvider).map(([p, name]) => [p, name == null ? null : text(name, NAME_MAX)]))
+    // Anything but an object reads as absent.
+    const byProvider = (/** @type {unknown} */ table, /** @type {(v: any) => any} */ read) => table && typeof table === 'object' && !Array.isArray(table)
+      ? Object.fromEntries(Object.entries(table).map(([p, v]) => [p, read(v)]))
       : null;
-    const indexes = status?.currentIndexes;
-    this.currentIndexes = indexes && typeof indexes === 'object' && !Array.isArray(indexes)
-      ? Object.fromEntries(Object.entries(indexes).map(([p, i]) => [p, Number.isInteger(i) && i >= 0 && i < this.accounts.length ? i : null]))
-      : null;
+    const nameOf = (/** @type {unknown} */ name) => name == null ? null : text(name, NAME_MAX);
+    const indexOf = (/** @type {any} */ i) => Number.isInteger(i) && i >= 0 && i < this.accounts.length ? i : null;
+    this.currentAccounts = byProvider(status?.currentAccounts, nameOf);
+    this.currentIndexes = byProvider(status?.currentIndexes, indexOf);
+    this.defaultTargets = byProvider(status?.defaultTargets, nameOf);
+    this.defaultIndexes = byProvider(status?.defaultIndexes, indexOf);
     if (status?.switchThreshold != null) this.switchThreshold = status.switchThreshold;
     this.switchThresholds = status?.switchThresholds || null;
 
@@ -359,6 +366,27 @@ export class RemoteAccountManager {
     if (name == null) return null;
     const idx = this.accounts.findIndex(a => a.name === name && providerOf(a) === provider);
     return idx >= 0 ? idx : null;
+  }
+
+  /** Mirrors AccountManager.defaultIndexFor: by `defaultIndexes`. A server
+   * without it sends names (`defaultTargets`), followed when one row answers to
+   * the name; an older one sends neither, and the cursor stands in. */
+  defaultIndexFor(/** @type {string} */ provider) {
+    if (this.defaultIndexes && provider in this.defaultIndexes) return this.defaultIndexes[provider];
+    if (!this.defaultTargets || !(provider in this.defaultTargets)) return this.currentIndexFor(provider);
+    const name = this.defaultTargets[provider];
+    if (name == null) return null;
+    // An API key serves either pool, so it answers to a Codex target as well.
+    const rows = this.accounts.flatMap((a, i) => a.name === name && canServeProvider(a, provider) ? [i] : []);
+    return rows.length > 1 ? this.currentIndexFor(provider) : rows[0] ?? null;
+  }
+
+  /** Mirrors AccountManager.fallbackIndexFor, by the `fallbackTier` each account
+   * in the payload carries. */
+  fallbackIndexFor(/** @type {string} */ provider) {
+    const index = this.currentIndexFor(provider);
+    const tier = index == null ? null : this.accounts[index]?.fallbackTier;
+    return tier === 'free' || tier === 'paid' ? index : null;
   }
 
   /** The account index a request for `model` would land on, from the route
