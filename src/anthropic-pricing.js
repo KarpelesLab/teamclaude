@@ -6,11 +6,14 @@
 // replies this proxy served, and it is only as current as this table.
 //
 // Source: https://platform.claude.com/docs/en/about-claude/pricing, read
-// 2026-11-06. USD per million tokens, standard (global) routing, standard tier.
+// 2026-11-06 (the Fable 5.2, Opus 5.6 and Sonnet 5.6 rows, their fast-mode
+// prices included, 2026-12-28). USD per million tokens, standard (global)
+// routing, standard tier.
 // The cache columns are the page's own figures ("5m writes", "1h writes",
 // "Hits and refreshes"), not a multiplier applied here: the read multiplier is
-// 0.1x on most models but 0.05x on Opus 5.5 and Sonnet 5.5 and 0.025x on
-// Fable 5.1 and Mythos 5.1, so deriving it would be one more thing to get wrong.
+// 0.1x on most models but 0.05x on Opus 5.6, Opus 5.5, Sonnet 5.6 and Sonnet
+// 5.5 and 0.025x on Fable 5.2, Fable 5.1 and Mythos 5.1, so deriving it would be
+// one more thing to get wrong.
 //
 // A model missing from this table is never priced as zero or guessed from a
 // sibling: the reply is counted as unpriced and the estimate is marked
@@ -23,8 +26,11 @@
 
 /** @type {Record<string, ModelPrice>} */
 const PRICES = {
+  'claude-fable-5-2': { input: 8, output: 40, cacheWrite5m: 10, cacheWrite1h: 16, cacheRead: 0.2, fast: { input: 16, output: 80 } },
   'claude-fable-5-1': { input: 10, output: 50, cacheWrite5m: 12.5, cacheWrite1h: 20, cacheRead: 0.25 },
+  'claude-opus-5-6': { input: 4, output: 20, cacheWrite5m: 5, cacheWrite1h: 8, cacheRead: 0.2, fast: { input: 8, output: 40 } },
   'claude-opus-5-5': { input: 4, output: 20, cacheWrite5m: 5, cacheWrite1h: 8, cacheRead: 0.2, fast: { input: 8, output: 40 } },
+  'claude-sonnet-5-6': { input: 2, output: 10, cacheWrite5m: 2.5, cacheWrite1h: 4, cacheRead: 0.1 },
   'claude-sonnet-5-5': { input: 2, output: 10, cacheWrite5m: 2.5, cacheWrite1h: 4, cacheRead: 0.1 },
   // Priced by prompt length: a prompt over 100,000 tokens (input, cache reads
   // and cache writes together) pays the second row for the whole request.
