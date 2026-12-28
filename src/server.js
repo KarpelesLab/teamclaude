@@ -3064,9 +3064,13 @@ function answeredStatus(status) {
 // would let a healthy trickle reset the streak of a session that is getting
 // nothing. Measured before this guard: ten failed completions interleaved with
 // their count_tokens calls reported a streak of one.
+//
+// A turn of a message thread sent to `/v1/messages/threads/{id}/messages` is a
+// completion too.
 function isCompletionPath(url) {
   const path = String(url || '').split('?')[0];
-  return path.endsWith('/v1/messages') || path.endsWith('/responses');
+  return path.endsWith('/v1/messages') || path.endsWith('/responses')
+    || /\/v1\/messages\/threads\/[^/]+\/messages$/.test(path);
 }
 
 /**
