@@ -106,11 +106,17 @@ export class QuotaWindows {
 
   /**
    * A reset with no record, as an older version stores it, was stated with the
-   * reading beside it.
+   * reading beside it, unless it had already passed when that reading was
+   * seen: that reading is the next window's, and the passed reset cannot end
+   * it (#855). An older version saved such a pair when no sweep ran between.
    * @param {string} key @returns {WindowRecord}
    */
   #record(key) {
-    return this.q.resetMarks?.[key] ?? { own: this.#last(key), ownAt: this.#seen(key), high: null, passedLast: false };
+    const saved = this.q.resetMarks?.[key];
+    if (saved) return saved;
+    const own = this.#last(key);
+    const seen = this.#seen(key);
+    return { own, ownAt: own != null && seen != null && own <= seen ? null : seen, high: null, passedLast: false };
   }
 
   /** @param {string} key @param {number|null} last @param {WindowRecord|null} record */

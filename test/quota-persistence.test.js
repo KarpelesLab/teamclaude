@@ -286,6 +286,19 @@ test('a restored window whose reset already passed is cleared on first use', () 
   assert.equal(am.accounts[0].quota.unified7d, null); // ...then cleared as stale
 });
 
+test('an older row whose spent reading came in after its reset passed restores as held', () => {
+  // Saved by a version with no reset records, with no sweep between the reset
+  // passing and the reading: that reading belongs to the next week (#855).
+  const now = Date.now();
+  const am = new AccountManager([oauth('a', { accountUuid: 'p1' })], 0.98);
+  am.restoreQuotaState([
+    { accountUuid: 'p1', quota: { unified7d: 0.99, unified7dReset: now - 2 * 3600_000, unified7dSeenAt: now - 3600_000 } },
+  ]);
+  am.refreshExpiredQuotas();
+  assert.equal(am.accounts[0].quota.unified7d, 0.99, 'the passed reset does not erase the later reading');
+  assert.equal(am.unavailableReason(am.accounts[0]), 'quota');
+});
+
 test('a limit of 0 in a state file is not restored, nor its remaining; a positive pair is', () => {
   // Written by a version that stored any limit upstream sent: restored as-is, it
   // handed 1 - 0/0 = NaN back to every standard-quota reader.
