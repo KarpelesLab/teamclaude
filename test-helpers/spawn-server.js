@@ -218,7 +218,7 @@ export async function spawnServer({ config: buildConfig, dir, env = {}, args = [
     // Status is asked only once the child says it holds the port. Before that
     // the port may be a neighbor's, and a stub there would count the polls as
     // requests. Readiness is then a status reply carrying the child's OWN pid.
-    const status = await bound && await waitForStatus(port, s => s?.server?.pid === child.pid, { stopWhen: () => done });
+    const status = await bound && await waitForStatus(port, s => s?.server?.pid === child.pid, { stopWhen: () => done, fresh: sharedPort != null });
     signal?.removeEventListener('abort', onAbort);
     // An abort that came as the child's ready reply arrived has begun stopping
     // it: reject rather than hand back a child on its way out.
