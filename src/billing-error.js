@@ -5,7 +5,7 @@ const INSPECTION_LIMIT = 64 * 1024;
  * replays every byte so other errors can be relayed unchanged.
  * @param {ReadableStream<Uint8Array>|null} body
  */
-export async function inspectBillingError(body) {
+export async function inspectBillingError(body, status = 0) {
   if (!body) return { billingError: false, body };
   const reader = body.getReader();
   /** @type {Uint8Array[]} */
@@ -30,7 +30,9 @@ export async function inspectBillingError(body) {
     try {
       const data = JSON.parse(Buffer.concat(chunks, length).toString('utf8'));
       const error = data?.error;
-      billingError = data?.type === 'error' && (error?.type === 'billing_error'
+      const creditsSpent = status === 402 && error?.code === 402 && typeof error.message === 'string'
+        && /insufficient credits|requires more credits|out of credits/i.test(error.message);
+      billingError = creditsSpent || data?.type === 'error' && (error?.type === 'billing_error'
         || (error?.type === 'invalid_request_error' && typeof error.message === 'string'
           && error.message.startsWith('Your credit balance is too low to access the Anthropic API.')));
     } catch { billingError = false; }

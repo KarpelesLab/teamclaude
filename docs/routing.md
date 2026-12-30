@@ -61,7 +61,7 @@ Reacting the wrong way to either one makes things worse, so they are handled sep
 
   Not every headerless 429 is a refusal, which is why the retry is there at all. Observed on one fleet over 32 minutes: Fable requests drew one about every 8 minutes — none on any other model, Codex included — consecutive refusals arrived 0.6-0.8s apart, they started from four different accounts, and the client's own retry usually succeeded. Those are transients the retry now absorbs. Left to the client, they surfaced as `Waiting for API response · will retry in 2m 38s` with nothing written to the session transcript to explain the pause. The 2s is chosen against those numbers rather than measured from them — above the gap the hop already failed across, far below the client's own backoff — which is why it is tunable.
 
-- A **failure reported inside a 200** is the Responses API's spelling of the same thing: the stream opens with a 200, and the refusal (`server_is_overloaded` — "Selected model is at capacity") arrives as an `error` or `response.failed` event in the body before any output. On a Codex pool this is how every refusal arrives, so a status-keyed failover never saw one. TeamClaude reads the head of every streaming reply before its headers go out: while only lifecycle events (`response.created`, `response.queued`, `response.in_progress`) have been seen it keeps reading, and the first other event decides. A `response.failed` or `error` whose code names the provider rather than the request — `server_is_overloaded`, `server_error`, `rate_limit_exceeded`, or Anthropic's `overloaded_error` — takes **one** hop to a sibling, on the same budget and for the same reason as the 5xx hop below. Anything else (a delta, `invalid_prompt`, Anthropic's `message_start`) releases the stream untouched, with the bytes already read replayed ahead of the rest so the client sees an unbroken body. The hold is bounded by 256 KiB (`TEAMCLAUDE_STREAM_PEEK_BUDGET_BYTES`; the lifecycle envelopes echo the whole request back) and by 10s (`TEAMCLAUDE_STREAM_PEEK_HOLD_MS`); on either bound the stream is released as-is, so a slow first token is never held hostage. A failure that follows real output is a stream that broke after committing, and committed output has no retry behind it.
+- A **failure reported inside a 200** is the Responses API's spelling of the same thing: the stream opens with a 200, and the refusal (`server_is_overloaded` — "Selected model is at capacity") arrives as an `error` or `response.failed` event in the body before any output. On a Codex pool this is how every refusal arrives, so a status-keyed failover never saw one. TeamClaude reads the head of every streaming reply before its headers go out: while only lifecycle events (`response.created`, `response.queued`, `response.in_progress`) have been seen it keeps reading, and the first other event decides. A `response.failed` or `error` whose code names the provider rather than the request — `server_is_overloaded`, `server_error`, `rate_limit_exceeded`, or Anthropic's `overloaded_error` — takes **one** hop to a sibling, on the same budget and for the same reason as the 5xx hop below. An explicit Codex `usage_limit_reached` before output can continue to further eligible accounts, trying each once. Anything else (a delta, `invalid_prompt`, Anthropic's `message_start`) releases the stream untouched, with the bytes already read replayed ahead of the rest so the client sees an unbroken body. The hold is bounded by 256 KiB (`TEAMCLAUDE_STREAM_PEEK_BUDGET_BYTES`; the lifecycle envelopes echo the whole request back) and by 10s (`TEAMCLAUDE_STREAM_PEEK_HOLD_MS`); on either bound the stream is released as-is, so a slow first token is never held hostage. A failure that follows real output is a stream that broke after committing, and committed output has no retry behind it.
 
 Rotating on a rate-limit 429 would just move the burst to the next account and throw away the first account's prompt cache.
 
@@ -92,12 +92,27 @@ also includes both headers; request-scoped model refusals keep their existing
 backoff behavior. Clients that understand these reset headers can schedule a
 retry instead of asking for a manual restart.
 
+Codex can report a reset in a structured usage error via `resets_at` or
+`resets_in_seconds`, including in a stream before output. A shorter
+`retry-after` cannot bring that reset forward. A spent model-family weekly
+window contributes its reset to this request and leaves other models available.
+Each account's own switch thresholds determine which windows block it.
+
+When the pool runs out, the proxy reports the first compatible quota reset
+as `error.type` `usage_limit_reached` with `resets_at` (epoch seconds) and
+`resets_in_seconds`. The `x-codex-primary-*` headers report one full window
+ending at that reset. The secondary window is zeroed to clear any stale
+reading. This lets Codex end the turn promptly and gives T3 Code the pool's
+reset for scheduling. Plans that refused the model are excluded. Routing and
+credential cooldowns alone do not produce a Codex quota reading. With no
+known clock, Codex gets a retryable `rate_limit_error`.
+
 ## Billing refusals
 
 An HTTP `400` with Anthropic's `invalid_request_error` message beginning
 `Your credit balance is too low to access the Anthropic API.`, or an HTTP
 `400` or `402` with a structured `billing_error`, excludes that account from
-automatic rotation for five minutes. The request fails over immediately,
+automatic rotation for five minutes. The same applies to an OpenRouter-style HTTP 402 with numeric `error.code` 402 and a message reporting insufficient credits. The request fails over immediately,
 including to [subscription usage credits] when the existing fallback policy
 allows them. Other validation errors pass through unchanged. A request
 pinned to one account is not moved; one pinned to a
@@ -455,6 +470,22 @@ Despite the setting's name, drain mode does not distribute. Sessions are handled
 The Claude and Codex pools are ranked separately, each within its own provider partition. API-key and third-party backend accounts follow the same rules in whichever partition they belong to; an account that reports no weekly reset ranks as unknown, so give a metered key a higher `priority` number if it should only serve as a fallback. The [one failover hop](#one-failover-hop-on-a-rate-limit) after a 429 or 5xx works as before, and its target is picked in the same order. [Expiry-pressure routing](#expiry-pressure-routing) does not apply in drain mode: the order above replaces it.
 
 **Reading the result.** `teamclaude status` reads `drain` on its Sessions line, and the TUI header shows `drain`. `/teamclaude/status` adds `drainQueue`, the order per provider (`anthropic`, `codex`) for a request with no model-specific bucket, holding only accounts that can serve right now, with the account the next request goes to first: the one in use, unless an account that qualifies to displace it can serve. Each account row also gets `drainRank`, its 1-based place in its provider's queue. Both are `null` in every other mode.
+
+### Most remaining quota
+
+Run `teamclaude distribute remaining` or set `"distributeSessions": "remaining"`.
+New conversations and requests without a session start with the most quota left
+in the eligible priority tier. The tightest reported limit wins within each
+account (5-hour, weekly, model family, token, request or backend utilization).
+For example, 20% weekly usage and 90% session usage leave 10% available.
+For Codex, the ranking includes the active model bucket when its mapping is known.
+This compares percentages across plans. Missing readings count as zero used,
+and ties use the usual rotation order. Expiry pressure only breaks ties.
+
+A conversation stays on its account until it becomes unavailable. Quota
+refusals try the next eligible account for the same request. Provider boundaries,
+routes, explicit pins and spending rules still apply. A single eligible account
+has no fallback. The proxy keeps the requested model.
 
 ### Load distribution
 

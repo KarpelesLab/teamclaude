@@ -216,7 +216,7 @@ const THRESHOLD_USAGE = [
   'server immediately.',
 ].join('\n');
 
-const DISTRIBUTE_USAGE = 'Usage: teamclaude distribute <on|off|adaptive|affinity|drain|load>';
+const DISTRIBUTE_USAGE = 'Usage: teamclaude distribute <on|off|adaptive|affinity|drain|load|remaining>';
 
 const ROUTING_USAGE = [
   'Usage: teamclaude routing <account-name|email> [--check]      (show the account\'s routing; --check tests it)',
@@ -3453,7 +3453,7 @@ async function distributeCommand() {
 
   if (arg === undefined) {
     console.log(`Session distribution: ${current}`);
-    console.log('Set with: teamclaude distribute <on|off|adaptive|affinity|drain|load>');
+    console.log('Set with: teamclaude distribute <on|off|adaptive|affinity|drain|load|remaining>');
     console.log('On: each session stays on its account for cache reuse, and new sessions spread');
     console.log('across equal-priority accounts by load. Off: quota-driven rotation only.');
     console.log('Adaptive: spread by remaining weekly credit and load rather than evenly, so the');
@@ -3462,6 +3462,7 @@ async function distributeCommand() {
     console.log('conversation stays on its account until that account is out of usage.');
     console.log('Drain: no spreading; all sessions use the account whose weekly quota resets');
     console.log('soonest until it runs out, then the next closest to its reset.');
+    console.log('Remaining: start with the most quota left and stay until unavailable.');
     console.log('Load: spread new sessions by the requests each account served in the last ten');
     console.log('minutes rather than by session count.');
     return;
@@ -3473,6 +3474,7 @@ async function distributeCommand() {
   else if (arg === 'adaptive') next = 'adaptive';
   else if (arg === 'affinity') next = 'affinity';
   else if (arg === 'drain') next = 'drain';
+  else if (arg === 'remaining') next = 'remaining';
   else if (arg === 'load') next = 'load';
   if (!next) {
     console.error(DISTRIBUTE_USAGE);
@@ -4307,10 +4309,11 @@ Commands:
                       user:pass@ auth; 'none' clears it (also: login --routing)
   threshold [pct]     Utilization at which rotation leaves an account (1-100);
                       per bucket with 'unified7d=90', and '=default' drops one
-  distribute [on|off|adaptive|affinity|drain|load]
+  distribute [on|off|adaptive|affinity|drain|load|remaining]
                       Spread new sessions across equal-priority accounts, each
                       pinned to its own for cache reuse (off by default);
                       'adaptive' spreads by remaining weekly credit and load;
+                      'remaining' starts with the most available quota;
                       'drain' uses the soonest-resetting account until it
                       runs out, then the next;
                       'load' places each new session on the account that served

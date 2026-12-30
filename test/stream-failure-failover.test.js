@@ -183,6 +183,21 @@ test('a refusal reported inside a 200 stream hops once to a sibling', async (t) 
   });
 });
 
+// The account's own usage limit, reported the same way. The sibling has its own
+// allowance, so this is the refusal a second account is most likely to answer.
+test('a usage limit reported inside a 200 stream hops to a sibling', async (t) => {
+  const SPENT = { type: 'response.failed', sequence_number: 2, response: { id: 'resp_1', object: 'response', status: 'failed', error: { code: 'usage_limit_reached', message: 'The usage limit has been reached' }, usage: null } };
+  await withFleet(t, ['one', 'two', 'three'], (acct, res, seen) => {
+    sseHead(res);
+    if (seen.length < 3) return res.end(sse(CREATED, SPENT));
+    res.end(sse(CREATED, DELTA, COMPLETED));
+  }, async ({ proxyPort, seen, ended }) => {
+    const { body } = await codexPost(proxyPort, ended);
+    assert.equal(new Set(seen).size, 3, 'both spent siblings were skipped');
+    assert.equal(body, sse(CREATED, DELTA, COMPLETED), "the client reads exactly the sibling's stream");
+  });
+});
+
 // (b) One hop, not a walk of the fleet: a second account refusing the same way
 // is the provider talking, and every further attempt would only spend another
 // account's cache to learn it. The last stream is relayed as upstream sent it.
@@ -602,5 +617,57 @@ for (const [what, provider, events, usable] of [
       const end = am.endSession.bind(am);
       am.endSession = (key, ok) => { outcomes.push(ok); return end(key, ok); };
     }, () => assert.deepEqual(outcomes, [usable]));
+  });
+}
+
+for (const stream of [false, true]) {
+  for (const shortFirst of [false, true]) {
+    test(`Codex pool uses the earliest body reset (stream=${stream}, short first=${shortFirst})`, async t => {
+      const now = Math.floor(Date.now() / 1000);
+      await withFleet(t, ['one', 'two'], (_acct, res, seen) => {
+        const short = (seen.length === 1) === shortFirst;
+        if (shortFirst) res.setHeader('retry-after', '30');
+        const error = { type: 'usage_limit_reached', code: 'usage_limit_reached',
+          ...(short ? { resets_at: now + 600 } : { resets_at: now * 1000, resets_in_seconds: 7200 }) };
+        if (stream) {
+          sseHead(res);
+          res.end(sse(CREATED, { type: 'response.failed', response: { error } }));
+        } else {
+          res.writeHead(429, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error }));
+        }
+      }, async ({ am, proxyPort, seen, ended }) => {
+        const { status, body } = await codexPost(proxyPort, ended);
+        assert.equal(status, 429);
+        assert.equal(new Set(seen).size, 2);
+        const { error } = JSON.parse(body);
+        assert.equal(error.type, 'usage_limit_reached');
+        assert.equal(error.resets_at, now + 600);
+        assert.ok(am.accounts[shortFirst ? 1 : 0].rateLimitedUntil >= (now + 7200) * 1000);
+      });
+    });
+  }
+}
+
+for (const stream of [false, true]) {
+  test(`a Codex family refusal retains its reset without parking other models (stream=${stream})`, async t => {
+    const reset = Math.floor(Date.now() / 1000) + 7200;
+    await withFleet(t, ['one', 'two'], (_acct, res) => {
+      res.writeHead(stream ? 200 : 429, {
+        'content-type': stream ? 'text/event-stream' : 'application/json',
+        'x-codex-active-limit': 'premium',
+        'x-codex-premium-secondary-used-percent': '100',
+        'x-codex-premium-secondary-window-minutes': '10080',
+        'x-codex-premium-secondary-reset-at': String(reset),
+      });
+      const error = { type: 'usage_limit_reached', code: 'usage_limit_reached' };
+      res.end(stream ? sse({ type: 'error', error }) : JSON.stringify({ error }));
+    }, async ({ am, proxyPort, seen, ended }) => {
+      const { status, body } = await codexPost(proxyPort, ended);
+      assert.equal(status, 429);
+      assert.equal(seen.length, 2);
+      assert.ok(am.accounts.every(a => a.status === 'active' && !a.rateLimitedUntil));
+      assert.equal(JSON.parse(body).error.resets_at, reset);
+    });
   });
 }

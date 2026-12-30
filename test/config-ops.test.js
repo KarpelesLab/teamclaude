@@ -133,8 +133,10 @@ test('distribution stores what the router reads and reports whether it changed',
   assert.equal(setDistribution(config, 'load'), true);
   assert.equal(config.distributeSessions, 'load');
   assert.equal(setDistribution(config, 'load'), false);
+  assert.equal(setDistribution(config, 'remaining'), true);
+  assert.equal(config.distributeSessions, 'remaining');
 
-  refused(() => setDistribution(config, 'sometimes'), /off, even, adaptive, affinity, drain or load/);
+  refused(() => setDistribution(config, 'sometimes'), /off, even, adaptive, affinity, drain, load or remaining/);
 });
 
 test('a route is added, then replaced in place under the same name', () => {

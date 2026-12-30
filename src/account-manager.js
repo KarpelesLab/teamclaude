@@ -72,11 +72,12 @@ export function distributionMode(setting) {
     if (value === 'adaptive') return 'adaptive';
     if (value === 'affinity') return 'affinity';
     if (value === 'drain') return 'drain';
+    if (value === 'remaining') return 'remaining';
     if (value === 'load') return 'load';
     if (['off', 'false', 'no', '0'].includes(value)) return 'off';
     if (!EVEN_SPELLINGS.includes(value) && !warnedDistributeValues.has(value)) {
       warnedDistributeValues.add(value);
-      console.warn(`[TeamClaude] distributeSessions: unrecognised value ${JSON.stringify(setting)}, distributing evenly (valid: true, false, "adaptive", "affinity", "drain", "load")`);
+      console.warn(`[TeamClaude] distributeSessions: unrecognised value ${JSON.stringify(setting)}, distributing evenly (valid: true, false, "adaptive", "affinity", "drain", "load", "remaining")`);
     }
     return 'even';
   }
@@ -947,7 +948,7 @@ export class AccountManager {
     // there is one record per fleet. Empty and unread unless the setting is on.
     /** @type {CompactAsks} */
     this.compactAsks = new CompactAsks();
-    // 'off' | 'even' | 'adaptive' | 'affinity' | 'drain' | 'load'. `distributeSessions`
+    // 'off' | 'even' | 'adaptive' | 'affinity' | 'drain' | 'load' | 'remaining'. `distributeSessions`
     // stays a boolean beside it ("is distribution on at all") because the status
     // readout, the TUI header and the remote dashboard all ask only that
     // question. 'drain' answers no: it routes sessions as 'off' does.
@@ -2712,6 +2713,7 @@ export class AccountManager {
    * @returns {Record<string, any>|null}
    */
   _selectUntagged(exclude, model, advisorModel) {
+    if (this.distributionMode === 'remaining') return this._pickBestAvailable(exclude, model, advisorModel);
     const banded = this._bandedCandidates(exclude, model, advisorModel);
     if (banded.length === 0) return null;
     const topPriority = Math.min(...banded.map(a => a.priority || 0));
@@ -2759,7 +2761,7 @@ export class AccountManager {
       // conversation to stay put until the account is out of usage. A pin past
       // its threshold that the preference may spend on still serves; its turn
       // records the fallback episode the same way as the pin below does.
-      if (this.distributionMode === 'affinity') {
+      if (this.distributionMode === 'affinity' || this.distributionMode === 'remaining') {
         if (fallback) {
           this._noteFallback(this._cursorKey(model, null, this._selectingProvider ?? DEFAULT_PROVIDER),
             { account: pinned, paid: fallback === 'paid' }, model, false, advisorModel, true);
@@ -2925,6 +2927,7 @@ export class AccountManager {
    * @param {boolean} [announce]
    * @returns {Record<string, any>|null} */
   _pickLeastLoaded(exclude = null, model = null, advisorModel = null, purpose = 'placement', announce = false) {
+    if (this.distributionMode === 'remaining') return this._pickBestAvailable(exclude, model, advisorModel);
     if (this.distributionMode === 'load') {
       return this._pickLeastLoadedEven(exclude, model, advisorModel, { byRequests: true });
     }
@@ -3152,7 +3155,7 @@ export class AccountManager {
    * @param {*} [model]
    * @param {*} [advisorModel] */
   affinityPinHolds(pinKey, accountIndex, model = null, advisorModel = null) {
-    if (this.distributionMode !== 'affinity' || !pinKey) return false;
+    if ((this.distributionMode !== 'affinity' && this.distributionMode !== 'remaining') || !pinKey) return false;
     if (!this.sessionTracker.pinnedAccounts(pinKey).includes(accountIndex)) return false;
     const account = this.accounts[accountIndex];
     if (!account) return false;
@@ -3171,7 +3174,7 @@ export class AccountManager {
    * @param {*} [model]
    * @param {*} [advisorModel] */
   affinityPinnedElsewhere(pinKey, accountIndex, model = null, advisorModel = null) {
-    if (this.distributionMode !== 'affinity' || !pinKey) return false;
+    if ((this.distributionMode !== 'affinity' && this.distributionMode !== 'remaining') || !pinKey) return false;
     return this.sessionTracker.pinnedAccounts(pinKey)
       .some(idx => idx !== accountIndex && this.affinityPinHolds(pinKey, idx, model, advisorModel));
   }
@@ -3640,6 +3643,7 @@ export class AccountManager {
     if (manual?.fallback) return manual.account.index;
     const extra = this._preferredExtraUsage(excluded, model, null, provider);
     if (extra) return this._pickFallback(extra, model, provider, null, true)?.account.index ?? null;
+    if (this.distributionMode === 'remaining') return this._pickBestAvailable(excluded, model)?.index ?? null;
     const currentIndex = this._currentIndexForProvider(provider);
     const current = this.accounts[currentIndex];
     // Drain mode's walk, read without moving anything: the scope's resting
@@ -4530,7 +4534,7 @@ export class AccountManager {
       const pinned = this.accounts[idx];
       if (!pinned || exclude?.has(idx)) continue;
       if (this.unavailableReason(pinned, model, advisorModel) !== 'cordoned') continue;
-      if (this.distributionMode === 'affinity') return pinned;
+      if (this.distributionMode === 'affinity' || this.distributionMode === 'remaining') return pinned;
       if (this.expiryRouting?.enabled && this.expiryRouting?.preempt
           && this._pinRolledOver(sessionId, pinned, model)) return null;
       const betterExists = this.accounts.some(a =>
@@ -6253,6 +6257,16 @@ export class AccountManager {
     return weekly == null ? null : Math.round(weekly * 100);
   }
 
+  /** Tightest known utilization for a new conversation.
+   * @param {Record<string, any>} account @param {string|null} model @param {number} now */
+  _placementUsage(account, model, now) {
+    const q = account.quota;
+    const slug = model && q.codexModelLimits?.[safeLine(model, 64).toLowerCase()];
+    const bucket = slug && q.codexModelBuckets?.[slug];
+    const used = bucket && (bucket.resetAt == null || bucket.resetAt > now) ? bucket.utilization : 0;
+    return Math.max(this._maxUtilization(account, model), q.backend?.utilization ?? 0, used ?? 0);
+  }
+
   /**
    * Pick the best available account by selection order, WITHOUT mutating state:
    *   1. lowest `priority` value (operator-controlled; default 0, lower = preferred)
@@ -6282,11 +6296,14 @@ export class AccountManager {
     if (this.distributionMode === 'drain') return this._drainOrder(exclude, model, advisorModel)[0] ?? null;
     /** @type {Record<string, any>|null} */
     let best = null;
+    let bestUsed = Infinity;
     let bestPriority = Infinity;
     let bestPressure = Infinity;
     let bestReset = Infinity;
 
-    const candidates = this._bandedCandidates(exclude, model, advisorModel);
+    const candidates = this.distributionMode === 'remaining'
+      ? this._availableCandidates(exclude, model, advisorModel)
+      : this._bandedCandidates(exclude, model, advisorModel);
     // One clock for every candidate, as in _pickLeastLoaded.
     const now = Date.now();
     const pressures = this._rankedPressures(candidates, model, now);
@@ -6304,7 +6321,11 @@ export class AccountManager {
       const better = this.preferSoonestWeeklyReset
         ? (weeklyReset < bestReset || (weeklyReset === bestReset && pressure < bestPressure))
         : (pressure < bestPressure || (pressure === bestPressure && weeklyReset < bestReset));
-      if (priority < bestPriority || (priority === bestPriority && better)) {
+      // Compare the tightest reported window, then use the usual reset order.
+      const used = this.distributionMode === 'remaining'
+        ? this._placementUsage(account, model, now) : 0;
+      if (priority < bestPriority || (priority === bestPriority && (used < bestUsed || (used === bestUsed && better)))) {
+        bestUsed = used;
         bestPriority = priority;
         bestPressure = pressure;
         bestReset = weeklyReset;
@@ -7666,7 +7687,7 @@ export class AccountManager {
   /**
    * Mark an account as rate-limited for a given duration.
    */
-  markRateLimited(accountIndex, retryAfterSeconds) {
+  markRateLimited(accountIndex, retryAfterSeconds, now = Date.now()) {
     const account = this.accounts[accountIndex];
     if (!account) return;
     // Same guard as pauseAccount: a NaN hold would throttle the account with a
@@ -7676,7 +7697,7 @@ export class AccountManager {
     // into a hold that lapses on its own.
     if (account.status === 'error') return;
     account.status = 'throttled';
-    account.rateLimitedUntil = Date.now() + (retryAfterSeconds * 1000);
+    account.rateLimitedUntil = now + (retryAfterSeconds * 1000);
     // Marks when the hold was (re-)armed: a revalidation probe is allowed only
     // after throttleProbeFloorMs from here, so a probe that 429s again pushes
     // the next probe out by a full floor rather than hammering upstream.
