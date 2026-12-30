@@ -35,6 +35,7 @@ test('Fable 5.2, Opus 5.6 and Sonnet 5.6 are priced, with or without a [1m] suff
   };
   const listed = [
     ['claude-fable-5-2', 8 + 40 * 2 + 0.2 * 3 + 10 * 4 + 16 * 5],
+    ['claude-mythos-5-2', 8 + 40 * 2 + 0.2 * 3 + 10 * 4 + 16 * 5],
     ['claude-opus-5-6', 4 + 20 * 2 + 0.2 * 3 + 5 * 4 + 8 * 5],
     ['claude-sonnet-5-6', 2 + 10 * 2 + 0.1 * 3 + 2.5 * 4 + 4 * 5],
   ];

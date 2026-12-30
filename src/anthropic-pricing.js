@@ -6,13 +6,13 @@
 // replies this proxy served, and it is only as current as this table.
 //
 // Source: https://platform.claude.com/docs/en/about-claude/pricing, read
-// 2026-11-06 (the Fable 5.2, Opus 5.6 and Sonnet 5.6 rows, their fast-mode
+// 2026-11-06 (the Fable 5.2, Mythos 5.2, Opus 5.6 and Sonnet 5.6 rows, their fast-mode
 // prices included, 2026-12-28). USD per million tokens, standard (global)
 // routing, standard tier.
 // The cache columns are the page's own figures ("5m writes", "1h writes",
 // "Hits and refreshes"), not a multiplier applied here: the read multiplier is
 // 0.1x on most models but 0.05x on Opus 5.6, Opus 5.5, Sonnet 5.6 and Sonnet
-// 5.5 and 0.025x on Fable 5.2, Fable 5.1 and Mythos 5.1, so deriving it would be
+// 5.5 and 0.025x on Fable 5.2, Mythos 5.2, Fable 5.1 and Mythos 5.1, so deriving it would be
 // one more thing to get wrong.
 //
 // A model missing from this table is never priced as zero or guessed from a
@@ -38,6 +38,7 @@ const PRICES = {
     input: 0.1, output: 0.5, cacheWrite5m: 0.125, cacheWrite1h: 0.2, cacheRead: 0.01,
     longContext: { over: 100_000, input: 0.5, output: 2.5, cacheWrite5m: 0.625, cacheWrite1h: 1, cacheRead: 0.05 },
   },
+  'claude-mythos-5-2': { input: 8, output: 40, cacheWrite5m: 10, cacheWrite1h: 16, cacheRead: 0.2, fast: { input: 16, output: 80 } },
   'claude-mythos-5-1': { input: 10, output: 50, cacheWrite5m: 12.5, cacheWrite1h: 20, cacheRead: 0.25 },
   'claude-fable-5': { input: 10, output: 50, cacheWrite5m: 12.5, cacheWrite1h: 20, cacheRead: 1 },
   'claude-mythos-5': { input: 10, output: 50, cacheWrite5m: 12.5, cacheWrite1h: 20, cacheRead: 1 },
