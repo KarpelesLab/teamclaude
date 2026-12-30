@@ -2,7 +2,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { createWriteStream, existsSync, readFileSync } from 'node:fs';
+import { chmodSync, createWriteStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import { join } from 'node:path';
 import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
@@ -13,6 +13,7 @@ import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
 import { createProxyServer, NO_USAGE_STORE, reloadedHeaderFlags, resolveAccountPin, SESSION_ID_SHAPE } from './server.js';
+import { defaultLogUploadDir } from './log-upload.js';
 import { openUsageStore, startTicks, closeUsageStore } from './usage/db.js';
 import { createDrainState, resolveDrainTimeoutSeconds } from './drain.js';
 import { compactBeforeSwitchStatus } from './compact-before-switch.js';
@@ -47,7 +48,7 @@ import { Prober, probeApplicable } from './prober.js';
 import { CreditMonitor } from './api-credit.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { redeemPolicyWarnings } from './codex-reset-policy.js';
-import { ClaudeResetRedeemer, expiringWindowWarning } from './claude-resets.js';
+import { ClaudeResetRedeemer, expiringTimingWarning, expiringWindowWarning } from './claude-resets.js';
 import { createResetActions } from './reset-actions.js';
 import { createDashboardLogin, WrongAccountError } from './dashboard-login.js';
 import { Warmer, warmApplicable } from './warmer.js';
@@ -431,6 +432,26 @@ async function serverCommand() {
   // --log-to <dir>
   const logTo = argValue('--log-to');
   if (logTo) config.logDir = logTo;
+
+  // --log-upload: ship the request logs to callback.net instead of keeping
+  // them (log-upload.js). The command line is the only switch: the logs hold
+  // full prompts and responses, so no config file can turn it on. They go to
+  // a private directory in the user's cache, the same at every start, so what
+  // a run left behind is sent by the next. It replaces --log-to and logDir for
+  // the run: those name a directory kept on purpose, and uploading deletes.
+  const logUpload = args.includes('--log-upload');
+  if (logUpload) {
+    const uploadDir = defaultLogUploadDir();
+    if (config.logDir && config.logDir !== uploadDir) {
+      console.error(`[TeamClaude] --log-upload: request logs go to ${uploadDir} for this run, not ${config.logDir}`);
+    }
+    config.logDir = uploadDir;
+    // Ours alone, so made private even if it already exists.
+    try {
+      mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
+      chmodSync(uploadDir, 0o700);
+    } catch { /* reported by createProxyServer, which switches logging off */ }
+  }
 
   // --activity-log <file>
   const activityLogPath = argValue('--activity-log') || null;
@@ -816,8 +837,12 @@ async function serverCommand() {
     for (const line of redeemPolicyWarnings(config)) console.error(line);
     // Read by the Claude redeemer's timed pass off this object per tick.
     config.autoRedeemExpiringMinutes = diskConfig.autoRedeemExpiringMinutes;
+    config.autoRedeemExpiringAnyUsage = diskConfig.autoRedeemExpiringAnyUsage === true;
+    config.autoRedeemExpiringTiming = diskConfig.autoRedeemExpiringTiming;
     const expiringOff = expiringWindowWarning(config);
     if (expiringOff) console.error(expiringOff);
+    const expiringTiming = expiringTimingWarning(config);
+    if (expiringTiming) console.error(expiringTiming);
     // Read by the prober off this object per cycle, like the switch above.
     config.probeDisabledAccounts = diskConfig.probeDisabledAccounts === true;
     config.blockedModels = Array.isArray(diskConfig.blockedModels) ? diskConfig.blockedModels : [];
@@ -912,6 +937,8 @@ async function serverCommand() {
   const claudeRedeemer = new ClaudeResetRedeemer(accountManager, { config, log: redeemerLog });
   const expiringWarning = expiringWindowWarning(config);
   if (expiringWarning) console.error(expiringWarning);
+  const timingWarning = expiringTimingWarning(config);
+  if (timingWarning) console.error(timingWarning);
   const resetActions = createResetActions({ accountManager, claudeRedeemer, codexRedeemer: redeemer });
 
   let tui = null;
@@ -1182,7 +1209,7 @@ async function serverCommand() {
     upsert: (/** @type {Record<string, any>} */ tokens, /** @type {{ account?: string|null }} */ { account = null } = {}) => upsertOAuthAccount(undefined, tokens, 'login', null, false, { fatal: false, notify: false, renew: account }),
     reload: reloadAccounts,
   });
-  const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, drain, usageStore });
+  const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, drain, usageStore, logUpload });
   // Said once, at start: a value that is set but cannot turn the drain on would otherwise
   // leave SIGTERM stopping at once with nothing to say why.
   const rawDrain = config.proxy?.drainTimeoutSeconds;
@@ -4128,6 +4155,11 @@ Options:
   --json JSON         Import from inline JSON (import), e.g.:
                       --json '{"accessToken":"...","refreshToken":"...","expiresAt":1234}'
   --log-to DIR        Log requests/responses to DIR (server, one file per request)
+  --log-upload        Diagnostics (server): log requests to a private directory
+                      (~/.cache/teamclaude/log-upload, replacing --log-to), bundle
+                      the logs into zips and upload them to callback.net, deleting
+                      them once sent; what a previous run left is sent at start.
+                      Sends full prompts and responses off this machine
   --activity-log FILE Append TUI activity lines to FILE (server; works in headless mode too)
   --headless          Run the server without the interactive TUI (for backgrounding)
   --no-mitm           (run) skip the forward proxy; route via ANTHROPIC_BASE_URL only
