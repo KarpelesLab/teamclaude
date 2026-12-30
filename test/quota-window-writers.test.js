@@ -6,8 +6,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { parse } from 'acorn';
 import { WINDOW_FIELDS } from '../src/quota-window.js';
+
+// acorn is a devDependency. The publish job runs the tests without installing
+// any package, so there this check is skipped; ci.yml installs it and runs it.
+/** @type {typeof import('acorn').parse | null} */
+const parse = await import('acorn').then(m => m.parse, () => null);
+const skip = parse ? false : 'acorn is not installed';
 
 const SRC = fileURLToPath(new URL('../src/', import.meta.url));
 const OWNER = 'quota-window.js';
@@ -181,17 +186,17 @@ function writesIn(text) {
     children(node).forEach(visit);
     stack.pop();
   };
-  visit(parse(text, { ecmaVersion: 'latest', sourceType: 'module', locations: true }));
+  visit(/** @type {NonNullable<typeof parse>} */ (parse)(text, { ecmaVersion: 'latest', sourceType: 'module', locations: true }));
   return [...found];
 }
 
-test('only the window owner writes what decides when a window ends', () => {
+test('only the window owner writes what decides when a window ends', { skip }, () => {
   const files = readdirSync(SRC, { recursive: true }).map(String).filter(f => /\.[cm]?js$/.test(f) && f !== OWNER);
   assert.ok(files.includes('account-manager.js'));
   assert.deepEqual(files.flatMap(f => writesIn(readFileSync(SRC + f, 'utf8')).map(w => `${f}:${w}`)), []);
 });
 
-test('every kind of write is found, for each field', () => {
+test('every kind of write is found, for each field', { skip }, () => {
   /** @type {Record<string, (f: string) => string>} */
   const writes = {
     'an assignment': f => `account.quota.${f} = v;`,
@@ -217,7 +222,7 @@ test('every kind of write is found, for each field', () => {
   assert.deepEqual(missed, []);
 });
 
-test('a write whose field is not written out is found', () => {
+test('a write whose field is not written out is found', { skip }, () => {
   const missed = [
     'account.quota[`${key}Reset`] = v;',
     'const q = account.quota; q[`${key}SeenAt`] = v;',
@@ -244,7 +249,7 @@ test('a write whose field is not written out is found', () => {
   assert.deepEqual(missed, []);
 });
 
-test('a read, a copy and another field are not writes', () => {
+test('a read, a copy and another field are not writes', { skip }, () => {
   const flagged = [
     'const end = account.quota.unified5hReset;',
     'if (account.quota.unified5h === v) use(account.quota[`${key}Reset`]);',
