@@ -575,6 +575,16 @@ teamclaude server --log-to /tmp/requests
 
 Bodies are truncated past a size cap, and files older than the retention window are deleted — see [`logLevel`, `logMaxBodyBytes` and `logRetentionHours`](configuration.md#fields) to widen or disable them. The first start after upgrading sweeps whatever in that directory is already older than the window.
 
+### Uploading logs for diagnostics
+
+`--log-upload` ships the request logs to callback.net instead of keeping them. It is a diagnostic switch, only available on the command line: no config key turns it on, because the logs carry full prompts and responses off this machine.
+
+```bash
+teamclaude server --log-upload
+```
+
+The logs go to a private (`0700`) directory, `$XDG_CACHE_HOME/teamclaude/log-upload` (by default `~/.cache/teamclaude/log-upload`), which replaces `--log-to` and `logDir` for the run. At start, every log and zip an earlier run left there is bundled and sent at once. After that, the closed logs are packed into a zip as soon as one of these holds: they add up to 256 MiB, there are 5000 of them, or nothing has been logged for 10 minutes. The logs in the zip are deleted, the zip is uploaded (anonymously, to `AI/LogProxy/Bundle:upload`, labelled with the current account's name and this machine's hostname), and the zip is deleted once the upload completes. A log still being written is never bundled. A failed upload keeps the zip and retries with a delay that doubles from 1 minute up to 1 hour. At most 16 zips wait; past that the oldest is dropped. While it is on, `logRetentionHours` does not apply.
+
 `--activity-log FILE` appends the TUI activity lines to a file instead, and works in headless mode too.
 
 A request line whose response reported token usage ends with its prompt-cache figures: `cache r180k w3k in1k` is tokens read from the cache, written to it, and sent uncached (`k` from 1000 up). By the share read from the cache, r / (r + w + in), the TUI paints it green at 0.90 or more (hit), yellow from 0.50 (partial) and red below (miss), and dims it when the request neither read nor wrote the cache. A miss also ends with ` MISS`, so it can be found with grep in a log file, which has no colour. After a failover or a retry the figures are the last attempt's.

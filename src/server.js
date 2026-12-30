@@ -47,6 +47,7 @@ import { recordRequest } from './usage/record.js';
 import { handleUsageRoute } from './usage/routes.js';
 import { limitCost } from './anthropic-pricing.js';
 import { clientLimitStatus, limitRefusal, weeklyLimitFor, WeeklyLimiter } from './usage/limits.js';
+import { REQUEST_LOG_NAME_RE, bundleLabel, markLogClosed, markLogOpen, startLogUploader } from './log-upload.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 
@@ -874,14 +875,16 @@ export function usageCallerLabel(client, isLocal, proxyConfig) {
  * @param {any} [sx]
  * @param {any} [clientUsage]
  * @param {any} [dimensionUsage]
- * @param {{ bindHost?: string|null, usageStore?: any, drain?: import('./drain.js').DrainState|null }} [opts]  `bindHost`: the address the caller
+ * @param {{ bindHost?: string|null, usageStore?: any, drain?: import('./drain.js').DrainState|null, logUpload?: boolean }} [opts]  `bindHost`: the address the caller
  *   binds, when it is not `config.proxy.host` (TEAMCLAUDE_HOST overrides it). The
  *   DNS-rebinding Host check accepts that address as naming this machine; given
  *   only the config value, a server bound off-box through the env var refused a
  *   key-less caller naming the very address it listens on (#423). `drain`: the drain state the caller
  *   also holds (drain.js), so a graceful shutdown waits on the same count the listener keeps.
+ *   `logUpload`: bundle and send the request logs instead of keeping them
+ *   (`--log-upload`, see log-upload.js); never read from the config.
  */
-export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, drain: sharedDrain = null, usageStore = NO_USAGE_STORE } = {}) {
+export function createProxyServer(accountManager, config, hooks = {}, sx = null, clientUsage = null, dimensionUsage = null, { bindHost = null, drain: sharedDrain = null, usageStore = NO_USAGE_STORE, logUpload = false } = {}) {
   // Weekly spend per client key (proxy.clientKeys[].weeklyUsd), one counter for
   // the server and its MITM listeners, picked up from usage history on start.
   const limiter = new WeeklyLimiter();
@@ -1784,7 +1787,18 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // rotating a growing file. Swept once at startup, because a backlog is usually
   // already sitting behind the restart that enables this, then on a timer. The
   // interval is unref'd so it never holds the process open.
-  if (logDir) {
+  // `--log-upload` (command line only, see log-upload.js): the logs are
+  // bundled and sent instead of kept, so there is nothing for the retention
+  // sweep to age out, and running both would race over the same files.
+  if (logUpload && !logDir) {
+    console.error('[TeamClaude] Log upload disabled: there is no usable log directory');
+  } else if (logUpload) {
+    console.log(`[TeamClaude] Log upload on: request logs in ${logDir} are bundled and sent to callback.net, then deleted`);
+    const uploader = startLogUploader(logDir, {
+      label: () => bundleLabel(accountManager.accounts?.[accountManager.currentIndex]?.name),
+    });
+    server.on('close', () => uploader.stop());
+  } else if (logDir) {
     const sweep = () => {
       // The message names the setting that stops it: the proxy self-updates, so
       // the first sweep can arrive with a release the operator never read about.
@@ -3881,7 +3895,8 @@ export function resolveMaxBodyBytes(config) {
 // The names openRequestLog writes, and nothing else. Deletion keys off this
 // pattern rather than off mtime so a file the logger did not create cannot
 // match: the directory is one the operator named, and may hold anything.
-const LOG_FILE_RE = /^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.(\d{3})_\d{5,}\.log$/;
+// Shared with the log uploader (log-upload.js), which ships the same files.
+const LOG_FILE_RE = REQUEST_LOG_NAME_RE;
 const LOG_SWEEP_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_LOG_RETENTION_HOURS = 72;
 
@@ -3961,7 +3976,12 @@ let logFileSeq = 0;
 function openRequestLog(logDir, _reqId, { level = DEFAULT_LOG_LEVEL, maxBodyBytes = DEFAULT_LOG_MAX_BODY_BYTES } = {}) {
   const filename = `${logTimestamp()}_${String(++logFileSeq).padStart(5, '0')}.log`;
   // 0600: the file holds the full request and response bodies.
-  const ws = createWriteStream(join(logDir, filename), { flags: 'a', mode: 0o600 });
+  const path = join(logDir, filename);
+  const ws = createWriteStream(path, { flags: 'a', mode: 0o600 });
+  // Registered before the first byte lands, and until the descriptor is
+  // closed: the log uploader never bundles a file this process is writing.
+  markLogOpen(path);
+  ws.on('close', () => markLogClosed(path));
   let ended = false;
   let failed = false;
   // Whether the last write was queued rather than flushed. The streaming path
