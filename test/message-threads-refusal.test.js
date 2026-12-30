@@ -77,6 +77,15 @@ test('only a completion is inspected', () => {
   assert.equal(refusesThreadContinue(body, thirdParty, '/v1/messages/batches'), false);
 });
 
+// The path Claude Code carries for a thread's own messages is a completion too.
+test('a continue sent to the path of its thread is refused too', () => {
+  const body = withThread({ type: 'continue', previous_message_id: 'msg_1' });
+  assert.equal(refusesThreadContinue(body, thirdParty, '/v1/messages/threads/msg_1/messages?beta=true'), true);
+  assert.equal(refusesThreadContinue(body, anthropic, '/v1/messages/threads/msg_1/messages'), false);
+  assert.equal(refusesThreadContinue(body, thirdParty, '/v1/messages/threads/msg_1'), false);
+  assert.equal(refusesThreadContinue(body, thirdParty, '/v1/messages/threads/msg_1/messages/count_tokens'), false);
+});
+
 // The outgoing address is built with `new URL`, which folds a backslash to a
 // slash, so a completion spelled either of these ways reaches the upstream as
 // /v1/messages and has to be classified as one here too.

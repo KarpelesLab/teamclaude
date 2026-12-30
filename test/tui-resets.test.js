@@ -60,6 +60,7 @@ function makeTUI({ resetActions, remote = false, accounts, resetNow = () => NOW 
       { name: 'key', index: 2, type: 'apikey', status: 'active', quota: {} },
     ],
     currentIndex: 0, switchThreshold: 0.98,
+    defaultIndexFor() { return 0; },
     getRoutes() { return []; },
     sessionStats() { return { active: 0, known: 0 }; },
     refreshExpiredQuotas() {},

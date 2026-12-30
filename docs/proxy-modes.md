@@ -34,6 +34,8 @@ Trusted-device enrollment always uses the client login, including with `proxy.co
 
 The privacy consents always use the client login too, including with `proxy.controlPlane: "pool"` or an account pin: Claude Code asks on its own, in the background and even from an idle session, whether a privacy checkup is due for the person signed in to it. An older proxy sent that request under a pooled account instead. A [long-lived login](accounts.md#long-lived-login) is inference-only and is answered 401 there; having no refresh token, it was taken out of rotation over that 401, with a token that still worked. The request then failed over to the next account, so a pool of long-lived logins lost every one of them to one checkup. Restarting the updated proxy puts those accounts back in rotation; no new login is needed.
 
+Claude Code's managed settings (`/api/claude_code/settings`) and Desktop organization bootstrap (`/v1/desktop/orgs/<org>/claude_code/bootstrap`) always use the signed-in client's credential, including with an account pin or `proxy.controlPlane: "pool"`. These requests can retrieve the client's organization settings even when the inference pool has no account available.
+
 ### Trust model
 
 - The CA is generated locally, stored in the config dir, and trusted **only** by the claude process you launch via `teamclaude run` (through `NODE_EXTRA_CA_CERTS`) — it is **never** added to your system trust store. The leaf private key is `0600`; the CA private key is never written to disk.

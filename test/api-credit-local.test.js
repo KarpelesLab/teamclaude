@@ -26,6 +26,37 @@ test('price keys: dated snapshots, context suffixes and -0 aliases fold onto the
   assert.equal(priceKey(null), null);
 });
 
+test('Fable 5.2, Opus 5.6 and Sonnet 5.6 are priced, with or without a [1m] suffix', () => {
+  // A different count per category (MTok), so two prices swapped within a row
+  // change the total. The pricing page, read 2026-12-28.
+  const usage = {
+    input_tokens: 1_000_000, output_tokens: 2_000_000, cache_read_input_tokens: 3_000_000,
+    cache_creation_input_tokens: 9_000_000, cache_creation: { ephemeral_5m_input_tokens: 4_000_000, ephemeral_1h_input_tokens: 5_000_000 },
+  };
+  const listed = [
+    ['claude-fable-5-2', 8 + 40 * 2 + 0.2 * 3 + 10 * 4 + 16 * 5],
+    ['claude-mythos-5-2', 8 + 40 * 2 + 0.2 * 3 + 10 * 4 + 16 * 5],
+    ['claude-opus-5-6', 4 + 20 * 2 + 0.2 * 3 + 5 * 4 + 8 * 5],
+    ['claude-sonnet-5-6', 2 + 10 * 2 + 0.1 * 3 + 2.5 * 4 + 4 * 5],
+  ];
+  for (const [model, usd] of /** @type {[string, number][]} */ (listed)) {
+    for (const id of [model, `${model}[1m]`]) {
+      const got = priceUsage(id, usage);
+      assert.ok(got.ok && close(got.costMinor, usd * 100), `${id}: ${JSON.stringify(got)}`);
+    }
+  }
+});
+
+test('fast mode on Fable 5.2 and Opus 5.6 is priced, on Sonnet 5.6 it is not', () => {
+  // Per MTok: fast input and output, the read multiplier on the fast input price.
+  const usage = { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_input_tokens: 1_000_000, speed: 'fast' };
+  const fable = priceUsage('claude-fable-5-2', usage);
+  assert.ok(fable.ok && close(fable.costMinor, (16 + 80 + 0.4) * 100), JSON.stringify(fable));
+  const opus = priceUsage('claude-opus-5-6', usage);
+  assert.ok(opus.ok && close(opus.costMinor, (8 + 40 + 0.4) * 100), JSON.stringify(opus));
+  assert.equal(priceUsage('claude-sonnet-5-6', usage).ok, false);
+});
+
 test('a reply is priced per token type, the 5m and 1h cache writes apart', () => {
   // Opus 5.5: $4 in, $20 out, $5 5m write, $8 1h write, $0.20 read, per MTok.
   const got = priceUsage('claude-opus-5-5', {
