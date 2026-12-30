@@ -2330,6 +2330,9 @@ const CONTROL_PLANE_PATHS = [
  * @param {Record<string, any>|null|undefined} config  read per request
  */
 function isClientCredentialPath(path, config) {
+  // Managed settings belong to the signed-in client and its organization.
+  // Even an opt-in pooled control plane must not select which policy applies.
+  if (path === '/api/claude_code/settings' || /^\/v1\/desktop\/orgs\/[^/]+\/claude_code\/bootstrap$/.test(path)) return true;
   const under = (/** @type {string[]} */ paths) => paths.some((p) => path.startsWith(p) || path === p.slice(0, -1));
   return under(CLIENT_CREDENTIAL_PATHS) || (config?.proxy?.controlPlane !== 'pool' && under(CONTROL_PLANE_PATHS));
 }
