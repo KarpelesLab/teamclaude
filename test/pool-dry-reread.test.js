@@ -33,7 +33,7 @@ function counting(/** @type {AccountManager} */ am, intervalMs = 300_000) {
   return { prober, read, opts };
 }
 
-test('a parked account is read, and read again only once its reading is a minute old', async () => {
+test('a parked account is read, and read again only once the next round is due', async () => {
   const am = new AccountManager([oauth('a')], 0.98);
   weekSpent(am.accounts[0]);
   const { prober, read } = counting(am);
@@ -59,6 +59,19 @@ test('concurrent refusals share one read', async () => {
   release();
   assert.deepEqual(await Promise.all([first, second]), [1, 1]);
   assert.deepEqual(read, ['t-a']);
+});
+
+test('one round for the whole pool, not one per request', async () => {
+  const am = new AccountManager([oauth('a'), oauth('b')], 0.98);
+  const { prober, read } = counting(am);
+  assert.equal(await prober.rereadForPool([am.accounts[0]]), 1);
+  // Another refusal right after, about the other account: no round is due.
+  assert.equal(await prober.rereadForPool([am.accounts[1]]), 0);
+  assert.equal(await prober.rereadForPool(am.accounts), 0);
+  assert.deepEqual(read, ['t-a']);
+  // The next round reads both, each now older than the floor.
+  assert.equal(await prober.rereadForPool(am.accounts, { now: Date.now() + POOL_DRY_REREAD_MS }), 2);
+  assert.deepEqual(read.sort(), ['t-a', 't-a', 't-b']);
 });
 
 test('nothing is read with the probe off', async () => {
