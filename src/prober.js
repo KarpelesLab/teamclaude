@@ -25,6 +25,12 @@ export const MAX_PROBE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 // changes far more rarely than quota does.
 export const PROFILE_RECHECK_MS = 60 * 60 * 1000;
 
+// How often a dry pool may re-read its parked accounts before it refuses a
+// request (rereadForPool): one round for the whole pool at most this often,
+// however many requests are turned away meanwhile, and only of accounts whose
+// last reading is at least this old.
+export const POOL_DRY_REREAD_MS = 2 * 60 * 1000;
+
 function clampInterval(ms) {
   return ms > 0 ? Math.min(ms, MAX_PROBE_INTERVAL_MS) : 0;
 }
@@ -92,6 +98,11 @@ export class Prober {
     this.lastRunFinishedAt = null;
     this.nextRunAt = this.intervalMs > 0 ? Date.now() + this.intervalMs : null;
     this.accountStatus = new Map();
+    // The pool-dry re-read round in flight, which concurrent refusals share,
+    // and when the last one started.
+    /** @type {Promise<number>|null} */
+    this._poolRound = null;
+    this._poolRoundAt = -Infinity;
   }
 
   start() {
@@ -166,6 +177,46 @@ export class Prober {
     } finally {
       this.lastRunFinishedAt = Date.now();
     }
+  }
+
+  /**
+   * Re-read accounts that a refused request found parked on their quota, just
+   * before the pool answers that nothing can serve it (#890).
+   *
+   * A reset spent outside the proxy (the claude.ai usage page, `/limit-reset`
+   * from a Claude Code logged in directly) shows only in a fresh reading, and
+   * nothing on the pool-dry path takes one: selection answers from the held
+   * readings, and the exhausted-fleet revalidation always picks the same
+   * account. So the pool kept refusing until the next probe cycle, up to a whole
+   * interval after the account was back.
+   *
+   * Only with the probe on: this is the same zero-spend read, and the operator
+   * who turned it off has asked for no usage reads at all. Occasional, not per
+   * request: one round for the whole pool at most every POOL_DRY_REREAD_MS, a
+   * refusal that arrives while a round runs waits on that round, and one in
+   * between reads nothing. An account read less than POOL_DRY_REREAD_MS ago, by
+   * a cycle or by this, is left out of a round.
+   *
+   * @param {Record<string, any>[]} accounts
+   * @param {{ now?: number }} [opts]
+   * @returns {Promise<number>} how many accounts the round read (0 when none ran)
+   */
+  rereadForPool(accounts, { now = Date.now() } = {}) {
+    if (!(this.intervalMs > 0)) return Promise.resolve(0);
+    if (this._poolRound) return this._poolRound;
+    if (now - this._poolRoundAt < POOL_DRY_REREAD_MS) return Promise.resolve(0);
+    const due = [...new Set(accounts)].filter(account => {
+      if (!this._probeable(account) || !(this._isProbeTarget(account) || this._isCodexProbeTarget(account))) return false;
+      const last = this.accountStatus.get(account.name)?.startedAt;
+      return !(typeof last === 'number' && now - last < POOL_DRY_REREAD_MS);
+    });
+    if (!due.length) return Promise.resolve(0);
+    this._poolRoundAt = now;
+    const round = Promise.all(due.map(account => this.probeAccount(account)))
+      .then(() => due.length)
+      .finally(() => { this._poolRound = null; });
+    this._poolRound = round;
+    return round;
   }
 
   /**

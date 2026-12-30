@@ -3650,7 +3650,7 @@ export class TUI {
 
     // The single account each secondary bucket currently routes to (null = none
     // can serve it right now). Marked next to that account's F7/S7 bar — the
-    // secondary-quota analogue of ► marking the default route's current account.
+    // secondary-quota analogue of ► marking the default target.
     const familyTarget = {
       fable: anyFable && !measure ? this.am.previewRouteIndex('claude-fable-5') : null,
       sonnet: anySonnet && !measure ? this.am.previewRouteIndex('claude-sonnet-4-6') : null,
@@ -3819,15 +3819,17 @@ export class TUI {
     };
   }
 
-  /** The rows that carry ►: the cursor, or in a mixed pool each provider's current
-   *  account, since `currentIndex` only names the pool that moved last. */
+  /** The rows that carry ►: each provider's default target, where a request no
+   *  route claims lands. Not the cursor, which stays on a current account that
+   *  is blocked or outranked, except while that account serves as the
+   *  extra-usage fallback and there is no target. A pool nothing can serve has
+   *  no marker. */
   _currentRows() {
     const providers = new Set(this.am.accounts.map((/** @type {any} */ a) => providerOf(a)));
-    if (providers.size < 2) return new Set([this.am.currentIndex]);
     /** @type {Set<number>} */
     const rows = new Set();
     for (const provider of providers) {
-      const idx = this.am.currentIndexFor(provider);
+      const idx = this.am.defaultIndexFor(provider) ?? this.am.fallbackIndexFor(provider);
       if (idx != null) rows.add(idx);
     }
     return rows;
