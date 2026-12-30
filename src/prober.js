@@ -25,6 +25,11 @@ export const MAX_PROBE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 // changes far more rarely than quota does.
 export const PROFILE_RECHECK_MS = 60 * 60 * 1000;
 
+// The youngest reading a dry pool re-reads before it refuses a request
+// (rereadForPool): at most one usage read per account a minute, however many
+// requests are turned away meanwhile.
+export const POOL_DRY_REREAD_MS = 60 * 1000;
+
 function clampInterval(ms) {
   return ms > 0 ? Math.min(ms, MAX_PROBE_INTERVAL_MS) : 0;
 }
@@ -92,6 +97,10 @@ export class Prober {
     this.lastRunFinishedAt = null;
     this.nextRunAt = this.intervalMs > 0 ? Date.now() + this.intervalMs : null;
     this.accountStatus = new Map();
+    // The pool-dry re-reads in flight, by account, so concurrent refusals
+    // share one read.
+    /** @type {Map<Record<string, any>, Promise<void>>} */
+    this._poolReads = new Map();
   }
 
   start() {
@@ -166,6 +175,44 @@ export class Prober {
     } finally {
       this.lastRunFinishedAt = Date.now();
     }
+  }
+
+  /**
+   * Re-read accounts that a refused request found parked on their quota, just
+   * before the pool answers that nothing can serve it (#890).
+   *
+   * A reset spent outside the proxy (the claude.ai usage page, `/limit-reset`
+   * from a Claude Code logged in directly) shows only in a fresh reading, and
+   * nothing on the pool-dry path takes one: selection answers from the held
+   * readings, and the exhausted-fleet revalidation always picks the same
+   * account. So the pool kept refusing until the next probe cycle, up to a whole
+   * interval after the account was back.
+   *
+   * Only with the probe on: this is the same zero-spend read, and the operator
+   * who turned it off has asked for no usage reads at all. An account read less
+   * than POOL_DRY_REREAD_MS ago, by a cycle or by this, is not read again, and
+   * a read already in flight is waited on rather than repeated.
+   *
+   * @param {Record<string, any>[]} accounts
+   * @param {{ now?: number }} [opts]
+   * @returns {Promise<number>} how many accounts were read, or were being read
+   */
+  async rereadForPool(accounts, { now = Date.now() } = {}) {
+    if (!(this.intervalMs > 0)) return 0;
+    /** @type {Promise<void>[]} */
+    const reads = [];
+    for (const account of new Set(accounts)) {
+      if (!this._probeable(account) || !(this._isProbeTarget(account) || this._isCodexProbeTarget(account))) continue;
+      const inFlight = this._poolReads.get(account);
+      if (inFlight) { reads.push(inFlight); continue; }
+      const last = this.accountStatus.get(account.name)?.startedAt;
+      if (typeof last === 'number' && now - last < POOL_DRY_REREAD_MS) continue;
+      const read = this.probeAccount(account).finally(() => this._poolReads.delete(account));
+      this._poolReads.set(account, read);
+      reads.push(read);
+    }
+    await Promise.all(reads);
+    return reads.length;
   }
 
   /**
