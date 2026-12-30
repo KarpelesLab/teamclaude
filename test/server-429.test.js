@@ -666,7 +666,7 @@ test('a quota-rejection 429 holds the account for its Retry-After, and a Fable o
     const label = `${status} rejected, retry-after ${retryAfter}`;
     assert.equal(r.status, 200, `${label}: served by account b`);
     assert.deepEqual(r.seen, ['Bearer t-a', 'Bearer t-b'], label);
-    assert.deepEqual(r.holds, [[0, hold]], label);
+    assert.deepEqual(r.holds, [[0, hold, Date.now()]], label);
     // Set before the retry is sent, so requests arriving meanwhile skip a.
     assert.deepEqual(r.holdAtRetry, { status: 'throttled', rateLimitedUntil: Date.now() + hold * 1000 }, label);
     assert.equal(r.am.accounts[0].status, 'throttled', label);

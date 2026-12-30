@@ -57,7 +57,7 @@ test('a client key can neither read nor drive account sync', async () => {
     const get = await fetch(`http://127.0.0.1:${port}/teamclaude/account-sync`, { headers: { 'x-api-key': 'tc-client' } });
     assert.equal(get.status, 403);
     assert.match((await get.json()).error, /client key cannot manage account sync/);
-    for (const step of ['start', 'status', 'cancel', 'sync', 'sign-out']) {
+    for (const step of ['start', 'code', 'status', 'cancel', 'sync', 'sign-out']) {
       const res = await post(port, `/teamclaude/account-sync/${step}`, { id: 'x' }, { 'x-api-key': 'tc-client' });
       assert.equal(res.status, 403, step);
       assert.match((await res.json()).error, /client key cannot manage account sync/, step);

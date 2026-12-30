@@ -283,3 +283,25 @@ export function parseCodexActiveLimit(headers) {
   const value = headers?.['x-codex-active-limit'];
   return value ? String(value).trim().toLowerCase() || null : null;
 }
+
+/**
+ * When the account-wide windows these headers report as spent have all reset, or
+ * null when none is spent or none states a reset. A 429 from this backend can come
+ * without a retry-after, and then this is the only clock it has.
+ *
+ * @param {Record<string, string>} headers Rate-limit headers from the response.
+ * @returns {number|null} ms epoch
+ */
+export function codexSpentResetAt(headers, familyOnly = false) {
+  const quota = parseCodexQuota(headers);
+  const resets = [];
+  if (familyOnly) {
+    const active = parseCodexActiveLimit(headers);
+    const spent = (quota.modelBuckets ?? []).filter(b => isSpent(b.utilization));
+    const bucket = spent.find(b => b.slug === active) ?? (spent.length === 1 ? spent[0] : null);
+    return bucket?.resetAt ?? null;
+  }
+  if (isSpent(quota.unified5h) && quota.unified5hReset != null) resets.push(quota.unified5hReset);
+  if (isSpent(quota.unified7d) && quota.unified7dReset != null) resets.push(quota.unified7dReset);
+  return resets.length ? Math.max(...resets) : null;
+}

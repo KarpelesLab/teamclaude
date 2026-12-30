@@ -71,10 +71,7 @@ function abortError() {
 }
 
 /**
- * A `fetch` for loginCallback that a cancel also aborts mid-request: the poll
- * is a long poll, and a cancel should not wait it out. Where AbortSignal.any
- * is missing (Node before 20.3) the request keeps its own timeout, and the
- * cancel takes effect at the next pause instead.
+ * Cancel in-flight token exchanges along with the browser sign-in.
  * @param {typeof fetch} fetchImpl
  * @param {AbortSignal} signal
  * @returns {typeof fetch}

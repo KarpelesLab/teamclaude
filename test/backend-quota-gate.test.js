@@ -83,7 +83,7 @@ test('the exhausted answer waits for the window\'s own reset, not the untimed de
   const capped = withWindows({ weekly: { utilization: 0.6, resetAt } }, kimi({ maxUsage: 0.5 }));
   assert.equal(retryWait(capped.am, capped.am.accounts, K3).resetAt, resetAt, 'a capped window names its reset too');
   const stopped = withWindows({ weekly: { utilization: 0.6, resetAt } }, kimi({ maxUsage: 0 }));
-  assert.deepEqual(retryWait(stopped.am, stopped.am.accounts, K3), { seconds: 60, resetAt: null, window: null }, 'a cap of 0 never lifts, so no reset speaks for it');
+  assert.deepEqual(retryWait(stopped.am, stopped.am.accounts, K3), { seconds: 60, resetAt: null, window: null, quota: false }, 'a cap of 0 never lifts, so no reset speaks for it');
 });
 
 test('a lapsed rate-limit hold names the backend window still holding the account', (t) => {

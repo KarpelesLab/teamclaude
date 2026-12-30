@@ -168,3 +168,12 @@ test('dashboard changes apply live and invalid rules never reach disk', async ()
     assert.deepEqual((await status(port)).dashboardSettings.rules, []);
   });
 });
+
+test('account-remove uses the same durable removal as the dashboard', async () => {
+  await withServer(async ({ port, configPath }) => {
+    const res = await post(port, '/teamclaude/account-remove', { account: 'a@example.com' });
+    assert.equal(res.status, 200, await res.text());
+    assert.deepEqual((await status(port)).accounts.map(a => a.name), ['b@example.com']);
+    assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')).accounts.map(a => a.name), ['b@example.com']);
+  });
+});

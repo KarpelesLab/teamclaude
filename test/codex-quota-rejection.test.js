@@ -310,3 +310,36 @@ test('a spent named-family weekly bucket rotates the request without holding the
     upstream.close();
   }
 });
+
+test('without a retry-after, the hold ends with the spent window rather than an hour later', async () => {
+  // A refusal that names its window and the reset, and carries no retry-after.
+  // The hour that a refusal with no clock falls back to kept an account out, and
+  // named the wrong time in the pool's own answer, long after it was back.
+  const resetAt = (Math.floor(Date.now() / 1000) + 600) * 1000;
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(429, {
+      'content-type': 'application/json',
+      'x-codex-primary-used-percent': '100',
+      'x-codex-primary-window-minutes': '300',
+      'x-codex-primary-reset-at': String(resetAt / 1000),
+    });
+    res.end(JSON.stringify({ error: { type: 'usage_limit_reached', message: 'The usage limit has been reached' } }));
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([codexAccount('codex-1', upstreamPort)], 0.98);
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' } });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const res = await codexRequest(proxyPort);
+    await res.text();
+    assert.equal(res.status, 429);
+    // The hold is counted from the refusal, so it can only miss the reset by the
+    // time the refusal took to handle. The bug was fifty minutes.
+    const late = am.accounts[0].rateLimitedUntil - resetAt;
+    assert.ok(late > -60_000 && late < 60_000, `the hold ends with the window, was ${late / 1000}s off`);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});

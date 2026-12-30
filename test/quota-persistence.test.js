@@ -893,7 +893,7 @@ test('the synthetic retry-after names the weekly reset an account threshold hold
   t.mock.timers.tick(60_000);
   am._nextProbeAt = Date.now() + 60_000;
   assert.equal(am.getActiveAccount()?.name, undefined);
-  assert.deepEqual(retryWait(am, am.accounts), { seconds: (weekly - Date.now()) / 1000, resetAt: weekly, window: 'seven_day' });
+  assert.deepEqual(retryWait(am, am.accounts), { seconds: (weekly - Date.now()) / 1000, resetAt: weekly, window: 'seven_day', quota: true });
 });
 
 // A reset that arrives alone after the held reading, but is dated before that
@@ -991,7 +991,7 @@ test('the synthetic retry-after names the 5-hour reset an account threshold hold
   t.mock.timers.tick(60_000);
   am._nextProbeAt = Date.now() + 60_000;
   assert.equal(am.getActiveAccount()?.name, undefined);
-  assert.deepEqual(retryWait(am, am.accounts), { seconds: (session - Date.now()) / 1000, resetAt: session, window: 'five_hour' });
+  assert.deepEqual(retryWait(am, am.accounts), { seconds: (session - Date.now()) / 1000, resetAt: session, window: 'five_hour', quota: true });
 });
 
 // A response can carry a reset that has already passed for a reading kept from
@@ -1134,7 +1134,7 @@ test('the synthetic retry-after names the reset of a usage cap under a looser ac
     Object.assign(am.accounts[0].quota, { [field]: 0.99, [`${field}Reset`]: reset, [`${field}SeenAt`]: NOW });
     am._nextProbeAt = NOW + 60_000;
     got[field] = { picked: am.getActiveAccount()?.name, wait: retryWait(am, am.accounts) };
-    want[field] = { picked: undefined, wait: { seconds: (reset - NOW) / 1000, resetAt: reset, window: WINDOW_OF[field] } };
+    want[field] = { picked: undefined, wait: { seconds: (reset - NOW) / 1000, resetAt: reset, window: WINDOW_OF[field], quota: true } };
   }
   assert.deepEqual(got, want);
 });
@@ -1151,7 +1151,7 @@ for (const [field, reset] of [['unified5h', NOW + 3 * H], ['unified7d', NOW + 72
     Object.assign(am.accounts[0].quota, { [field]: 0.95, [`${field}Reset`]: reset, [`${field}SeenAt`]: NOW });
     am._nextProbeAt = NOW + 60_000;
     const picked = am.getActiveAccount()?.name;
-    assert.deepEqual({ picked, wait: retryWait(am, am.accounts) }, { picked: undefined, wait: { seconds: (reset - NOW) / 1000, resetAt: reset, window: WINDOW_OF[field] } });
+    assert.deepEqual({ picked, wait: retryWait(am, am.accounts) }, { picked: undefined, wait: { seconds: (reset - NOW) / 1000, resetAt: reset, window: WINDOW_OF[field], quota: true } });
   });
 }
 

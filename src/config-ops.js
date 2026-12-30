@@ -61,6 +61,10 @@ export const DISTRIBUTE_MODES = {
     value: 'drain',
     said: 'Session distribution drain — every session uses the account whose weekly quota resets soonest until it runs out, then the next; sessions already distributed keep their accounts and drain.',
   },
+  remaining: {
+    value: 'remaining',
+    said: 'New conversations start on the account with the most quota remaining and stay until it is unavailable.',
+  },
   load: {
     value: 'load',
     said: 'Session distribution by load — new sessions go to the account that served the fewest requests in the last ten minutes, each pinned to its own for cache reuse.',
@@ -223,7 +227,7 @@ export function setBucketThresholds(config, pairs) {
  */
 export function setDistribution(config, mode) {
   if (typeof mode !== 'string' || !Object.hasOwn(DISTRIBUTE_MODES, mode)) {
-    throw new ConfigOpError('Session distribution is off, even, adaptive, affinity, drain or load.');
+    throw new ConfigOpError('Session distribution is off, even, adaptive, affinity, drain, load or remaining.');
   }
   // Compared as modes, not stored values: a hand-written `"on"` already means
   // even, and rewriting it would be a read-modify-write for nothing.
