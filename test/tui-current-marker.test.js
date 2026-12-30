@@ -5,7 +5,7 @@ import { TUI } from '../src/tui.js';
 import { RemoteAccountManager } from '../src/tui-remote.js';
 
 // ► read the single `currentIndex`, so a mixed pool marked only the provider that
-// moved last. Each pool's current account is marked now, locally and in attach mode.
+// moved last. Each pool has its own marker now, locally and in attach mode.
 
 const HOUR = 3600_000;
 const claude = (name) => ({ name, type: 'oauth', accessToken: `t-${name}`, refreshToken: 'r', expiresAt: Date.now() + HOUR });
@@ -112,4 +112,164 @@ test('attach mode tells a shared API key from a Codex login with the same addres
   // An index outside the list is dropped rather than trusted.
   rm.applyStatus({ ...status, currentIndexes: { codex: 99 } });
   assert.equal(rm.currentIndexFor('codex'), null);
+});
+
+// ► marks the default target (status's `defaultTargets`), not the rotation
+// cursor: a current account that is cordoned, disabled or outranked keeps the
+// cursor while the next request goes elsewhere. With distributeSessions on,
+// placement never moves the cursor, so the two stay apart.
+
+test('the marker follows the default target when a cordoned account holds the cursor', () => {
+  for (const distributeSessions of [true, false]) {
+    const am = new AccountManager([claude('a@x.com'), claude('b@x.com')], 0.98, { distributeSessions });
+    am.accounts[0].cordoned = true;
+    const status = am.getStatus();
+    assert.equal(status.currentAccount, 'a@x.com');
+    assert.equal(status.defaultTarget, 'b@x.com');
+    assert.deepEqual(markedNames(am), ['b@x.com'], `distributeSessions: ${distributeSessions}`);
+    assert.equal(am.currentIndex, 0, 'drawing moves no cursor');
+  }
+});
+
+test('the marker follows the default target when a higher-priority account outranks the current one', () => {
+  const am = new AccountManager([{ ...claude('a@x.com'), priority: 10 }, claude('b@x.com')], 0.98, { distributeSessions: true });
+  assert.equal(am.getStatus().defaultTarget, 'b@x.com');
+  assert.deepEqual(markedNames(am), ['b@x.com']);
+});
+
+test('a mixed pool marks the default target of each provider', () => {
+  const am = new AccountManager([claude('a@x.com'), claude('b@x.com'), codex('k1@x.com'), codex('k2@x.com')], 0.98, { distributeSessions: true });
+  am.setCurrentAccount(0);
+  am.setCurrentAccount(2);
+  am.accounts[0].cordoned = true;
+  am.accounts[2].cordoned = true;
+  assert.deepEqual(am.getStatus().defaultTargets, { anthropic: 'b@x.com', codex: 'k2@x.com' });
+  assert.deepEqual(markedNames(am).sort(), ['b@x.com', 'k2@x.com']);
+});
+
+test('a pool nothing can serve has no marker, locally and attached', () => {
+  const am = new AccountManager([claude('a@x.com'), claude('b@x.com'), codex('k1@x.com')], 0.98);
+  am.accounts[0].disabled = true;
+  am.accounts[1].disabled = true;
+  const status = JSON.parse(JSON.stringify(am.getStatus()));
+  assert.equal(status.defaultTargets.anthropic, null);
+  assert.deepEqual(markedNames(am), ['k1@x.com']);
+  const rm = new RemoteAccountManager();
+  rm.applyStatus(status);
+  assert.deepEqual(markedNames(rm, { remote: true }), ['k1@x.com']);
+});
+
+/** Every account at `used` of its 5-hour window, with the probe slot spent. */
+function spend(am, used) {
+  for (const a of am.accounts) Object.assign(a.quota, { unified5h: used, unified5hReset: Date.now() + HOUR });
+  am._nextProbeAt = Date.now() + HOUR;
+}
+
+/** Who serves four requests of one provider, without the transition lines. */
+function served(am, provider) {
+  const log = console.log;
+  console.log = () => {};
+  try {
+    return [0, 1, 2, 3].map(() => am.getActiveAccount(null, null, null, null, provider)?.name ?? null);
+  } finally { console.log = log; }
+}
+
+/** The marks on the server's own screen, an attached one, and one attached to a
+ * server that sends no `defaultIndexes`. */
+function marksEverywhere(am) {
+  const status = JSON.parse(JSON.stringify(am.getStatus()));
+  const attached = (payload) => {
+    const rm = new RemoteAccountManager();
+    rm.applyStatus(payload);
+    return markedNames(rm, { remote: true }).sort();
+  };
+  return [markedNames(am).sort(), attached(status), attached({ ...status, defaultIndexes: undefined })];
+}
+
+test('the marker stays on the account serving as the extra-usage fallback', () => {
+  // 1.0 is billed overage; 0.99 is past the threshold with quota left.
+  for (const used of [1.0, 0.99]) {
+    const am = new AccountManager([
+      { ...claude('a@x.com'), allowExtraUsage: true }, claude('b@x.com'),
+      { ...codex('k1@x.com'), allowExtraUsage: true },
+    ], 0.98);
+    spend(am, used);
+    assert.deepEqual(served(am, 'anthropic'), Array(4).fill('a@x.com'));
+    assert.deepEqual(served(am, 'codex'), Array(4).fill('k1@x.com'));
+    assert.deepEqual(am.getStatus().defaultTargets, { anthropic: null, codex: null });
+    assert.deepEqual(marksEverywhere(am), Array(3).fill(['a@x.com', 'k1@x.com']), `used: ${used}`);
+  }
+});
+
+test('a spent pool whose fallback cannot serve either has no marker', () => {
+  const am = new AccountManager([{ ...claude('a@x.com'), allowExtraUsage: true }, claude('b@x.com')], 0.98);
+  spend(am, 1.0);
+  am.accounts[0].quota.spend = { enabled: false };
+  assert.deepEqual(served(am, 'anthropic'), Array(4).fill(null));
+  assert.deepEqual(marksEverywhere(am), [[], [], []]);
+
+  // Anything but a tier name in the payload reads as no tier.
+  const status = JSON.parse(JSON.stringify(am.getStatus()));
+  status.accounts[0].fallbackTier = 'yes';
+  const rm = new RemoteAccountManager();
+  rm.applyStatus(status);
+  assert.deepEqual(markedNames(rm, { remote: true }), []);
+});
+
+test('attach mode places each marker by defaultIndexes', () => {
+  // An OAuth login and an API key under one name, then a Codex pool whose only
+  // target is a shared API key: a name alone tells neither apart.
+  const same = new AccountManager([claude('me@x.com'), apikey('me@x.com')], 0.98);
+  same.accounts[0].cordoned = true;
+  const status = JSON.parse(JSON.stringify(same.getStatus()));
+  assert.deepEqual(status.defaultIndexes, { anthropic: 1 });
+  const rm = new RemoteAccountManager();
+  rm.applyStatus(status);
+  assert.equal(rm.defaultIndexFor('anthropic'), 1, 'the key, not the cordoned login');
+
+  const shared = new AccountManager([claude('a@x.com'), codex('k1@x.com'), apikey('key@x.com')], 0.98);
+  shared.accounts[1].disabled = true;
+  rm.applyStatus(JSON.parse(JSON.stringify(shared.getStatus())));
+  assert.equal(rm.defaultIndexFor('codex'), 2);
+  assert.deepEqual(markedNames(rm, { remote: true }).sort(), markedNames(shared).sort());
+
+  // An index outside the list is dropped, and a non-object reads as absent.
+  rm.applyStatus({ ...status, defaultIndexes: { anthropic: 99 } });
+  assert.equal(rm.defaultIndexFor('anthropic'), null);
+  rm.applyStatus({ ...status, defaultIndexes: ['x'] });
+  assert.equal(rm.defaultIndexes, null);
+});
+
+test('attach mode against a server without defaultIndexes goes by name, else the cursor', () => {
+  const accounts = [
+    { name: 'a@x.com', type: 'oauth', provider: 'anthropic', quota: {} },
+    { name: 'b@x.com', type: 'oauth', provider: 'anthropic', quota: {} },
+    { name: 'k1@x.com', type: 'oauth', provider: 'codex', quota: {} },
+    { name: 'key@x.com', type: 'apikey', provider: 'anthropic', quota: {} },
+  ];
+  const base = { accounts, currentAccount: 'a@x.com', currentAccounts: { anthropic: 'a@x.com', codex: 'k1@x.com' } };
+  const rm = new RemoteAccountManager();
+  rm.applyStatus({ ...base, defaultTargets: { anthropic: 'b@x.com', codex: 'key@x.com' } });
+  assert.deepEqual(markedNames(rm, { remote: true }).sort(), ['b@x.com', 'key@x.com']);
+
+  // A name the payload no longer lists marks nothing.
+  rm.applyStatus({ ...base, defaultTargets: { anthropic: 'gone@x.com', codex: 'k1@x.com' } });
+  assert.equal(rm.defaultIndexFor('anthropic'), null);
+
+  // A null target is the server saying none, not a reason to show the cursor.
+  rm.applyStatus({ ...base, defaultTargets: { anthropic: null, codex: 'k1@x.com' } });
+  assert.equal(rm.defaultIndexFor('anthropic'), null);
+  assert.deepEqual(markedNames(rm, { remote: true }), ['k1@x.com']);
+
+  // Two rows answer to the name: keep the cursor rather than guess.
+  rm.applyStatus({
+    ...base,
+    accounts: [...accounts, { name: 'b@x.com', type: 'apikey', provider: 'anthropic', quota: {} }],
+    defaultTargets: { anthropic: 'b@x.com' },
+  });
+  assert.equal(rm.defaultIndexFor('anthropic'), 0);
+
+  // No defaultTargets at all: the cursor, as before.
+  rm.applyStatus(base);
+  assert.deepEqual(markedNames(rm, { remote: true }).sort(), ['a@x.com', 'k1@x.com']);
 });

@@ -120,6 +120,18 @@ test('count_tokens is invisible to the streak — it neither starves nor rescues
   } finally { shutdown(proxy, upstream); }
 });
 
+test('a failure on the path of a message thread starves like any other completion', async () => {
+  const upstream = http.createServer(json(500, { type: 'error', error: { type: 'api_error', message: 'x' } }));
+  const upstreamPort = await listen(upstream);
+  const am = fleet();
+  const proxy = createProxyServer(am, { proxy: {}, upstream: `http://127.0.0.1:${upstreamPort}` });
+  const port = await listen(proxy);
+  try {
+    for (let i = 0; i < 2; i++) await post(port, undefined, '/v1/messages/threads/msg_1/messages');
+    assert.equal(item(am).starved, 2);
+  } finally { shutdown(proxy, upstream); }
+});
+
 test('a repeated 4xx is an answer about the request, and clears a streak', async () => {
   let bad = true;
   const upstream = http.createServer((req, res) => (bad ? json(500, { error: 'boom' })
