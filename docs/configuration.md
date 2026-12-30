@@ -235,7 +235,7 @@ The figures are reported under `server.eventLoop` in `GET /teamclaude/status` an
 | `lastStallAt` | ISO timestamp of the most recent stall, or `null` |
 | `warnLagMs` | The threshold in effect (`500`) |
 
-A `teamclaude status` that times out (see `TEAMCLAUDE_STATUS_TIMEOUT_MS`) while the log shows stalls is the signature of a starved or blocked process — on macOS, check that the LaunchAgent is not running under a `Background` QoS clamp — rather than of an upstream problem.
+A `teamclaude status` that times out (see `TEAMCLAUDE_STATUS_TIMEOUT_MS`) while the log shows stalls is the signature of a starved or blocked process — on macOS, check that the LaunchAgent's `ProcessType` is `Interactive`; `Background`, `Standard` and no `ProcessType` at all each run the proxy at a lower priority than the sessions it serves, and re-running `teamclaude service install` updates it — rather than of an upstream problem.
 
 ## Usage Dimensions
 
