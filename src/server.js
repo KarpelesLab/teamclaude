@@ -5169,9 +5169,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
     // Before anything is spent or refused on the held readings: an account parked
     // on its quota may be back already, by a reset spent outside the proxy, and
-    // only a fresh reading shows it (#890). The quota probe's own zero-spend read
-    // (rereadForPool decides who is due, and is a no-op with the probe off), once
-    // per request; nothing is sent on the client's behalf.
+    // only a fresh reading shows it (#890). The quota probe's own zero-spend read,
+    // asked once per request; rereadForPool reads only from time to time (one
+    // round for the whole pool every two minutes at most, none with the probe
+    // off), so most refusals cost nothing. Nothing is sent on the client's behalf.
     if (!ctx.creditsRechecked && !ctx.parkedReread && hooks.rereadParkedForPool) {
       ctx.parkedReread = true;
       const parked = candidateAccounts(accountManager, ctx.model, ctx.provider).filter((/** @type {Record<string, any>} */ a) =>
