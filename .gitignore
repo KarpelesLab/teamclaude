@@ -4,3 +4,4 @@ config.json
 package-lock.json
 dist/
 .cache/
+pnpm-lock.yaml

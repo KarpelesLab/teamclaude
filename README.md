@@ -32,7 +32,11 @@ You need Node.js 20 or later. TeamRouter has no runtime dependencies.
 **From npm** (the published release):
 
 ```bash
-npm install -g @karpeleslab/teamclaude
+npm install -g @karpeleslab/teamclaude    # or: pnpm add -g @karpeleslab/teamclaude
+
+teamclaude login     # browser OAuth, run it once per account
+teamclaude server    # start the proxy, shows the TUI
+teamclaude run       # in another terminal: Claude Code through the proxy
 ```
 
 **From this repository**, to run changes that haven't been released to npm yet:

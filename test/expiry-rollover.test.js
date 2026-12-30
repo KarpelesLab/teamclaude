@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
+import { newObservation } from '../src/rollover.js';
+import { SessionTracker } from '../src/session-tracker.js';
 import { TUI } from '../src/tui.js';
 
 const H = 3600_000;
@@ -129,6 +131,53 @@ test('a window CLEARED and re-reported at the same instant is not a rollover', (
   assert.equal(serve(am, 's1', OPUS).index, first.index, 're-reporting the window moved the pin');
 });
 
+test('a window that comes back a WEEK later across a null gap is a rollover', () => {
+  // A request served during the gap must leave the recorded reset in place, so
+  // the next window is measured against it.
+  const am = pinnedFleet(ON);
+  const first = serve(am, 's1', OPUS);
+  const q = am.accounts[first.index].quota;
+  const before = q.unified7dReset;
+  q.unified7d = null;
+  q.unified7dReset = null;
+  assert.equal(serve(am, 's1', OPUS).index, first.index, 'the null gap moved the pin');
+  q.unified7d = 0.4;
+  q.unified7dReset = before + WEEK;
+  assert.notEqual(serve(am, 's1', OPUS).index, first.index, 'the rollover across the gap did not move the pin');
+});
+
+test('a restored pin with no reading moves after its first request finds its window ended', () => {
+  const restartable = () => {
+    const am = new AccountManager(['a', 'b'].map(n => ({ ...oauth(n), id: n })), 0.98,
+      { expiryRouting: ON, distributeSessions: true });
+    bucket(am, 0, 'unified7d', 0.4, 10);
+    bucket(am, 1, 'unified7d', 0.4, 10);
+    return am;
+  };
+  const before = restartable();
+  const first = serve(before, 's1', OPUS);
+  rollWindow(before, first.index);
+  const moved = serve(before, 's1', OPUS);
+  assert.notEqual(moved.index, first.index, 'the roll before the restart did not move the pin');
+  const am = restartable();
+  const saved = JSON.parse(JSON.stringify(before.exportAffinityState()));
+  assert.equal(saved.sessions[0].pins[0].reading, undefined, 'the moved pin was saved with a reading');
+  am.restoreAffinityState(saved);
+  am.selectActiveAccount();
+  // Until the session's next request, its reading stays on the account the pin
+  // left, so the pin is saved and restored without one. The pinned window ends
+  // after startup and before that request, which has to read the ended window
+  // before clearing it. The window that request's response reports is then a
+  // roll, and the next request moves the pin.
+  const q = am.accounts[moved.index].quota;
+  const ended = Date.now() - 1000;
+  q.unified7dReset = ended;
+  assert.equal(serve(am, 's1', OPUS).index, moved.index, 'the first request after the restart moved the pin');
+  q.unified7d = 0;
+  q.unified7dReset = ended + WEEK;
+  assert.notEqual(serve(am, 's1', OPUS).index, moved.index, 'the roll found after the restart did not move the pin');
+});
+
 test('a window re-reported slightly LATER is not a rollover either', () => {
   // The forward half of the same drift, and the half ROLLOVER_MIN_JUMP_MS is
   // for. The two writers of a reset disagree on precision, so one instant
@@ -192,8 +241,15 @@ test('a rollover is tracked per bucket, so alternating models see no false jump'
   }
 });
 
+// Pins stamped in the same millisecond sort in the order their buckets were
+// created, so on a fast machine the Opus pin reads as the most recent one and
+// the Opus request stays put even when the bucket's own pin is never
+// consulted. A clock that moves on every reading makes each pin later than the
+// one before, as it is when requests are spaced out.
 test('only the family whose window rolled is re-routed', () => {
-  const am = mgr(['a', 'b'], ON, { distributeSessions: true });
+  let last = 0;
+  const sessionTracker = new SessionTracker({ now: () => (last = Math.max(Date.now(), last + 1)) });
+  const am = mgr(['a', 'b'], ON, { distributeSessions: true, sessionTracker });
   for (const i of [0, 1]) {
     bucket(am, i, 'unified7d', 0.4, 10);
     bucket(am, i, 'unified7dFable', 0.4, 10);
@@ -1781,6 +1837,36 @@ test('a fail-back holds the roll on the account it is leaving', () => {
     'the fail-back off b, which had not rolled, held a roll b never gained');
 });
 
+test('the roll a fail-back holds keeps the leaving account\'s reading exactly', () => {
+  // docs/routing.md: "The account a hand-back leaves keeps its own roll the
+  // same way". The hold is compared against the account's window again when
+  // the traffic returns, so any drift in the held reading moves the rollover
+  // boundary.
+  const am = mgr(['a', 'b', 'c', 'd'], ON);
+  for (const [i, hours] of [[0, 10], [1, 20], [2, 30], [3, 40]]) bucket(am, i, 'unified7d', 0.4, hours);
+  am.selectActiveAccount();
+  assert.equal(serve(am, null, OPUS).name, 'a', 'the fixture must start on a');
+  rollWindow(am, 0);
+  assert.equal(serve(am, null, OPUS).name, 'b', 'a\'s roll did not preempt');
+  assert.equal(serve(am, null, OPUS).name, 'b', 'the preemption did not settle on b');
+  rollWindow(am, 1);
+  assert.equal(serve(am, null, OPUS).name, 'c', 'b\'s roll did not preempt');
+  assert.equal(serve(am, null, OPUS).name, 'c', 'the second preemption did not settle on c');
+  const preRoll = new Map(Object.entries(am._accountWindows(am.accounts[2])));
+  rollWindow(am, 2);
+
+  assert.equal(serve(am, null, OPUS, { exclude: new Set([1, 2, 3]) }).name, 'a',
+    'the forced fail-back did not reach a');
+  const held = am._currentObs.unescaped;
+  assert.equal(held?.kind, 'hand-back');
+  assert.equal(held?.idx, 2);
+  assert.deepEqual(held?.windows, preRoll, 'the held reading is not c\'s reading from before its roll');
+
+  assert.equal(serve(am, null, OPUS, { exclude: new Set([0, 1, 3]) }).name, 'c',
+    'the forced return did not reach c');
+  assert.deepEqual(am._currentObs.windows, preRoll, 'the return was handed a reading c never had');
+});
+
 test('a pinned fail-back holds the roll on the account it is leaving', () => {
   // The same reading, in the store a session pin keeps. Both stores go through
   // the one restore, so a fix reaching only the sticky current account would
@@ -1836,6 +1922,28 @@ test('a rest on the nameless reading a removal left is handed the roll it still 
   assert.equal(ownerReq().name, 'a', 'the first rest spent the week the key had gained');
   assert.equal(am._currentRolledOver(am.accounts[1], OPUS), true,
     'the roll the chain owed the key was first-sighted away');
+});
+
+test('a rest on a nameless reading hands back a hand-back\'s roll as it does a preemption\'s', () => {
+  // Production reaches this state through 429 fail-backs followed by removing
+  // the account the reading names. No request sequence in this file does, so
+  // it is built by hand.
+  const am = mgr(['a', 'b'], ON);
+  for (const [i, hours] of [[0, 10], [1, 20]]) bucket(am, i, 'unified7d', 0.4, hours);
+  am.selectActiveAccount();
+  assert.equal(am.currentIndex, 0, 'the fixture must rest on a');
+  const preRoll = new Map(Object.entries(am._accountWindows(am.accounts[0])));
+  rollWindow(am, 0);
+  am._currentObs = {
+    ...newObservation(),
+    unescaped: { kind: 'hand-back', idx: 0, windows: preRoll, provider: 'anthropic', prev: null },
+  };
+
+  assert.equal(am.getActiveAccount(null, OPUS, null, null, 'anthropic').name, 'b',
+    'the rest spent the week a had gained');
+  assert.equal(am._currentRolledOver(am.accounts[0], OPUS), true,
+    'the roll the chain owed a was first-sighted away');
+  assert.equal(am._currentObs.unescaped, null, 'the hand-back stayed on the chain after it was handed back');
 });
 
 test('a confirmed serve releases a roll held against the account it rests on', () => {
@@ -2075,7 +2183,8 @@ test('a roll displaced by a restore onto a reading no walk established still nam
   assert.equal(serve(am, 's1', OPUS).name, 'a', 'c\'s roll did not send the pin back to a');
   const held = am.sessionTracker.refsFor('s1', 'unified7d').unescaped;
   assert.equal(held.idx, 1, 'the restore held nothing for c');
-  assert.equal(held.gen, null, 'a hand-back\'s roll took a stamp');
+  assert.equal(held.kind, 'hand-back', 'the restore held c\'s roll as something other than a hand-back');
+  assert.ok(!('gen' in held), 'a hand-back\'s roll took a stamp');
   assert.equal(held.provider, 'anthropic',
     'the roll the restore displaced names no fleet, so no stay can settle it');
 

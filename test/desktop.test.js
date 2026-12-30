@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { launchDesktop } from '../src/desktop.js';
-import { closedPort } from '../test-helpers/spawn-server.js';
+import { freePort } from '../test-helpers/spawn-server.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const pexec = promisify(execFile);
@@ -214,7 +214,7 @@ test('desktop starts a real detached server once and finds it the second time', 
     // A port this test picked can be taken by a neighbouring test's server
     // before the child binds it; that server then reads as "already running".
     for (let attempt = 0; attempt < 5; attempt++) {
-      const port = await closedPort();
+      const port = await freePort();
       await writeFile(configPath, JSON.stringify({ proxy: { port }, upstreamProxy: false, autoUpdate: false }));
       first = await runDesktop(dir, configPath);
       if (/^Started the proxy/m.test(first.stdout)) break;

@@ -78,10 +78,57 @@ test('resolveExec ignores a PATH node that is a different binary', () => {
 // launchd starts with an empty environment — an inherited-looking PATH is not
 // inherited at all, so the unit has to carry one or self-update can't find npm.
 test('the service PATH covers both binaries and the system directories', () => {
-  const p = servicePath({ node: '/opt/homebrew/bin/node', entry: '/opt/homebrew/bin/teamclaude' });
+  const p = servicePath({ node: '/opt/homebrew/bin/node', entry: '/opt/homebrew/bin/teamclaude', exists: () => false });
   assert.match(p, /^\/opt\/homebrew\/bin:/);
   assert.match(p, /\/usr\/bin/);
   assert.equal(p.split(':').filter(d => d === '/opt/homebrew/bin').length, 1); // deduped
+  assert.equal(p.includes('.local'), false);
+});
+
+// The native Claude Code installer puts `claude` in ~/.local/bin and only the
+// login shell adds that directory. Keep-warm spawns `claude` by name, so the
+// service PATH has to carry it or a freshly installed agent cannot warm.
+test('the service PATH includes ~/.local/bin when that directory exists', () => {
+  const p = servicePath({
+    node: '/opt/homebrew/bin/node', entry: '/opt/homebrew/bin/teamclaude',
+    home: '/Users/x', exists: (d) => d === '/Users/x/.local/bin',
+  });
+  const dirs = p.split(':');
+  assert.equal(dirs.at(-1), '/Users/x/.local/bin');
+  assert.equal(dirs.filter(d => d === '/Users/x/.local/bin').length, 1);
+});
+
+// A copy pnpm installed updates itself with pnpm, which refuses every global
+// command unless its global bin directory is on PATH, and which does not live
+// next to `node` the way npm does.
+test('the service PATH carries what pnpm needs for a copy pnpm installed', () => {
+  const home = '/Users/x/Library/pnpm';
+  const entry = `${home}/global/v11/4323d43b/node_modules/@karpeleslab/teamclaude/src/index.js`;
+  const p = servicePath({
+    node: '/opt/homebrew/bin/node', entry, home: '/Users/x', pathEnv: `/usr/bin:${home}/bin:/opt/homebrew/bin`,
+    exists: (d) => [`${home}/bin`, `${home}/bin/pnpm`].includes(d),
+  });
+  const dirs = p.split(':');
+  assert.ok(dirs.includes(`${home}/bin`));
+  assert.ok(dirs.indexOf(`${home}/bin`) < dirs.indexOf('/usr/bin'));
+  assert.equal(dirs.filter(d => d === `${home}/bin`).length, 1);
+  // pnpm from another installer (Homebrew, say): its directory comes along.
+  const brewed = servicePath({
+    node: '/usr/local/bin/node', entry, home: '/Users/x', pathEnv: '/usr/bin:/opt/homebrew/bin',
+    exists: (d) => [`${home}/bin`, '/opt/homebrew/bin/pnpm'].includes(d),
+  }).split(':');
+  assert.ok(brewed.includes(`${home}/bin`) && brewed.includes('/opt/homebrew/bin'));
+  // A copy npm installed gets nothing extra, whatever is on PATH.
+  const npm = servicePath({ node: '/opt/homebrew/bin/node', entry: '/opt/homebrew/bin/teamclaude', home: '/Users/x', pathEnv: `${home}/bin`, exists: () => true });
+  assert.equal(npm.includes('pnpm'), false);
+});
+
+test('the service PATH omits ~/.local/bin when that directory is absent', () => {
+  const p = servicePath({
+    node: '/usr/bin/node', entry: '/usr/bin/teamclaude',
+    home: '/home/x', exists: () => false,
+  });
+  assert.equal(p.includes('.local'), false);
 });
 
 test('the LaunchAgent asks for restart-on-exit and headless mode', () => {

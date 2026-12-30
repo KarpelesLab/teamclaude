@@ -1,11 +1,12 @@
 import { createWriteStream } from 'node:fs';
 import { thresholdEvent } from './event-log.js';
 import { RESET_OPEN_TTL_MS } from './reset-readings.js';
-import { gatingUtilization } from './model.js';
+import { gatingUtilization, familyLabel, heldFamilyRefusals, backendWindowsOver } from './model.js';
 import { importCredentials, fetchProfile, formatMoney } from './oauth.js';
 import {
   sameIdentity,
   findUpsertTarget,
+  apiKeyNamed,
   updateAccountEntry,
   canUpsertOAuthAccount,
   oauthIdentityFields,
@@ -442,11 +443,14 @@ function creditColor(credit) {
 }
 
 // What a blocked bucket's bar label reads instead of its name: the same width
-// as the label it replaces (`Wk `, `S7`, `F7`), so marking the bar costs the
+// as the label it replaces (`Wk `, `Mon`, `S7`, `F7`), so marking the bar costs the
 // row nothing and the trailing `⊘` tag is only needed for a bar the row does
 // not draw.
 /** @type {Record<string, string>} */
-const BLOCKED_MARKS = { Wk: '⊘Wk', Sonnet: '⊘S', Fable: '⊘F' };
+const BLOCKED_MARKS = { Wk: '⊘Wk', Mon: '⊘Mo', Sonnet: '⊘S', Fable: '⊘F' };
+// The quota key behind each family bar (S7, F7).
+/** @type {Record<string, string>} */
+const FAMILY_BAR_KEYS = { Sonnet: 'unified7dSonnet', Fable: 'unified7dFable' };
 
 export function blockedFamilies(quota, threshold) {
   const at = typeof threshold === 'function' ? threshold : () => threshold;
@@ -454,6 +458,11 @@ export function blockedFamilies(quota, threshold) {
   // all traffic on it. Naming a family here blamed the wrong bucket (a row at
   // Wk 100% / F7 83% read `⊘ Fable`), so the tag names the bucket instead.
   if (quota.unified7d != null && quota.unified7d >= at('unified7d')) return ['Wk'];
+  // A backend's weekly or monthly window bars every model the same way. Its
+  // five-hour window is the Ses bar's to show, as a unified one is.
+  const backend = backendWindowsOver(quota, at)
+    .flatMap(w => (w.bucket === 'backendWeekly' ? ['Wk'] : w.bucket === 'backendMonthly' ? ['Mon'] : []));
+  if (backend.length) return backend;
   const out = [];
   for (const [label, key] of [['Sonnet', 'unified7dSonnet'], ['Fable', 'unified7dFable']]) {
     if (quota[key] == null) continue;      // family not metered separately here
@@ -464,6 +473,25 @@ export function blockedFamilies(quota, threshold) {
     // decision, so deriving it a second way here would be a copy that drifts.
     const gating = gatingUtilization(quota, key);
     if (gating != null && gating >= at(key)) out.push(label);
+  }
+  return out;
+}
+
+/**
+ * blockedFamilies, plus the families the account's plan wants usage credits
+ * for (AccountManager.markFamilyRefused): barred the same way, so marked the
+ * same way, `⊘F` on the Fable bar or a `⊘` tag. A spent shared weekly
+ * already bars every family and stays the one mark.
+ * @param {any} account  a live account or a status payload row
+ * @param {number|((key: string) => number)} threshold
+ * @param {number} [now]
+ */
+export function barredFamilies(account, threshold, now = Date.now()) {
+  const out = blockedFamilies(account.quota, threshold);
+  if (out.includes('Wk')) return out;
+  for (const family of heldFamilyRefusals(account.familyRefusals, now)) {
+    const label = familyLabel(family);
+    if (!out.includes(label)) out.push(label);
   }
   return out;
 }
@@ -569,6 +597,21 @@ function formatReset(resetTs, now = Date.now()) {
   const days = Math.floor(hrs / 24);
   const rh = hrs % 24;
   return rh > 0 ? `${days}d${rh}h` : `${days}d`;
+}
+
+/**
+ * Time until `untilTs` rounded up to one unit (`59m`, `23h`, `31d`), or '' once
+ * it has passed: short enough for a status column.
+ * @param {number|null|undefined} untilTs
+ * @param {number} [now]
+ */
+function coarseWait(untilTs, now = Date.now()) {
+  if (!untilTs || !Number.isFinite(untilTs)) return '';
+  const ms = untilTs - now;
+  if (ms <= 0) return '';
+  if (ms <= 60 * 60_000) return `${Math.ceil(ms / 60_000)}m`;
+  if (ms <= 24 * 60 * 60_000) return `${Math.ceil(ms / (60 * 60_000))}h`;
+  return `${Math.ceil(ms / (24 * 60 * 60_000))}d`;
 }
 
 // Rolling-window lengths for the Claude Max buckets, used to color a bar by
@@ -1482,6 +1525,16 @@ export class TUI {
     });
 
     fields.push({
+      id: 'quotaBarStretch',
+      label: 'Stretch lone bar',
+      hint: '←→ toggle',
+      value: () => (this.config.quotaBarStretch === false ? gray('off') : green('on')),
+      left: () => this._toggleQuotaBarStretch(),
+      right: () => this._toggleQuotaBarStretch(),
+      enter: () => this._toggleQuotaBarStretch(),
+    });
+
+    fields.push({
       id: 'eventlog',
       label: 'Event logging',
       hint: '←→ cycle',
@@ -1496,16 +1549,8 @@ export class TUI {
       enter: () => this._cycleEventLogging(+1),
     });
 
-    fields.push({
-      id: 'clientMode',
-      label: 'Client mode',
-      hint: '←→ toggle',
-      value: () => (this.config.defaultClientMode === 'base-url' ? yellow('base-url') : green('mitm')),
-      left: () => this._toggleClientMode(),
-      right: () => this._toggleClientMode(),
-      enter: () => this._toggleClientMode(),
-    });
-
+    // In the order _renderSettings draws them: ↑↓ step through this list, so a
+    // field out of place here sends the cursor past its neighbour and back.
     if (this.sessionTitles) {
       fields.push({
         id: 'sessionTitles',
@@ -1517,6 +1562,16 @@ export class TUI {
         enter: () => this._toggleSessionTitles(),
       });
     }
+
+    fields.push({
+      id: 'clientMode',
+      label: 'Client mode',
+      hint: '←→ toggle',
+      value: () => (this.config.defaultClientMode === 'base-url' ? yellow('base-url') : green('mitm')),
+      left: () => this._toggleClientMode(),
+      right: () => this._toggleClientMode(),
+      enter: () => this._toggleClientMode(),
+    });
 
     fields.push({
       id: 'routes',
@@ -2011,6 +2066,12 @@ export class TUI {
     // ignored on the next reload and the account would land back in `error`.
     const entry = acct.id ? this.config?.accounts?.find((/** @type {any} */ c) => c.id === acct.id) : null;
     if (entry?.importFrom) { this._addLog(`"${acct.name}" reads its tokens from ${entry.importFrom} — sign in there instead`); return; }
+    // A long-lived account (long-lived.js) is renewed by its own login, which
+    // asks for a year-long, inference-only token. The sign-in here is the
+    // ordinary one: onto an entry that carries the account's ids it would turn
+    // it into a refreshing account, and onto one known by its name only it
+    // would add the account it signed in as and leave this one waiting.
+    if (acct.longLived === true) { this._addLog(`"${acct.name}" holds a long-lived token; renew it from a shell: teamclaude login --long-lived --name "${acct.name}"`); return; }
     // One at a time: a second flow would race the first for the browser, and
     // for Codex for the fixed callback port as well.
     if (this._loggingIn) { this._addLog(`Still waiting on the sign-in for "${this._loggingIn}"`); return; }
@@ -2445,6 +2506,17 @@ export class TUI {
     if (this.running) this.render();
   }
 
+  async _toggleQuotaBarStretch() {
+    // Absent means on (the stretched row is the default), so the first toggle
+    // from a config that predates the key has to write `false`.
+    const prev = this.config.quotaBarStretch;
+    const on = prev === false;
+    this.config.quotaBarStretch = on;
+    if (!await this._saveSetting('lone bar stretch', () => { this.config.quotaBarStretch = prev; })) return;
+    this._addLog(`Stretch lone quota bar: ${on ? 'on' : 'off'}`);
+    if (this.running) this.render();
+  }
+
   /** The configured account sort; anything unknown reads as `arranged`. */
   _accountSort() {
     const s = this.config?.accountSort;
@@ -2567,9 +2639,7 @@ export class TUI {
           if (entry.orgName) amAcct.orgName = entry.orgName;
           // The config entry has it now; the dashboard reads the running one.
           if (entry.email) amAcct.email = entry.email;
-          for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) {
-            amAcct[field] = entry[field];
-          }
+          this.am.updatePlanMetadata(amAcct, entry);
           if (amAcct.status === 'error') amAcct.status = 'active';
         }
         this._addLog(`Updated account "${prev.name}"`);
@@ -2579,6 +2649,11 @@ export class TUI {
         // keep its traffic off this machine's address.
         if (prev.routing) this._addLog(`Note: "${safeLine(prev.name, 64)}" has its own proxy, and this import's profile lookup did not go through it`);
       } else {
+        // Not under a name an API-key account holds (apiKeyNamed).
+        if (apiKeyNamed(this.config.accounts, entry.name)) {
+          this._addLog(`Import refused: "${entry.name}" already names an API-key account; remove or rename that account first`);
+          return;
+        }
         // New org for this person: disambiguate colliding email names with " (org)".
         // The namesakes are renamed only once the add is accepted, so a
         // refused one changes nothing.
@@ -3222,10 +3297,18 @@ export class TUI {
       // leaves undrawn: nothing when every bar is drawn, the families once
       // their bars go, and the weekly too on a one-bar row that starts at Ses.
       // The weekly bar is drawn wherever _renderAcct draws it: first on a list
-      // or row without a session window, else second when two bars fit.
+      // or row without a session window, else second when two bars fit. A
+      // backend's month takes the weekly slot when it has no weekly window,
+      // and is a column of its own, budgeted like a family bar, when it does.
       const tagWFor = (/** @type {boolean} */ familyBars, /** @type {boolean} */ twoBars) => members.reduce((w, a) => {
-        const names = blockedFamilies(a.quota, key => this.am.thresholdFor(key, a))
-          .filter(n => !(n === 'Wk' ? !shortBar || !showSessionRow(a.quota) || twoBars : familyBars));
+        const weeklyDrawn = !shortBar || !showSessionRow(a.quota) || twoBars;
+        const monthInWkSlot = a.quota.unified7d == null && bwLive(a.quota.backend?.windows?.weekly) == null;
+        const names = barredFamilies(a, this._limFor(a))
+          .filter(n => !(n === 'Wk' ? weeklyDrawn
+            : n === 'Mon' ? (monthInWkSlot ? weeklyDrawn : familyBars)
+            // A family bar is drawn only once its bucket is reported, and a
+            // family with no bar of its own (Opus, a refused one) never is.
+              : familyBars && a.quota[FAMILY_BAR_KEYS[n]] != null));
         return names.length ? Math.max(w, 4 + vw(names.join(' '))) : w;
       }, 0);
       // Same rule for the money tag (`$`, or the billed amount with its `/cap`):
@@ -3498,6 +3581,31 @@ export class TUI {
     return this._displayOrder({ arranged: true }).filter((/** @type {number} */ i) => !isLocalUpstream(this.am.accounts[i]));
   }
 
+  /** Where each of the account's bars stops: the bar reddens there and its
+   *  bucket is marked blocked, and the row budget reserves the marks by it.
+   *
+   *  The live routing threshold, so a bucket the rotation already refuses to
+   *  use reads red however healthy its pace looks. Each bar reddens at ITS
+   *  bucket's threshold (a per-bucket table may set the weekly one lower than
+   *  the 5-hour one), further overridden by THIS account's own switchThreshold
+   *  (#409) when it has one; the attach-mode manager mirrors
+   *  thresholdFor(bucket, account), so both dashboards agree with the gate.
+   *
+   *  A per-account cap (accounts[].maxUsage) is the lower ceiling when it is
+   *  set, and it is the harder one — past it the account is sent nothing at
+   *  all. Reddening at the cap keeps the bar honest about where this account
+   *  actually stops. Read straight off the account so the attached dashboard,
+   *  which has the payload but no AccountManager, agrees with the server.
+   *  @param {any} a */
+  _limFor(a) {
+    const thFor = (/** @type {string} */ k) => (typeof this.am.thresholdFor === 'function' ? this.am.thresholdFor(k, a) : this.am.switchThreshold);
+    return (/** @type {string} */ k) => {
+      const cap = resolveMaxUsage(a.maxUsage, k);
+      const th = thFor(k);
+      return cap == null ? th : (typeof th === 'number' ? Math.min(th, cap) : cap);
+    };
+  }
+
   /** The rows that carry ►: the cursor, or in a mixed pool each provider's current
    *  account, since `currentIndex` only names the pool that moved last. */
   _currentRows() {
@@ -3591,6 +3699,12 @@ export class TUI {
       const until = typeof a.entitlementDeniedUntil === 'string' ? Date.parse(a.entitlementDeniedUntil) : a.entitlementDeniedUntil;
       const left = formatReset(until);
       status = yellow(left ? `denied ${left}` : 'denied');
+    } else if (barred === 'billing') {
+      // `bill` and the wait in one unit, to fit the ten-wide column: a credit
+      // hold runs to the cycle's renewal, weeks out (markBillingRejected).
+      const until = typeof a.billingRejectedUntil === 'string' ? Date.parse(a.billingRejectedUntil) : a.billingRejectedUntil;
+      const left = coarseWait(until);
+      status = yellow(left ? `bill ${left}` : 'billing');
     } else if (typeof barred === 'string' && /capped$/.test(barred)) {
       status = yellow('capped');
     } else if (barred === 'cordoned') {
@@ -3623,8 +3737,7 @@ export class TUI {
     const credit = category === 'metered' ? this._credit(a) : null;
     if (category !== 'metered') {
       // A third-party backend has no unified readings; its probed windows fill
-      // the same slots. No threshold: rotation gates nothing on a backend, so
-      // its bars never redden at one.
+      // the same slots.
       r1 = q.unified5h ?? backendWindows?.fiveHour?.utilization ?? null;
       r2 = q.unified7d ?? backendWindows?.weekly?.utilization ?? null;
       t1 = q.unified5hReset ?? backendWindows?.fiveHour?.resetAt ?? null;
@@ -3653,30 +3766,17 @@ export class TUI {
       t2 = t1;
     }
 
-    // The live routing threshold, so a bucket the rotation already refuses to
-    // use reads red however healthy its pace looks.
-    // Each bar reddens at ITS bucket's threshold (a per-bucket table may set
-    // the weekly one lower than the 5-hour one), further overridden by THIS
-    // account's own switchThreshold (#409) when it has one; the attach-mode
-    // manager mirrors thresholdFor(bucket, account), so both dashboards agree
-    // with the gate.
-    const thFor = (k) => (typeof this.am.thresholdFor === 'function' ? this.am.thresholdFor(k, a) : this.am.switchThreshold);
-    // A per-account cap (accounts[].maxUsage) is the lower ceiling when it is
-    // set, and it is the harder one — past it the account is sent nothing at
-    // all. Reddening at the cap keeps the bar honest about where this account
-    // actually stops. Read straight off the account so the attached dashboard,
-    // which has the payload but no AccountManager, agrees with the server.
-    const limFor = (k) => {
-      const cap = resolveMaxUsage(a.maxUsage, k);
-      const th = thFor(k);
-      return cap == null ? th : (typeof th === 'number' ? Math.min(th, cap) : cap);
-    };
-    // Per slot, not per row: a slot filled from a backend window carries no
-    // threshold (rotation gates nothing on it), whatever its neighbour holds.
+    const limFor = this._limFor(a);
+    // Per slot, not per row: a slot filled from a backend window reddens at the
+    // limit of the bucket it answers to (backendWindowsOver), and only while
+    // the window has a reset clock, without which nothing gates on it.
+    const backendLim = (/** @type {any} */ w, /** @type {string} */ key) => (w?.resetAt != null ? limFor(key) : null);
     const r1Backend = q.unified5h == null && backendWindows?.fiveHour != null;
     const r2Backend = q.unified7d == null && backendWindows?.weekly != null;
-    let th1 = r1Backend ? null : limFor(r1 === q.unified5h ? 'unified5h' : 'tokens');
-    const th2 = (r2Backend || r2BackendMonthly) ? null : limFor(r2 === q.unified7d ? 'unified7d' : 'requests');
+    let th1 = r1Backend ? backendLim(backendWindows?.fiveHour, 'unified5h') : limFor(r1 === q.unified5h ? 'unified5h' : 'tokens');
+    const th2 = r2Backend ? backendLim(backendWindows?.weekly, 'unified7d')
+      : r2BackendMonthly ? backendLim(backendWindows?.monthly, 'unified7d')
+        : limFor(r2 === q.unified7d ? 'unified7d' : 'requests');
 
     // A list with no five-hour window to draw (see _listLayout) starts the row
     // at the weekly bar.
@@ -3702,8 +3802,16 @@ export class TUI {
     // The mirror case: a plan with no shared weekly window (a Team seat). Its
     // one slot already holds the session bar, so only two-bar mode changes it.
     const sessionOnly = !weeklyFirst && showBoth && category === 'unified' && !showWeeklyRow(q);
-    if (weeklyFirst || weeklyOnly) [l1, r1, t1, w1, th1] = [l2, r2, t2, w2, th2];
-    const bw1 = showBoth && (weeklyOnly || sessionOnly) ? bw * 2 + 6 : bw;
+    // `quotaBarStretch: false` keeps that lone bar at its own width, in its own
+    // column, and leaves the other cell blank (not `Ses -`, which said nothing),
+    // so the bar lines up with the same bar on the rows around it. Two-bar mode
+    // only: in single-bar mode there is one slot and nothing to stretch.
+    const unstretched = showBoth && (weeklyOnly || sessionOnly) && this.config?.quotaBarStretch === false;
+    // The blank stands in for one `label bar` cell: three columns of label, a
+    // space, the bar.
+    const blankCell = ' '.repeat(3 + 1 + bw);
+    if (weeklyFirst || (weeklyOnly && !unstretched)) [l1, r1, t1, w1, th1] = [l2, r2, t2, w2, th2];
+    const bw1 = showBoth && (weeklyOnly || sessionOnly) && !unstretched ? bw * 2 + 6 : bw;
 
     // Keep the optional chaining: _renderAcct is called on instances built
     // without a config, and it read none before this line existed.
@@ -3720,22 +3828,27 @@ export class TUI {
     //
     // The mark replaces the label of the bar it is about (BLOCKED_MARKS); only
     // a bucket whose bar this row does not draw falls back to the `⊘` tag.
-    const blocked = blockedFamilies(q, limFor);
+    const blocked = barredFamilies(a, limFor);
     const marked = new Set();
     const mark = (/** @type {string} */ bucket, /** @type {string} */ label) => {
       if (!blocked.includes(bucket)) return label;
       marked.add(bucket);
       return red(BLOCKED_MARKS[bucket]);
     };
-    const slotLabel = (/** @type {string} */ label) => (label === 'Wk ' ? mark('Wk', label) : label);
+    const slotLabel = (/** @type {string} */ label) => (label === 'Wk ' ? mark('Wk', label) : label === 'Mon' ? mark('Mon', label) : label);
 
-    let line = ` ${sel}${cur} ${startSlot}${name} ${type}${status} ${slotLabel(l1)} ${bar(r1, bw1, t1, w1, th1, pctInBar)}`;
+    const firstCell = unstretched && weeklyOnly ? blankCell : `${slotLabel(l1)} ${bar(r1, bw1, t1, w1, th1, pctInBar)}`;
+    let line = ` ${sel}${cur} ${startSlot}${name} ${type}${status} ${firstCell}`;
     if (showBoth) {
-      if (!weeklyFirst && !weeklyOnly && !sessionOnly) line += `  ${slotLabel(l2)} ${bar(r2, bw, t2, w2, th2, pctInBar)}`;
+      // Unstretched, a weekly-only row draws its bar here, in the Wk column; a
+      // session-only row draws a blank. A row with neither reading counts as
+      // weekly-only, as the stretched layout already treats it.
+      if (!weeklyFirst && ((!weeklyOnly && !sessionOnly) || (unstretched && weeklyOnly))) line += `  ${slotLabel(l2)} ${bar(r2, bw, t2, w2, th2, pctInBar)}`;
+      else if (unstretched && sessionOnly) line += `  ${blankCell}`;
       // A backend's monthly window has no unified slot; it draws its own bar
       // and is budgeted as a family column, like S7/F7.
       if (showFamily && backendWindows?.monthly != null && l2 !== 'Mon') {
-        line += `  Mon ${bar(backendWindows.monthly.utilization, bw, backendWindows.monthly.resetAt, MONTH_MS, null, pctInBar)}`;
+        line += `  ${mark('Mon', 'Mon')} ${bar(backendWindows.monthly.utilization, bw, backendWindows.monthly.resetAt, MONTH_MS, backendLim(backendWindows.monthly, 'unified7d'), pctInBar)}`;
       }
       // Sonnet weekly bar — only shown when the usage probe has populated it. A
       // leading ► (in place of a padding space) marks a Sonnet route on this account.
@@ -3889,6 +4002,8 @@ export class TUI {
     // ── Quota bars
     lines.push(bold('  Quota bars') + dim('  — what the bar on each account row carries'));
     lines.push(row(byId('quotaBarPercent')));
+    lines.push(row(byId('quotaBarStretch')));
+    lines.push(dim('  A row with one window (no 5-hour limit) widens its bar across both columns.'));
     lines.push('');
     // ── Activity log
     lines.push(bold('  Activity log') + dim('  — what to do with Claude Code\'s telemetry'));

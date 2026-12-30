@@ -23,6 +23,31 @@ export function modelFamily(model) {
   return 'other';
 }
 
+// A family as the operator reads it: "Fable", "Sonnet", "other models".
+/** @param {string} family */
+export function familyLabel(family) {
+  return family === 'other' ? 'other models' : family.charAt(0).toUpperCase() + family.slice(1);
+}
+
+/**
+ * The families an account is sitting out because its plan wants usage credits
+ * for them (AccountManager.markFamilyRefused), as of `now`. Reads the live
+ * account's records (by family, `until` in ms) and the status payload's (a
+ * list, `until` as an ISO string) alike, so the TUI draws both the same way.
+ * @param {unknown} refusals
+ * @param {number} [now]
+ * @returns {Set<string>}
+ */
+export function heldFamilyRefusals(refusals, now = Date.now()) {
+  const list = Array.isArray(refusals) ? refusals : Object.values(refusals ?? {});
+  const held = new Set();
+  for (const r of list) {
+    const until = typeof r?.until === 'string' ? Date.parse(r.until) : r?.until;
+    if (typeof r?.family === 'string' && Number.isFinite(until) && until > now) held.add(r.family);
+  }
+  return held;
+}
+
 // Quota buckets on an account (see AccountManager emptyQuota). The shared 5-hour
 // bucket applies to every request; the weekly bucket depends on the family.
 // A family with no dedicated weekly bucket falls back to the shared 'unified7d'.
@@ -295,6 +320,51 @@ export function gatingUtilization(quota, bucketKey) {
 // of them at once does not keep a second copy of the list.
 export const WEEKLY_BUCKET_KEYS = Object.freeze(
   [...new Set([...Object.values(FAMILY_WEEKLY_BUCKET), 'unified7d'])]);
+
+// A third-party backend's plan windows (backend-quota.js), each with the
+// unified bucket whose threshold and cap it answers to, and the unified reading
+// that replaces it when upstream reports one. The month has no unified
+// counterpart and takes the weekly bucket's settings: both are the long window.
+const BACKEND_WINDOWS = Object.freeze([
+  { window: 'fiveHour', bucket: 'backendFiveHour', gatedAs: 'unified5h', unified: 'unified5h' },
+  { window: 'weekly', bucket: 'backendWeekly', gatedAs: 'unified7d', unified: 'unified7d' },
+  { window: 'monthly', bucket: 'backendMonthly', gatedAs: 'unified7d', unified: null },
+]);
+
+/**
+ * The backend windows in `quota` at or over `ceilingOf(gatedAs)`, as
+ * `{ bucket, utilization, resetAt }`. A null ceiling leaves its window out.
+ * So does a window with no reset clock: nothing would ever say the account
+ * was free again, and a probe that returns no reset is not a reading to park
+ * an account on.
+ * @param {any} quota
+ * @param {(gatedAs: string) => number|null} ceilingOf
+ * @param {number} [now]
+ * @returns {{ bucket: string, utilization: number, resetAt: number }[]}
+ */
+export function backendWindowsOver(quota, ceilingOf, now = Date.now()) {
+  const windows = quota?.backend?.windows;
+  if (!windows) return [];
+  const over = [];
+  for (const { window, bucket, gatedAs, unified } of BACKEND_WINDOWS) {
+    const w = windows[window];
+    if (typeof w?.utilization !== 'number' || !(w.resetAt > now)) continue;
+    if (unified && quota[unified] != null) continue;
+    const ceiling = ceilingOf(gatedAs);
+    if (ceiling != null && w.utilization >= ceiling) over.push({ bucket, utilization: w.utilization, resetAt: w.resetAt });
+  }
+  return over;
+}
+
+/**
+ * The backend window a `backendWindowsOver` bucket name refers to, or null.
+ * @param {any} quota
+ * @param {string} bucket
+ */
+export function backendWindowFor(quota, bucket) {
+  const entry = BACKEND_WINDOWS.find(w => w.bucket === bucket);
+  return entry ? quota?.backend?.windows?.[entry.window] ?? null : null;
+}
 
 // Match a shell-style glob against a model id. Only `*` is special (matches any
 // run of characters, including none); every other character is literal. The

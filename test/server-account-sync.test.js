@@ -134,7 +134,7 @@ test('a linked instance is signed in through the relay', async () => {
   }, { proxy: { apiKey: 'tc-remote' }, hooks: { accountSync: remote } });
 });
 
-/** The stand-in callback.net API: approves the first poll. */
+/** The stand-in callback.net API: exchanges a pasted code. */
 async function mockCallbackApi() {
   const seen = [];
   const json = (res, body) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
@@ -143,8 +143,6 @@ async function mockCallbackApi() {
     req.on('end', () => {
       const path = new URL(req.url, 'http://x').pathname.replace('/_special/rest/', '');
       seen.push(path);
-      if (path === `OAuth2/App/${CLIENT}:token_create`) return json(res, { result: 'success', data: { polltoken: 'poll-1', lifetime: 900 } });
-      if (path === `OAuth2/App/${CLIENT}:token_poll`) return json(res, { result: 'success', data: { response: { code: 'code-1' } } });
       if (path === 'OAuth2:token') return json(res, { access_token: 'at-1', refresh_token: 'rt-1', token_type: 'Bearer', expires_in: 3600 });
       if (path === 'OAuth2:me') return json(res, { sub: 'u-1', email: 'me@example.com', name: 'Me' });
       res.writeHead(404, { 'content-type': 'application/json' });
@@ -174,9 +172,12 @@ test('end to end: start, approve at callback.net, the token is saved and a pass 
       const start = await (await post(port, '/teamclaude/account-sync/start', {}, h)).json();
       assert.equal(start.ok, true);
       assert.ok(start.url.startsWith(`${api.base}/_rest/OAuth2:auth?`), start.url);
-      assert.match(start.url, /redirect_uri=polltoken%3Apoll-1/);
+      assert.match(start.url, /redirect_uri=showcode%3A/);
 
-      // The poll answers with the code at once; ask until the server says so.
+      const submit = code => post(port, '/teamclaude/account-sync/code', { id: start.id, code }, h);
+      assert.equal((await submit('')).status, 400);
+      assert.equal((await submit('code-1')).status, 200);
+      assert.equal((await submit('code-1')).status, 400);
       let st;
       for (let i = 0; i < 50; i++) {
         st = await (await post(port, '/teamclaude/account-sync/status', { id: start.id }, h)).json();

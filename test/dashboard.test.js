@@ -3597,7 +3597,7 @@ test('an account signed out upstream offers Sign in again for its own provider',
   const page = bootPage({ autoAnswer: EMPTY_LOG_FOR_SIGN_IN });
   await page.answer(200, { accounts: [{ name: 'work', email: 'me@example.com', provider: 'anthropic', type: 'oauth', status: 'error', quota: {} }] });
   page.click('Sign in again');
-  assert.deepEqual(JSON.parse(page.requests[0].init.body), { provider: 'claude' });
+  assert.deepEqual(JSON.parse(page.requests[0].init.body), { provider: 'claude', account: 'work' });
   await page.answer(200, { ok: true, id: 'abc', provider: 'claude', url: 'https://claude.ai/x', browserUrl: null, listening: true });
   assert.ok(page.findLast(e => e.textContent === 'Open the sign-in page and sign in as m…@…c76xdy.'), 'the panel says which login to use');
 });
@@ -4640,7 +4640,7 @@ const SIGNED_OUT = { ok: true, signedIn: false, user: null, userError: null, syn
 const SIGNED_IN = { ok: true, signedIn: true, user: { email: 'me@example.com', name: null }, userError: null, sync: { lastSyncAt: 1, rows: 2 }, signIn: null };
 const shown = (page, re) => page.built.some(e => typeof e.textContent === 'string' && re.test(e.textContent));
 
-test('Account sync: Turn on shows the approval link and finishes by itself', async () => {
+test('Account sync: Turn on shows the approval link and accepts the approval code', async () => {
   await onSettings(async (page) => {
     await page.answer(200, { accounts: [], peers: [], caller: OPERATOR });
     assert.equal(page.byId('acctSync').style.display, '');
@@ -4654,7 +4654,13 @@ test('Account sync: Turn on shows the approval link and finishes by itself', asy
     const open = page.findLast(e => e.textContent === 'Open callback.net');
     assert.equal(open.href, 'https://oid.jp/ABC');
     assert.equal(open.rel, 'noopener noreferrer');
-    assert.ok(shown(page, /^Waiting for the approval at callback\.net/));
+    const input = page.findLast(e => e.placeholder === 'Approval code');
+    input.value = 'demo-code';
+    page.click('Submit code');
+    const sent = page.requests.find(r => r.url === '/teamclaude/account-sync/code');
+    assert.deepEqual(JSON.parse(sent.init.body), { id: 's1', code: 'demo-code' });
+    assert.equal(input.value, '');
+    await page.answerTo('/teamclaude/account-sync/code', 200, { ok: true });
 
     page.runTimers();
     const st = page.requests.find(r => r.url === '/teamclaude/account-sync/status');
@@ -4973,7 +4979,7 @@ test('homeAlert names the signed-out account, Claude first, with a sign-in when 
   assert.deepEqual(homeAlert(s, true), {
     title: 'demo-c@example.com is signed out.',
     text: 'It had 44% of its week left. The forecast leaves it out until you sign it in again. 1 more account is signed out.',
-    signIn: 'claude', who: 'demo-c@example.com', action: 'Sign in again', href: '#accounts',
+    signIn: 'claude', account: 'demo-c', who: 'demo-c@example.com', action: 'Sign in again', href: '#accounts',
   });
   assert.equal(homeAlert(s, false).signIn, null, 'no sign-in where the caller cannot start one');
   const starved = { accounts: [{ name: 'a', provider: 'anthropic', unavailable: 'disabled' }] };

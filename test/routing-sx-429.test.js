@@ -114,11 +114,11 @@ test.afterEach(() => resetUpstreamProxy());
 
 test('a routed account\'s 429 neither arms sx nor retries "via sx"', T, async () => {
   setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: false }, {}));
+  const sx = fakeSx(await closedPort());
   const upstream = startUpstream(1);
   const upstreamPort = await listen(upstream.srv);
   const socks = startSocks5();
   const socksPort = await listen(socks.srv);
-  const sx = fakeSx(await closedPort());
 
   const am = new AccountManager([
     { name: 'routed', type: 'apikey', apiKey: 'sk-ant-test', routing: `socks5://127.0.0.1:${socksPort}` },
@@ -143,9 +143,9 @@ test('a routed account\'s 429 neither arms sx nor retries "via sx"', T, async ()
 
 test('an unrouted account\'s 429 still arms sx and retries through it', T, async () => {
   setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: false }, {}));
+  const sx = fakeSx(await closedPort());
   const upstream = startUpstream(1);
   const upstreamPort = await listen(upstream.srv);
-  const sx = fakeSx(await closedPort());
 
   const am = new AccountManager([{ name: 'direct', type: 'apikey', apiKey: 'sk-ant-test' }], 0.98);
   const proxy = createProxyServer(am, { proxy: {}, upstream: `http://127.0.0.1:${upstreamPort}` }, {}, sx);

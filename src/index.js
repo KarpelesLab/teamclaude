@@ -6,24 +6,29 @@ import { parseArgs } from 'node:util';
 import { createWriteStream, existsSync } from 'node:fs';
 import { readFile, unlink } from 'node:fs/promises';
 import net from 'node:net';
-import { createDefaultConfig, loadOrCreateConfig, loadConfig, loadConfigPersistingIds, saveConfig, atomicConfigUpdate, withConfigLock, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getStatePath, getUsageImportPath, loadState, createStatePersister } from './config.js';
+import { createDefaultConfig, loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, withConfigLock, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getStatePath, getUsageImportPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { fmtTokens } from './dashboard.js';
 import { savedCoversFrom } from './usage-history.js';
 import { UsageImport, UsageImportError, createUsageImportReader, defaultT3CachePath, loadT3Usage, loadUsageImport, removeUsageImport, saveUsageImport } from './usage-import.js';
 import { installCrashHandlers } from './crash-log.js';
-import { stormRampSettings, AccountManager, distributionMode, accountRouting, isLongLived } from './account-manager.js';
+import { resolveExpiryRouting, stormRampSettings, AccountManager, distributionMode, accountRouting, isLongLived } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
-import { createProxyServer, reloadedHeaderFlags, resolveAccountPin } from './server.js';
+import { createProxyServer, reloadedHeaderFlags, resolveAccountPin, SESSION_ID_SHAPE } from './server.js';
 import { createDrainState, resolveDrainTimeoutSeconds } from './drain.js';
 import { runningRevision } from './host-update.js';
 import { compactBeforeSwitchStatus } from './compact-before-switch.js';
+import { renderStatusLine, moveCommand } from './claude-code-surface.js';
+import { NOTICE_DIR, stopHookTurn } from './advice-notice-state.js';
 import { importCredentials, loginOAuth, loginOAuthWithPastedCode, startOAuthLogin, fetchProfile, profileForCredentials, refreshAccessToken, isTokenExpired, isTokenExpiringSoon } from './oauth.js';
 import {
   sameIdentity,
   orgKey,
   matchAccounts,
   findUpsertTarget,
+  signInMatchesEntry,
+  apiKeyNamed,
+  codexLoginTarget,
   updateAccountEntry,
   canUpsertOAuthAccount,
   isTokenRejection,
@@ -43,15 +48,17 @@ import { createAccountRemover, serialQueue } from './account-removal.js';
 import { providerOf, DEFAULT_PROVIDER, canServeProvider, PROVIDERS } from './provider.js';
 import { syncAccountsFromDisk } from './sync-accounts.js';
 import { mergeAccountsForSave, syncRefreshedTokens, removedAccountIds, clearRemovedAccountIds, clearAddedAccountIds, markAccountRemoved, configIndexFor } from './account-pairing.js';
-import { ensureAccountIds, accountIdsComplete } from './account-id.js';
+import { ensureAccountIds } from './account-id.js';
 import * as alias from './alias.js';
 import { ConnectError, clientStatus, loopbackOrigin, parseClientIds, runClientAction } from './client-connect.js';
 import { ensureCerts, mitmHosts, caCertPath } from './mitm.js';
 import { Prober, probeApplicable } from './prober.js';
 import { CreditMonitor } from './api-credit.js';
 import { ResetCreditRedeemer } from './codex-reset-credits.js';
+import { redeemPolicyWarnings } from './codex-reset-policy.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { createResetActions } from './reset-actions.js';
+import { createDashboardLogin, WrongAccountError } from './claude-login.js';
 import { Warmer, warmApplicable } from './warmer.js';
 import { formatWarmupScheduleConfirmation, resolveWarmupConfig } from './warmup-schedule.js';
 import { TUI, ACCOUNT_SORTS } from './tui.js';
@@ -59,9 +66,9 @@ import { SessionTitles } from './session-titles.js';
 import { captureEarlyConsole } from './early-log.js';
 import { RemoteControl, createAttachSession } from './tui-remote.js';
 import { SxManager } from './sx.js';
-import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installKind, updateAvailableFromCache, updateCommandFor, updateAdvice, PKG_NAME, RELEASES_URL } from './updater.js';
+import { autoUpdate, checkForUpdate, currentVersion, resolveVersionLabel, runUpdate, installInfo, manualUpdateCommand, isReleaseVersion, pnpmReleaseAge, updateAvailableFromCache, updateCommandFor, updateAdvice, RELEASES_URL } from './updater.js';
 import { renderStatus, formatPercent } from './status-renderer.js';
-import { sanitizeText, safeLine } from './safe-text.js';
+import { sanitizeText, safeLine, shellWord } from './safe-text.js';
 import { parseEndsAt, describeEndsAt } from './ends-at.js';
 import { modelLabel } from './model.js';
 import { cacheUsageLabel } from './usage-label.js';
@@ -75,10 +82,10 @@ import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP }
 import { getUpstreamProxy, describeProxy, describeSelfProxy, localListener, isSelfProxy } from './upstream-proxy.js';
 import { parseRoutingUrl, routingToUrl, describeRouting, checkRouting } from './account-routing.js';
 import { proxyFetch } from './upstream-fetch.js';
-import { upstreamFor } from './provider.js';
+import { upstreamFor, applyAuthHeaders, providerForHost } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
 import { envVar } from './brand.js';
-import { loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
+import { CALLBACK_PHISHING_WARNING, loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
 import { CredentialSync, refreshOutsideProxy, SYNC_INTERVAL_MS } from './credential-sync.js';
 import { setRefreshTokenExpiry, createRefreshTokenExpiryWarner } from './refresh-token-expiry.js';
 import { WebAccountSync } from './web-account-sync.js';
@@ -173,7 +180,9 @@ import {
   DISTRIBUTE_MODES,
   removeRoute,
   setBucketThresholds,
+  setAdaptiveScoring,
   setDistribution,
+  setExpiryRouting,
   setProbeSeconds,
   setThreshold,
   setWarmupSchedule,
@@ -186,6 +195,7 @@ import {
   setAccountEndsAt,
   setAccountPriority,
   renameAccount,
+  resolveConfiguredAccount,
 } from './config-ops.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
@@ -216,7 +226,24 @@ const THRESHOLD_USAGE = [
   'server immediately.',
 ].join('\n');
 
-const DISTRIBUTE_USAGE = 'Usage: teamclaude distribute <on|off|adaptive|affinity|drain|load>';
+const DISTRIBUTE_USAGE = [
+  'Usage: teamclaude distribute                    (show the current mode)',
+  '       teamclaude distribute <on|off|adaptive|affinity|drain|load>',
+  '       teamclaude distribute adaptive --scoring <burndown|pressure>',
+].join('\n');
+
+const EXPIRY_USAGE = [
+  'Usage: teamclaude expiry                        (show the current setting)',
+  '       teamclaude expiry <on|off> [--tolerance <ratio>] [--reclaim-hours <hours>] [--preempt|--no-preempt]',
+  '',
+  'Expiry-pressure routing: prefer the accounts whose weekly quota is ample and',
+  'resets soonest. --tolerance is how far below the best pressure an account may',
+  'be and still take traffic (1 is strict highest-pressure-first, default 1.5).',
+  '--reclaim-hours lets the router move a pinned conversation to an account whose',
+  'quota expires within that many hours (0 for off, the default). --no-preempt',
+  'leaves a pinned conversation where it is when its account\'s weekly window',
+  'rolls over. Changes apply to a running server immediately.',
+].join('\n');
 
 const ROUTING_USAGE = [
   'Usage: teamclaude routing <account-name|email> [--check]      (show the account\'s routing; --check tests it)',
@@ -300,6 +327,14 @@ switch (command) {
     await switchCommand();
     process.exit(0);
     break;
+  case 'statusline':
+    await statuslineCommand();
+    process.exit(0);
+    break;
+  case 'stop-hook':
+    await stopHookCommand();
+    process.exit(0);
+    break;
   case 'remove':
     await removeCommand();
     process.exit(0);
@@ -376,6 +411,10 @@ switch (command) {
     await distributeCommand();
     process.exit(0);
     break;
+  case 'expiry':
+    await expiryCommand();
+    process.exit(0);
+    break;
   case 'route':
   case 'routes':
     await routeCommand();
@@ -387,7 +426,8 @@ switch (command) {
     break;
   case 'update':
     await updateCommand();
-    process.exit(0);
+    // The status the command set: a failed update is a failure to a script too.
+    process.exit(Number(process.exitCode) || 0);
     break;
   case 'callback':
     await callbackCommand();
@@ -443,11 +483,10 @@ async function serverCommand() {
     && process.stdout.isTTY && process.stdin.isTTY;
   const earlyConsole = tuiExpected ? captureEarlyConsole() : null;
 
-  const config = await loadOrCreateConfig();
-  const persistSessionAffinity = config.persistSessionAffinity === true;
   // Token writes below pair rows by entry id against a re-read of the file, so
   // the ids have to be on disk before the first refresh, not just in memory.
-  await persistMintedAccountIds(config);
+  const config = await loadConfigWithIdsOnDisk();
+  const persistSessionAffinity = config.persistSessionAffinity === true;
 
   // --log-to <dir>
   const logTo = argValue('--log-to');
@@ -487,6 +526,8 @@ async function serverCommand() {
   // score NaN and silently fall through to even distribution, with nothing
   // pointing at the field that caused it. Checked whether or not the mode is
   // on, so `teamclaude distribute adaptive` later cannot activate a bad block.
+  // A reload checks it the same way, and keeps the settings in force rather
+  // than stopping a running server.
   let adaptive;
   try {
     adaptive = validateAdaptiveConfig(config.adaptiveDistribution);
@@ -494,7 +535,7 @@ async function serverCommand() {
     console.error(`[TeamClaude] Bad adaptiveDistribution setting in ${getConfigPath()}: ${err.message}`);
     process.exit(1);
   }
-  const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: config.distributeSessions, expiryRouting: config.expiryRouting, affinity: config.affinity, preferSoonestWeeklyReset: config.preferSoonestWeeklyReset, switchOnSessionReset: config.switchOnSessionReset, advisorEligibility: config.advisorEligibility, adaptive, listener: localListener(config) });
+  const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: config.distributeSessions, expiryRouting: config.expiryRouting, sessionAdvice: config.sessionAdvice, affinity: config.affinity, preferSoonestWeeklyReset: config.preferSoonestWeeklyReset, switchOnSessionReset: config.switchOnSessionReset, advisorEligibility: config.advisorEligibility, adaptive, listener: localListener(config) });
   // Names the activity log's session column from Claude Code's own on-disk
   // session titles. Built whether or not the TUI runs, so a reload has one
   // object to reconfigure.
@@ -827,6 +868,16 @@ async function serverCommand() {
       // MCP, a hand edit), and only when the value moved.
       if (JSON.stringify(diskConfig.switchThreshold) !== before) accountManager.events.add(thresholdEvent(diskConfig.switchThreshold));
     }
+    // The adaptive settings (`teamclaude distribute adaptive --scoring`, or a
+    // hand edit). Checked as at startup; a bad block is named and the settings
+    // in force stay, since applying it would turn every adaptive score to NaN.
+    try {
+      const nextAdaptive = validateAdaptiveConfig(diskConfig.adaptiveDistribution);
+      config.adaptiveDistribution = diskConfig.adaptiveDistribution;
+      accountManager.setAdaptive(nextAdaptive);
+    } catch (err) {
+      console.error(`[TeamClaude] Bad adaptiveDistribution setting in ${getConfigPath()}, keeping the current one: ${err instanceof Error ? err.message : String(err)}`);
+    }
     // Pick up expiry-routing edits the same way, so the knob hot-applies.
     config.expiryRouting = diskConfig.expiryRouting;
     accountManager.setExpiryRouting(config.expiryRouting);
@@ -838,6 +889,8 @@ async function serverCommand() {
     accountManager.setPreferSoonestWeeklyReset(config.preferSoonestWeeklyReset);
     config.switchOnSessionReset = diskConfig.switchOnSessionReset;
     accountManager.setSwitchOnSessionReset(config.switchOnSessionReset);
+    config.sessionAdvice = diskConfig.sessionAdvice;
+    accountManager.setSessionAdvice(config.sessionAdvice);
     // And the advisor mode: read off the manager on every selection, so the
     // setter is the whole application. Absent on disk means 'strict' again.
     config.advisorEligibility = diskConfig.advisorEligibility;
@@ -847,6 +900,9 @@ async function serverCommand() {
     // Both are read per request off this object (server.js) and the TUI already
     // persists them; without this a hand edit or another writer waited for a restart.
     config.eventLogging = diskConfig.eventLogging || 'hide';
+    // Read per request too (resolveStreamFailover), which normalises each
+    // field as it reads it, so it is copied raw.
+    config.streamFailover = diskConfig.streamFailover;
     // The fleet-wide message-thread declaration (see refusesThreadContinue) is
     // read per request off this object as well. When it changes, the accounts
     // on the global upstream get to report a refusal again, as they do when
@@ -858,6 +914,7 @@ async function serverCommand() {
     config.messageThreads = fleetThreads;
     // Read by the TUI on every frame, so a hand edit lands on the next reload.
     config.quotaBarPercent = diskConfig.quotaBarPercent === true;
+    config.quotaBarStretch = diskConfig.quotaBarStretch !== false;
     config.accountSort = ACCOUNT_SORTS.includes(diskConfig.accountSort) ? diskConfig.accountSort : 'arranged';
     // Read by `run`/`env` from disk, but the TUI settings screen shows it live.
     config.defaultClientMode = diskConfig.defaultClientMode === 'base-url' ? 'base-url' : 'mitm';
@@ -869,10 +926,11 @@ async function serverCommand() {
     // The spending strategy beside the switch (codex-reset-policy.js), read
     // off this object per refusal the same way. Copied raw: the redeemer
     // normalises each knob as it reads it, so a bad value here is "off" there
-    // rather than a reload that fails.
+    // rather than a reload that fails, and said so here, as at start.
     config.autoRedeemMinDaysToReset = diskConfig.autoRedeemMinDaysToReset;
     config.autoRedeemMaxShare = diskConfig.autoRedeemMaxShare;
     config.autoRedeemMaxPerDay = diskConfig.autoRedeemMaxPerDay;
+    for (const line of redeemPolicyWarnings(config)) console.error(line);
     // Read by the prober off this object per cycle, like the switch above.
     config.probeDisabledAccounts = diskConfig.probeDisabledAccounts === true;
     config.blockedModels = Array.isArray(diskConfig.blockedModels) ? diskConfig.blockedModels : [];
@@ -918,7 +976,9 @@ async function serverCommand() {
       if (diskSchedule) {
         // Validate and arm before publishing the disk value to live readers. A
         // bad hand edit leaves the prior schedule intact and makes reload fail.
-        warmer.rescheduleSchedule(diskSchedule);
+        // An unchanged schedule keeps running, as an unchanged interval does
+        // below (reloadSchedule).
+        warmer.reloadSchedule(diskSchedule);
         config.warmupSchedule = diskSchedule;
         config.warmupSeconds = 0;
       } else if (config.warmupSchedule || ms !== warmer.intervalMs) {
@@ -959,8 +1019,17 @@ async function serverCommand() {
     clearAddedAccountIds(config);
   };
 
-  const redeemer = new ResetCreditRedeemer(accountManager, { config });
-  const claudeRedeemer = new ClaudeResetRedeemer(accountManager, { config });
+  // Their lines are written through the console as it is when each is said,
+  // like the prober's and the warmer's. Both are built while a TUI start
+  // holds the console (captureEarlyConsole) and before headless mode tees it
+  // into --activity-log, so a log bound now would write to a hold that is
+  // never read again, or past the activity file.
+  const redeemerLog = (/** @type {string} */ line) => console.log(line);
+  const redeemer = new ResetCreditRedeemer(accountManager, { config, log: redeemerLog });
+  // Said at start and at each reload: a reset-credit limit set to a value it
+  // cannot read is off, and nothing else would say so.
+  for (const line of redeemPolicyWarnings(config)) console.error(line);
+  const claudeRedeemer = new ClaudeResetRedeemer(accountManager, { config, log: redeemerLog });
   const resetActions = createResetActions({ accountManager, claudeRedeemer, codexRedeemer: redeemer });
 
   let tui = null;
@@ -982,9 +1051,9 @@ async function serverCommand() {
    * one; the dashboard always listens, and hands back the loopback link
    * (`browserUrl`) for a page that is itself on this machine.
    * @param {'claude' | 'codex' | 'grok'} provider
-   * @param {{ signal?: AbortSignal, onPrompt?: (prompt: import('./login-flow.js').LoginPrompt & { browserUrl?: string | null }) => void, via: 'terminal' | 'dashboard' }} opts
+   * @param {{ signal?: AbortSignal, onPrompt?: (prompt: import('./login-flow.js').LoginPrompt & { browserUrl?: string | null }) => void, account?: string|null, via: 'terminal' | 'dashboard' }} opts
    */
-  const signInProvider = async (provider, { signal, onPrompt, via }) => {
+  const signInProvider = async (provider, { signal, onPrompt, via, account = null }) => {
     // The TUI's login panel shows the link, copies it and takes the paste;
     // `onPrompt` hands it what it needs once the flow is listening. Codex
     // always listens on 1455, because `ssh -L 1455:localhost:1455` makes it
@@ -1008,7 +1077,7 @@ async function serverCommand() {
       const flow = await startOAuthLogin({ loopback: via === 'dashboard' || openHere, signal, timeoutMs: PANEL_LOGIN_TIMEOUT_MS });
       if (openHere && flow.browserUrl && !signal?.aborted) openBrowser(flow.browserUrl);
       onPrompt?.({ provider: 'claude', url: flow.url, browserUrl: flow.browserUrl, remote, listening: Boolean(flow.browserUrl), note: null, submit: flow.submit, settled: flow.settled });
-      outcome = await upsertOAuthAccount(undefined, await flow.tokens, 'login', null, false, { fatal: false, notify: false });
+      outcome = await upsertOAuthAccount(undefined, await flow.tokens, 'login', null, false, { fatal: false, notify: false, renew: account });
     }
     await reloadAccounts();
     // The upsert reports `fileBacked` for the exact entry it updated: one that
@@ -1056,6 +1125,7 @@ async function serverCommand() {
         // the edit never reached disk and was silently undone by the next start.
         if (config.eventLogging != null) diskConfig.eventLogging = config.eventLogging;
         if (config.quotaBarPercent != null) diskConfig.quotaBarPercent = config.quotaBarPercent;
+        if (config.quotaBarStretch != null) diskConfig.quotaBarStretch = config.quotaBarStretch;
         if (config.accountSort != null) diskConfig.accountSort = config.accountSort;
         if (config.defaultClientMode != null) diskConfig.defaultClientMode = config.defaultClientMode;
         if (config.autoRedeemResets != null) diskConfig.autoRedeemResets = config.autoRedeemResets;
@@ -1086,7 +1156,7 @@ async function serverCommand() {
       probeQuota: async () => {
         const probe = prober;
         if (!probe) return null;
-        await probe.probeAll();
+        await probe.probeAll({ forceProfile: true });
         return probe.getStatus();
       },
       // ctrl-c / q from the TUI: funnel through the same idempotent shutdown as
@@ -1180,12 +1250,11 @@ async function serverCommand() {
     await atomicConfigUpdate((/** @type {any} */ diskConfig) => { result = setAccountCordoned(diskConfig, account, cordoned, spec); });
     return result;
   };
-
   // The dashboard's sign-in buttons (POST /teamclaude/login/*): the TUI
   // panel's flow, with the page holding the link and the paste field.
   hooks.webSignIns = new WebSignIns({
-    signIn: (provider, { signal, onPrompt }) => loggedSignIn({ provider, account: null, via: 'dashboard' },
-      () => signInProvider(provider, { signal, onPrompt, via: 'dashboard' })),
+    signIn: (provider, { signal, onPrompt, account = null }) => loggedSignIn({ provider, account, via: 'dashboard' },
+      () => signInProvider(provider, { signal, onPrompt, account, via: 'dashboard' })),
   });
 
   // The sign-in popup's other two kinds (provider-signin.js): a pasted API
@@ -1257,10 +1326,22 @@ async function serverCommand() {
   hooks.syncCluster = syncCluster;
 
   // The dashboard's Remove (POST /teamclaude/remove).
-  hooks.removeAccount = createAccountRemover({
+  const removeRunningAccount = createAccountRemover({
     accountManager, config, exclusive: accountQueue,
     persist: () => atomicConfigUpdate(mergeAccountsOnto),
   });
+
+  // Both control routes must record the removal before a save can adopt
+  // accounts from disk again. The legacy route already supplies a live row.
+  hooks.removeAccount = (/** @type {any} */ target, /** @type {any} */ spec) => {
+    if (typeof target !== 'string') return removeRunningAccount(target);
+    const row = resolveConfiguredAccount(config, target, spec?.orgFilter);
+    const index = config.accounts.indexOf(row);
+    const live = accountManager.accounts.find((/** @type {any} */ _a, /** @type {number} */ i) =>
+      configIndexFor(config.accounts, accountManager.accounts, i) === index);
+    if (!live) throw new ConfigOpError('account is no longer active');
+    return removeRunningAccount(live);
+  };
 
   // Whether one of a Codex account's free rate-limit reset credits should be
   // spent to undo a spent weekly window. Wired as a hook rather than reached
@@ -1358,6 +1439,17 @@ async function serverCommand() {
   // Shared with the listener (drain.js): POST /teamclaude/drain flips it, and a graceful
   // shutdown waits on the same in-flight count.
   const drain = createDrainState();
+  // The resets routes: the same reads and claims as the TUI's resets panel.
+  hooks.resetActions = resetActions;
+  // The sign-in routes behind the dashboard's Add account control: the TUI
+  // panel's own path (loginAccount above) with the page in the panel's place.
+  // No loopback listener, since the browser is on another machine; the same
+  // upsert, which throws instead of exiting and leaves the reload to us.
+  hooks.dashboardLogin = createDashboardLogin({
+    startLogin: startOAuthLogin,
+    upsert: (/** @type {Record<string, any>} */ tokens, /** @type {{ account?: string|null }} */ { account = null } = {}) => upsertOAuthAccount(undefined, tokens, 'login', null, false, { fatal: false, notify: false, renew: account }),
+    reload: reloadAccounts,
+  });
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, drain });
   // Said once, at start: a value that is set but cannot turn the drain on would otherwise
   // leave SIGTERM stopping at once with nothing to say why.
@@ -1449,7 +1541,7 @@ async function serverCommand() {
   // The web dashboard's one-shot probe button uses the same zero-spend action
   // as the TUI's `p` key. Assigned after construction because the hook object
   // is already shared with the server created above.
-  hooks.probeQuota = () => prober?.probeAll();
+  hooks.probeQuota = () => prober?.probeAll({ forceProfile: true });
   // A dashboard card's refresh button: the same probe, for one account.
   hooks.probeAccountQuota = (/** @type {any} */ account) => prober.probeOne(account);
   prober.start();
@@ -1500,6 +1592,14 @@ async function serverCommand() {
   // that says it is a candidate has to be one the others can see saying so.
   if (server.listening) syncCluster.start();
   else server.once('listening', () => syncCluster.start());
+  // Signed in, this install's tokens live in the callback.net store, and the
+  // code shown for a sign-in someone else started would hand them over: the
+  // reminder goes out at every start (see CALLBACK_PHISHING_WARNING).
+  if (accountSyncMode(config).mode === 'off') loadCallbackToken().then((token) => {
+    if (!token) return;
+    console.log('[TeamClaude] Signed in to callback.net: account tokens are synced to your credential store there.');
+    for (const line of CALLBACK_PHISHING_WARNING) console.log(`[TeamClaude] ${line}`);
+  }).catch(() => {});
 
   // Background self-update for a backgrounded (headless) server. Skipped under
   // the TUI, where npm's install output would corrupt the display — interactive
@@ -1578,6 +1678,7 @@ async function importCommand() {
   // applied) before anything reaches the network. The list is not written back
   // from this copy — upsertOAuthAccount re-reads the file when it saves.
   const config = await loadOrCreateConfig();
+  refuseApiKeyName(config);
 
   let name = argValue('--name');
   const jsonStr = argValue('--json');
@@ -1621,6 +1722,35 @@ async function importCommand() {
 }
 
 // ── login ───────────────────────────────────────────────────
+
+/**
+ * Why a login or import is not saved under an API-key account's name (see
+ * apiKeyNamed), and what to do. The `--name` advice is for the command line;
+ * the TUI's sign-in takes no name.
+ * @param {string} name
+ * @param {boolean} cli
+ */
+function apiKeyNameRefusal(name, cli) {
+  return `"${name}" already names an API-key account: ${cli ? 'sign in under another --name, or ' : ''}remove or rename that account first`;
+}
+
+/**
+ * Exit when `--name` names an API-key account and no Claude OAuth one, before
+ * anything is opened, read or renewed. The save would refuse that name
+ * (upsertOAuthAccount), but only after the sign-in, or the renewal an import's
+ * stale token needs, had been spent, and their token would be dropped. With a
+ * Claude OAuth account of that name, the login may well be its own, and goes
+ * ahead. A Codex account of that name is no such reason: a Claude login is
+ * never a Codex account's (sameIdentity tells the providers apart).
+ * @param {Record<string, any>} config
+ */
+function refuseApiKeyName(config) {
+  const name = argValue('--name');
+  const accounts = config?.accounts || [];
+  if (!name || accounts.some((/** @type {any} */ a) => a?.type === 'oauth' && providerOf(a) === 'anthropic' && a.name === name) || !apiKeyNamed(accounts, name)) return;
+  console.error(apiKeyNameRefusal(name, true));
+  process.exit(1);
+}
 
 /**
  * The --routing flag: the account's own egress proxy URL
@@ -1864,12 +1994,12 @@ async function upsertProviderLogin(provider, requestedName, creds, routing = nul
     // When the refresh token lapses, if these credentials came with it.
     setRefreshTokenExpiry(account, creds.refreshTokenExpiresAt);
 
-    // Identity for a Codex account is its ChatGPT account id and user id, for
-    // a Grok account its user id; fall back to the display name when upstream
-    // did not supply one.
-    const idx = config.accounts.findIndex(a => (
-      a.provider === provider && (sameIdentity(a, account) || a.name === account.name)
-    ));
+    // By ChatGPT account and user id, not by the email the login is named
+    // after: one person's Personal plan and Business workspace share it.
+    const target = provider === 'codex'
+      ? codexLoginTarget(config.accounts, account, { userNamed: !!requestedName, planType: creds.planType })
+      : { name, index: config.accounts.findIndex(a => a.provider === provider && (sameIdentity(a, account) || a.name === account.name)) };
+    const idx = target.index;
     if (idx >= 0) {
       const prev = config.accounts[idx];
       config.accounts[idx] = { ...prev, ...account, name: prev.name };
@@ -1883,10 +2013,13 @@ async function upsertProviderLogin(provider, requestedName, creds, routing = nul
       console.log(`Updated account "${prev.name}"`);
       if (!storeRouting) noteUnusedRouting(prev, routing);
     } else {
+      account.name = target.name;
       assertAccountLimit(config.accounts, account);
       config.accounts.push(account);
       outcome = { action: 'added', name: account.name };
-      console.log(`Added account "${account.name}"${creds.planType ? ` (${creds.planType})` : ''}`);
+      // The plan once, when the name does not already carry it; it is a token claim.
+      const plan = creds.planType && !account.name.endsWith(`(${creds.planType})`) ? ` (${sanitizeText(creds.planType)})` : '';
+      console.log(`Added account "${account.name}"${plan}`);
     }
     signedIn = config.accounts[idx >= 0 ? idx : config.accounts.length - 1];
   });
@@ -1903,10 +2036,11 @@ async function loginCommand() {
     }
     // Before anything is opened or asked: the token this login returns carries
     // `user:inference` alone, so the profile that names every other login
-    // cannot be read with it, and the name is all the account is known by.
+    // cannot be read with it. The name is what the account is known by, with
+    // the account its token answer names, when it names one (upsertOAuthAccount).
     if (!argValue('--name')) {
       console.error('--long-lived needs --name: its token serves inference only, so the account cannot be named from its profile.');
-      console.error('Usage: teamclaude login --long-lived --name <name>   (the name of an existing account renews that one)');
+      console.error('Usage: teamclaude login --long-lived --name <name>   (an existing account\'s name renews it, unless the token was signed in as another account)');
       process.exit(1);
     }
     await loginOAuthCommand({ pasteOnly: true, longLived: true });
@@ -2024,6 +2158,7 @@ async function loginApiCommand() {
 
 async function loginOAuthCommand({ pasteOnly = false, longLived = false } = {}) {
   const loaded = await loadOrCreateConfig(); // first run: create the file; the save re-reads it
+  refuseApiKeyName(loaded);
   let name = argValue('--name');
   const { routing, store } = loginRouting(loaded);
   await requireWorkingRouting(routing, upstreamFor({ type: 'oauth' }, loaded.upstream));
@@ -2450,7 +2585,7 @@ async function switchCommand() {
   const headers = { 'x-api-key': config.proxy.apiKey };
   const name = args[1] && !args[1].startsWith('-') ? args[1] : null;
 
-  if (args.includes('--session')) {
+  if (args.includes('--session') || args.includes('--to')) {
     await switchSessionCommand(port, headers, name);
     return;
   }
@@ -2510,7 +2645,7 @@ async function switchCommand() {
     // Run from inside a Claude Code session (a `!` command, a tool), this is
     // easy to mistake for moving just that session (#543).
     if (process.env.CLAUDE_CODE_SESSION_ID) {
-      console.log(`This moved every session that is not pinned. To move only this one: teamclaude switch ${/^[\w.@+-]+$/.test(name) ? name : JSON.stringify(name)} --session`);
+      console.log(`This moved every session that is not pinned. To move only this one: teamclaude switch --session --to ${shellWord(name)}`);
     }
   } catch (err) {
     console.error('Cannot connect to proxy at localhost:' + port);
@@ -2522,33 +2657,56 @@ async function switchCommand() {
 
 /**
  * `teamclaude switch <account> --session [<id>]`: hold one client session on an
- * account, leaving the rest of the fleet alone (#543). `--clear` drops the pin.
+ * account, leaving the rest of the fleet alone (#543). `--session [<id>] --to
+ * <account>` does the same with the account last. `--clear` drops the pin,
+ * `--stay` declines the move advice, and no account prints that advice.
  * The id defaults to $CLAUDE_CODE_SESSION_ID, which Claude Code exports to the
  * commands it runs, so from inside a session the flag alone names it.
  * @param {number} port
  * @param {Record<string, string>} headers
- * @param {string|null} name
+ * @param {string|null} positional
  */
-async function switchSessionCommand(port, headers, name) {
-  const at = args.indexOf('--session');
-  const given = args[at + 1] && !args[at + 1].startsWith('-') ? args[at + 1] : null;
+async function switchSessionCommand(port, headers, positional) {
+  // Exactly `switch --session [<id>] --to <account>`: the account is the last
+  // word, verbatim even when shaped like a flag, and nothing may follow it.
+  const toAt = args.indexOf('--to');
+  if (toAt !== -1) {
+    const idOk = toAt === 2 || (toAt === 3 && !args[2].startsWith('-'));
+    if (args.length > toAt + 2 && args[1] === '--session' && idOk) {
+      console.error(`Unexpected words after the account "${args[toAt + 1]}": ${args.slice(toAt + 2).join(' ')}. Quote an account name with spaces as one word.`);
+      process.exit(1);
+    }
+    if (args.length !== toAt + 2 || args[1] !== '--session' || !idOk) {
+      console.error('Usage: teamclaude switch --session [<id>] --to <account>   (the account is the last word, whatever it looks like; nothing else may be given)');
+      process.exit(1);
+    }
+  }
+  const rest = toAt === -1 ? args : args.slice(0, toAt);
+  const at = rest.indexOf('--session');
+  const given = at !== -1 && rest[at + 1] && !rest[at + 1].startsWith('-') ? rest[at + 1] : null;
+  const clear = rest.includes('--clear');
+  const name = toAt === -1 ? positional : args[toAt + 1];
   const sessionId = given || process.env.CLAUDE_CODE_SESSION_ID || null;
-  const clear = args.includes('--clear');
   if (!sessionId) {
     console.error('No session to pin: pass --session <id>, or run this from inside a Claude Code session (it reads $CLAUDE_CODE_SESSION_ID).');
     process.exit(1);
   }
-  if (!clear && !name) {
-    console.error('Usage: teamclaude switch <account> --session [<id>]   (or: teamclaude switch --session [<id>] --clear)');
+  const decline = rest.includes('--stay');
+  if (decline && (clear || name)) {
+    console.error('Usage: teamclaude switch --session [<id>] --stay   (--stay keeps the session where it is, so it takes no account and no --clear)');
     process.exit(1);
   }
   const shown = sessionId.slice(0, 8);
   let res;
   try {
-    res = await fetch(`http://localhost:${port}/teamclaude/session-pin`, {
+    if (!clear && !name && !decline) {
+      await sessionAdviceReport(port, headers, sessionId);
+      return;
+    }
+    res = await fetch(`http://localhost:${port}/teamclaude/${decline ? 'session-advice/decline' : 'session-pin'}`, {
       method: 'POST',
       headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, account: clear ? null : name }),
+      body: JSON.stringify(decline ? { sessionId } : { sessionId, account: clear ? null : name }),
     });
   } catch (/** @type {any} */ err) {
     console.error('Cannot connect to proxy at localhost:' + port);
@@ -2571,6 +2729,10 @@ async function switchSessionCommand(port, headers, name) {
     console.log(data.cleared ? `Session ${shown} unpinned; it follows the fleet again.` : `Session ${shown} had no pin.`);
     return;
   }
+  if (decline) {
+    console.log(data.recorded ? `Session ${shown} stays where it is; its move advice is held for the cooldown.` : 'Session move advice is off (sessionAdvice.enabled), so there was nothing to hold.');
+    return;
+  }
   console.log(`Session ${shown} pinned to "${data.account}"; other sessions are unchanged.`);
   if (data.eligible === false) {
     console.error(`Warning: "${data.account}" is ${data.reason || 'not currently eligible'}, and a pinned session does not rotate away, so its requests will fail until that changes.`);
@@ -2584,12 +2746,153 @@ async function switchSessionCommand(port, headers, name) {
   }
 }
 
+/**
+ * `teamclaude switch --session [<id>]` with no account: the session's account,
+ * each account's weekly usage and the server's move advice (`--json`: raw).
+ * @param {number} port
+ * @param {Record<string, string>} headers
+ * @param {string} sessionId
+ */
+async function sessionAdviceReport(port, headers, sessionId) {
+  const res = await fetch(`http://localhost:${port}/teamclaude/session-advice?session=${encodeURIComponent(sessionId)}`, { headers });
+  const advice = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    console.error(typeof advice.error === 'string' ? advice.error : `Session advice failed: unexpected reply from localhost:${port} (HTTP ${res.status}).`);
+    process.exit(1);
+  }
+  if (args.includes('--json')) {
+    await writeStdout(`${JSON.stringify(advice, null, 2)}\n`);
+    return;
+  }
+  const quotaRes = await fetch(`http://localhost:${port}/teamclaude/quota`, { headers });
+  const quota = quotaRes.ok ? await quotaRes.json().catch(() => null) : null;
+  console.log(renderStatusLine(advice, quota));
+  console.log(`reason: ${advice.reason}`);
+  const command = moveCommand(advice, sessionId);
+  if (command) console.log(`move command: ${command}`);
+}
+
+// ── Claude Code status line and Stop hook ───────────────────
+
+// Both run inside Claude Code on every turn, so neither may fail it: a server
+// that is down or slow costs at most a second, and they exit 0 regardless.
+
+/**
+ * Claude Code's JSON on stdin, `{}` when there is none. Rejects, as for invalid
+ * JSON, on more than 256 KiB or a stdin still open after a second.
+ * @returns {Promise<any>}
+ */
+async function readStdinJson() {
+  if (process.stdin.isTTY) return {};
+  const maxBytes = 256 * 1024;
+  const text = await new Promise((resolve, reject) => {
+    /** @type {Buffer[]} */
+    const chunks = [];
+    let size = 0;
+    const done = (/** @type {Error|null} */ err) => {
+      clearTimeout(timer);
+      process.stdin.removeAllListeners('data').removeAllListeners('end').removeAllListeners('error');
+      if (err) {
+        process.stdin.destroy();
+        reject(err);
+      } else {
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      }
+    };
+    const timer = setTimeout(() => done(new Error('stdin still open')), 1000);
+    process.stdin.on('data', (/** @type {Buffer} */ chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) done(new Error('stdin too large'));
+      else chunks.push(chunk);
+    });
+    process.stdin.once('end', () => done(null));
+    process.stdin.once('error', done);
+  });
+  return text.trim() ? JSON.parse(text) : {};
+}
+
+/**
+ * How long the status line and the Stop hook wait for the server: a second,
+ * since Claude Code draws nothing while they run. TEAMCLAUDE_SURFACE_TIMEOUT_MS
+ * sets another budget.
+ */
+function surfaceTimeoutMs() {
+  const configured = Number(envVar('SURFACE_TIMEOUT_MS'));
+  return configured > 0 ? configured : 1000;
+}
+
+/**
+ * GET a control route of the running server; null when it does not answer OK
+ * within the budget (surfaceTimeoutMs).
+ * @param {any} config
+ * @param {string} path
+ */
+async function surfaceGet(config, path) {
+  try {
+    const res = await fetch(`http://localhost:${config.proxy.port}${path}`, {
+      headers: { 'x-api-key': config.proxy.apiKey },
+      signal: AbortSignal.timeout(surfaceTimeoutMs()),
+    });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The advice for stdin's session id, else for $CLAUDE_CODE_SESSION_ID: whether
+ * the two name the same session as the proxy's header is not established.
+ * Null when neither id names a session the proxy knows.
+ * @param {any} config
+ * @param {unknown} stdinId
+ * @returns {Promise<{ id: string, advice: any } | null>}
+ */
+async function surfaceAdvice(config, stdinId) {
+  const ids = new Set([stdinId, process.env.CLAUDE_CODE_SESSION_ID]
+    .filter(/** @returns {id is string} */ id => typeof id === 'string' && SESSION_ID_SHAPE.test(id)));
+  for (const id of ids) {
+    const advice = await surfaceGet(config, `/teamclaude/session-advice?session=${encodeURIComponent(id)}`);
+    if (advice?.account) return { id, advice };
+  }
+  return null;
+}
+
+async function statuslineCommand() {
+  let line = renderStatusLine(null, null);
+  try {
+    const config = await loadConfig({ applyProxy: false });
+    if (config) {
+      const input = await readStdinJson().catch(() => ({}));
+      const [found, quota] = await Promise.all([surfaceAdvice(config, input?.session_id), surfaceGet(config, '/teamclaude/quota')]);
+      line = renderStatusLine(found?.advice ?? null, quota);
+    }
+  } catch {
+    // The neutral line above.
+  }
+  await writeStdout(`${line}\n`);
+}
+
+async function stopHookCommand() {
+  try {
+    const config = await loadConfig({ applyProxy: false });
+    if (!config) return;
+    const input = await readStdinJson();
+    const found = await surfaceAdvice(config, input?.session_id);
+    const output = found && await stopHookTurn(NOTICE_DIR, found.id, found.advice);
+    if (output) await writeStdout(`${JSON.stringify(output)}\n`);
+  } catch {
+    // No output: the hook never decides the turn on its own failure.
+  }
+}
+
 // ── accounts ────────────────────────────────────────────────
 
 async function accountsCommand() {
   if (args[1] === 'export') return accountsExportCommand();
   if (args[1] === 'import') return accountsImportCommand();
-  const config = await loadOrCreateConfig();
+  // Both writes below pair rows by entry id against a fresh read of the file,
+  // so a file written before ids existed needs its ids on disk first.
+  const config = await loadConfigWithIdsOnDisk();
   const verbose = args.includes('-v') || args.includes('--verbose');
 
   if (config.accounts.length === 0) {
@@ -2598,15 +2901,19 @@ async function accountsCommand() {
     return;
   }
 
-  // Both writes below pair rows by entry id against a fresh read of the file,
-  // so a file written before ids existed needs its ids on disk first.
-  await persistMintedAccountIds(config);
+  // The renewal and the profile read below are Anthropic's endpoints, so only a
+  // Claude login's tokens may go there: a Codex row holds OpenAI's tokens, and a
+  // third-party backend (`upstream`) row holds another API's key. Nor a
+  // long-lived login: its token cannot read the profile (403). The prober
+  // draws the same line (isAnthropicProbeTarget).
+  const isClaudeLogin = (/** @type {Record<string, any>} */ a) => a.type === 'oauth'
+    && providerOf(a) === 'anthropic' && !a.upstream && !isLongLived(a);
 
   // Refresh expired tokens before fetching profiles. Each call goes by the
   // account's own routing when it has one — this is that account's traffic.
   const refreshed = [];
   await Promise.all(config.accounts.map(async (a) => {
-    if (a.type !== 'oauth' || !a.refreshToken || isLongLived(a)) return;
+    if (!isClaudeLogin(a) || !a.refreshToken) return;
     if (!isTokenExpiringSoon(a.expiresAt)) return;
     try {
       // Through the callback.net lock when signed in there, as the running
@@ -2742,6 +3049,8 @@ async function accountsCommand() {
     const hasProfile = p && !p.error;
     const tier = hasProfile ? (p.hasClaudeMax ? 'Max' : p.hasClaudePro ? 'Pro' : 'subscription') : null;
     const status = hasProfile ? `Claude ${tier}`
+      : providerOf(a) === 'codex' ? 'Codex'
+      : a.upstream ? 'third-party backend'
       : isLongLived(a) ? 'long-lived token, inference only'
       : `unknown (${p?.error || 'no token'})`;
     const src = a.source ? `, ${a.source}` : '';
@@ -2882,7 +3191,7 @@ async function accountsExportCommand() {
   const force = args.includes('--force');
   const disableSource = args.includes('--disable-source');
 
-  const config = await loadOrCreateConfig();
+  const config = await loadConfigWithIdsOnDisk();
   // Asked before the snapshot, so the tokens are read the moment before they are written.
   const passphrase = plain ? null : await transferPassphrase({ confirm: true });
   // A running server renews tokens at any moment, and a renewal between the
@@ -2894,8 +3203,6 @@ async function accountsExportCommand() {
     console.error('then export with --disable-source: a running server can renew a login after it is written to the file.');
     process.exit(1);
   }
-  // --disable-source pairs the exported rows by entry id on a fresh read.
-  await persistMintedAccountIds(config);
   /** @type {Awaited<ReturnType<typeof collectExportAccounts>>} */
   let snapshot = { accounts: [], ids: [], fileBacked: [], skipped: [] };
   await withConfigLock(getConfigPath(), async () => {
@@ -3016,18 +3323,33 @@ async function apiCommand() {
     account = resolveAccount(accounts, accountName, argValue('--org'));
     if (!account) { console.error(`Account "${accountName}" not found`); process.exit(1); }
   } else {
-    account = accounts.find(a => a.type === 'oauth') || accounts[0];
+    // A Claude login, or for an absolute URL on a provider's own host that
+    // provider's login: a pick nobody named must not put one provider's token on
+    // another's host.
+    const host = path.startsWith('http') && URL.canParse(path) ? new URL(path).hostname : null;
+    const hostProvider = providerForHost(host);
+    const wanted = hostProvider || 'anthropic';
+    account = accounts.find(a => a.type === 'oauth' && providerOf(a) === wanted && !a.upstream);
+    // The first account stands in only where its credential goes to its own
+    // host (a path) or to a host no provider owns. On a provider's host with
+    // no login of that provider, it would be another provider's token there.
+    if (!account && hostProvider) {
+      console.error(`No ${hostProvider} login to use on ${host}. Name the account with --account to send its credential there anyway.`);
+      process.exit(1);
+    }
+    account ||= accounts[0];
     if (!account) { console.error('No accounts configured'); process.exit(1); }
   }
 
   const credential = account.accessToken || account.apiKey;
-  const isOAuth = account.type === 'oauth';
-  const upstream = config.upstream || 'https://api.anthropic.com';
+  // The account's own host and header: a Codex login's tokens are OpenAI's and
+  // a backend's key is that API's, and neither belongs at the Anthropic upstream.
+  const upstream = upstreamFor(account, config.upstream);
   const url = path.startsWith('http') ? path : `${upstream}${path}`;
 
-  const headers = isOAuth
-    ? { 'Authorization': `Bearer ${credential}` }
-    : { 'x-api-key': credential };
+  /** @type {Record<string, string>} */
+  const headers = {};
+  applyAuthHeaders(headers, { ...account, credential });
 
   const fetchOpts = { method, headers };
   if (data) {
@@ -3444,15 +3766,56 @@ async function thresholdCommand() {
 // ── distribute ──────────────────────────────────────────────
 
 
+/**
+ * Split a command's arguments into positionals and the flags it knows,
+ * accepting `--flag value` and `--flag=value`. A switch takes no value. Null
+ * when an argument is not one of them or a value is missing.
+ * @param {string[]} rest
+ * @param {string[]} valued
+ * @param {string[]} [switches]
+ * @returns {{ positional: string[], values: Record<string, string>, set: Set<string> }|null}
+ */
+function parseCommandFlags(rest, valued, switches = []) {
+  /** @type {string[]} */
+  const positional = [];
+  /** @type {Record<string, string>} */
+  const values = {};
+  const set = new Set();
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (!arg.startsWith('--')) { positional.push(arg); continue; }
+    const eq = arg.indexOf('=');
+    const name = eq >= 0 ? arg.slice(0, eq) : arg;
+    if (switches.includes(name) && eq < 0) { set.add(name); continue; }
+    if (!valued.includes(name)) return null;
+    const value = eq >= 0 ? arg.slice(eq + 1) : rest[++i];
+    if (value === undefined || value === '') return null;
+    values[name] = value;
+  }
+  return { positional, values, set };
+}
+
+/** The adaptive scoring a config resolves to: absent is burndown. */
+function adaptiveScoring(/** @type {any} */ config) {
+  const scoring = config.adaptiveDistribution?.scoring;
+  return typeof scoring === 'string' ? scoring : 'burndown';
+}
+
 async function distributeCommand() {
   const config = await loadOrCreateConfig();
-  const arg = args[1];
+  const parsed = parseCommandFlags(args.slice(1), ['--scoring']);
+  if (!parsed || parsed.positional.length > 1) {
+    console.error(DISTRIBUTE_USAGE);
+    process.exit(1);
+  }
+  const arg = parsed.positional[0];
+  const scoring = parsed.values['--scoring'];
   // The mode, not a boolean: `!!` would report "adaptive" as a plain "on" and,
   // worse, write `true` back over it on the next set.
   const current = distributionMode(config.distributeSessions);
 
-  if (arg === undefined) {
-    console.log(`Session distribution: ${current}`);
+  if (arg === undefined && scoring === undefined) {
+    console.log(`Session distribution: ${current}${current === 'adaptive' ? ` (scoring: ${adaptiveScoring(config)})` : ''}`);
     console.log('Set with: teamclaude distribute <on|off|adaptive|affinity|drain|load>');
     console.log('On: each session stays on its account for cache reuse, and new sessions spread');
     console.log('across equal-priority accounts by load. Off: quota-driven rotation only.');
@@ -3474,7 +3837,8 @@ async function distributeCommand() {
   else if (arg === 'affinity') next = 'affinity';
   else if (arg === 'drain') next = 'drain';
   else if (arg === 'load') next = 'load';
-  if (!next) {
+  // The scoring belongs to adaptive mode, so it is set together with it.
+  if (!next || (scoring !== undefined && next !== 'adaptive')) {
     console.error(DISTRIBUTE_USAGE);
     process.exit(1);
   }
@@ -3490,12 +3854,85 @@ async function distributeCommand() {
   try {
     await atomicConfigUpdate((/** @type {any} */ disk) => {
       saved = disk;
-      if (!setDistribution(disk, next)) throw unchanged;
+      // The scoring is checked first: a refused one leaves the mode unwritten too.
+      const scoringChanged = scoring !== undefined && setAdaptiveScoring(disk, scoring);
+      const modeChanged = setDistribution(disk, next);
+      if (!scoringChanged && !modeChanged) throw unchanged;
     });
   } catch (err) {
+    if (err instanceof ConfigOpError) {
+      console.error(err.message);
+      process.exit(1);
+    }
     if (err !== unchanged) throw err;
   }
   console.log(DISTRIBUTE_MODES[next].said);
+  if (scoring !== undefined) console.log(`Adaptive scoring: ${adaptiveScoring(saved)}.`);
+  await notifyRunningServer(saved);
+}
+
+// ── expiry ──────────────────────────────────────────────────
+
+/** One line for the `expiryRouting` setting, as the router resolves it. */
+function describeExpiryRouting(/** @type {unknown} */ value) {
+  const r = resolveExpiryRouting(value);
+  const reclaim = r.reclaimHours > 0
+    ? `reclaim within ${r.reclaimHours}h${r.reclaimAcrossOrganizations ? ', across organizations' : ''}`
+    : 'reclaim off';
+  return `Expiry routing: ${r.enabled ? 'on' : 'off'} (tolerance ${r.tolerance}, preempt ${r.preempt ? 'on' : 'off'}, ${reclaim})`;
+}
+
+async function expiryCommand() {
+  const config = await loadOrCreateConfig();
+  const parsed = parseCommandFlags(args.slice(1), ['--tolerance', '--reclaim-hours'], ['--preempt', '--no-preempt']);
+  if (!parsed) {
+    console.error(EXPIRY_USAGE);
+    process.exit(1);
+  }
+  const { positional, values, set } = parsed;
+
+  if (!positional.length && !Object.keys(values).length && !set.size) {
+    console.log(describeExpiryRouting(config.expiryRouting));
+    console.log('Set with: teamclaude expiry <on|off> [--tolerance <ratio>] [--reclaim-hours <hours>] [--no-preempt]');
+    console.log('On: prefer the accounts whose weekly quota is ample and resets soonest, so it');
+    console.log('is spent before it expires. This is what makes placement reset-aware.');
+    return;
+  }
+
+  const onOff = positional[0];
+  const enabled = ['on', 'true', 'yes', '1'].includes(onOff) ? true
+    : ['off', 'false', 'no', '0'].includes(onOff) ? false
+      : null;
+  if (positional.length !== 1 || enabled === null || (set.has('--preempt') && set.has('--no-preempt'))) {
+    console.error(EXPIRY_USAGE);
+    process.exit(1);
+  }
+
+  /** @type {{ enabled: boolean, tolerance?: string, reclaimHours?: string, preempt?: boolean }} */
+  const change = { enabled };
+  if (values['--tolerance'] !== undefined) change.tolerance = values['--tolerance'];
+  if (values['--reclaim-hours'] !== undefined) change.reclaimHours = values['--reclaim-hours'];
+  if (set.has('--preempt')) change.preempt = true;
+  if (set.has('--no-preempt')) change.preempt = false;
+
+  // As for distribute: an unchanged setting is not rewritten, and the server is
+  // notified either way.
+  const unchanged = new Error('unchanged');
+  /** @type {any} */
+  let saved = config;
+  try {
+    await atomicConfigUpdate((/** @type {any} */ disk) => {
+      saved = disk;
+      if (!setExpiryRouting(disk, change)) throw unchanged;
+    });
+  } catch (err) {
+    if (err instanceof ConfigOpError) {
+      console.error(err.message);
+      process.exit(1);
+    }
+    if (err !== unchanged) throw err;
+  }
+  console.log(describeExpiryRouting(saved.expiryRouting));
   await notifyRunningServer(saved);
 }
 
@@ -3588,9 +4025,35 @@ function describeCallbackUser(/** @type {{ id: string|null, email: string|null, 
   return me.name || me.email || me.id || 'an unnamed user';
 }
 
-// Sign-in to callback.net: a poll-token OAuth2 flow (see callback-auth.js), so
-// the browser that approves it can be on any machine. The token is this
-// install's own and lives beside the config, apart from the pooled accounts.
+/**
+ * One line from stdin, after `prompt` on stderr. Rejects when stdin ends (or
+ * Ctrl-C is pressed) before a line arrives, so a piped-in empty stdin fails
+ * rather than hangs.
+ * @param {string} prompt
+ * @returns {Promise<string>}
+ */
+function readLineFromStdin(prompt) {
+  return new Promise((resolve, reject) => {
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    let answered = false;
+    let cancelled = false;
+    rl.on('SIGINT', () => { cancelled = true; rl.close(); });
+    rl.on('close', () => {
+      if (!answered) reject(new Error(cancelled ? 'cancelled' : 'stdin closed before a code was entered'));
+    });
+    rl.question(prompt, (answer) => {
+      answered = true;
+      rl.close();
+      resolve(answer);
+    });
+  });
+}
+
+// Sign-in to callback.net: an authorization-code flow with PKCE whose redirect
+// is callback.net's show-code page (see callback-auth.js), so the browser that
+// approves it can be on any machine and the user pastes the code it shows. The
+// token is this install's own and lives beside the config, apart from the
+// pooled accounts.
 async function callbackCommand() {
   const sub = args[1];
   if (sub === 'login') {
@@ -3624,16 +4087,18 @@ async function callbackCommand() {
     let token;
     try {
       token = await loginCallback({
-        onUrl: (url, { lifetimeSeconds }) => {
+        onUrl: (url) => {
+          for (const line of CALLBACK_PHISHING_WARNING) console.log(line);
+          console.log('');
           console.log('Open this URL to sign in to callback.net:');
           console.log('');
           console.log(`  ${url}`);
           console.log('');
-          console.log(`Waiting for approval (the link is good for ${Math.round(lifetimeSeconds / 60)} minutes; Ctrl-C to cancel)...`);
           // The URL is on the screen either way; over SSH a browser opened
           // here is one nobody would see.
           if (!args.includes('--no-browser') && !isRemoteSession()) openBrowser(url);
         },
+        readCode: () => readLineFromStdin('Paste the code callback.net shows after you approve: '),
       });
     } catch (/** @type {any} */ err) {
       console.error(`callback.net sign-in failed: ${sanitizeText(err?.message || err)}`);
@@ -3709,7 +4174,8 @@ async function updateCommand() {
   const cur = currentVersion();
   console.log(`Current version: ${cur || 'unknown'}`);
 
-  const kind = await installKind();
+  const how = await installInfo();
+  const kind = how.kind;
   if (kind === 'git') {
     console.log('This is a git checkout — npm will not update it.');
     console.log('A docker compose checkout updates on a schedule with: teamclaude update compose install');
@@ -3725,10 +4191,12 @@ async function updateCommand() {
     else console.log(`TeamClaude ${info.latest} is available. ${updateAdvice(kind)}`);
     return;
   }
-  // `npm install -g` would put a second copy in npm's global directory and
-  // leave this one, the one on PATH, as it is.
-  if (kind === 'pnpm') {
-    console.log(`This copy was installed with pnpm, which npm cannot update. Run: ${updateCommandFor(kind)}`);
+  // A pnpm copy is updated with pnpm: `npm install -g` would put a second copy
+  // in npm's global directory and leave this one, the one on PATH, as it is.
+  // One that pnpm cannot be run for, or that is not a global install of a
+  // registry release, is left for the operator, with the command.
+  if (how.kind === 'pnpm' && !how.inPlace) {
+    console.log(`This copy was installed with pnpm, which npm cannot update${how.why ? ` (${how.why})` : ''}. Run: ${updateCommandFor(how.kind)}`);
     return;
   }
 
@@ -3742,13 +4210,26 @@ async function updateCommand() {
     console.log(`Already up to date (latest is ${info.latest}).`);
     return;
   }
+  // A version with a suffix is a build of the operator's own: say what would
+  // replace it instead of doing it.
+  if (how.inPlace && !isReleaseVersion(info.current)) {
+    console.log(`${info.latest} is out, but this copy (${info.current}) is not a published release, so it is left as it is. To replace it: ${manualUpdateCommand(how)}`);
+    return;
+  }
 
   console.log(`Updating ${info.current} → ${info.latest} …`);
-  const ok = await runUpdate(info.latest);
+  let held = false;
+  // `pnpmMinimumReleaseAge` is the only setting this command reads; with no
+  // config, or one that cannot be read, the default applies.
+  const releaseAge = how.manager === 'pnpm' ? pnpmReleaseAge(await loadConfig({ applyProxy: false }).catch(() => null)) : null;
+  const ok = await runUpdate(info.latest, how.manager === 'pnpm' ? { pnpm: how.pnpm, releaseAge, onHeld: () => { held = true; } } : {});
   if (ok) {
     console.log(`Updated to ${info.latest}. Restart teamclaude to use the new version.`);
+  } else if (held) {
+    console.error(`pnpm is holding ${info.latest} back until it is older (${releaseAge == null ? 'its own minimumReleaseAge; "pnpmMinimumReleaseAge": 0 in the config overrides it for this update' : 'the release age "pnpmMinimumReleaseAge" asks for'}). Run this again later.`);
+    process.exitCode = 1;
   } else {
-    console.error(`Update failed. Try manually: npm install -g ${PKG_NAME}@latest`);
+    console.error(`Update failed. Try manually: ${manualUpdateCommand(how)}`);
     process.exitCode = 1;
   }
 }
@@ -3776,9 +4257,10 @@ function resolveAccount(accounts, query, orgFilter) {
 
 /**
  * resolveAccount for use inside a config update: the same two refusals, in the
- * same words, thrown rather than printed. Exiting there would leave the config
- * lock behind for the next writer to wait out; thrown, the update is abandoned
- * with the file untouched and updateConfigOrExit prints the message.
+ * same words, thrown rather than printed. Thrown, the update is abandoned with
+ * the file untouched, the lock is released, and updateConfigOrExit prints the
+ * message. Exiting there would leave the lock file behind for the next writer
+ * to find its holder gone and break (config.js).
  * @param {any[]} accounts
  * @param {string} query
  * @param {string|null} orgFilter
@@ -3905,7 +4387,11 @@ async function priorityCommand() {
   const { config, result } = await updateConfigOrExit(disk => {
     // An unknown account is reported before a missing number, as it always was.
     requireAccount(disk.accounts, name, orgFilter);
-    if (!spec.place && spec.priority === undefined) {
+    // A number outside the safe-integer range is refused here too, in the
+    // CLI's own words: setAccountPriority's refusal names the `priority` and
+    // `place` fields that POST /teamclaude/priority (the dashboard's call)
+    // sends, which no one typed.
+    if (!spec.place && !Number.isSafeInteger(spec.priority)) {
       throw new ConfigOpError('Provide an integer priority, or --first / --last.');
     }
     return setAccountPriority(disk, name, spec);
@@ -4285,7 +4771,16 @@ Commands:
   switch [NAME]       Make the running server prefer one account (as 's' in the
                       TUI does); with no NAME, list accounts and mark the current
                       --session [ID] moves only that session ($CLAUDE_CODE_SESSION_ID
-                      by default); --session --clear drops its pin
+                      by default), as does exactly --session [ID] --to NAME (NAME
+                      last, verbatim); --session --clear drops its pin; --session
+                      alone prints its account and move advice (--json), and
+                      --session --stay declines that advice for the cooldown
+  statusline          Claude Code status line: reads its JSON on stdin, prints the
+                      session's account, weekly usage per account and any move
+                      advice; prints a neutral line when the server is down
+  stop-hook           Claude Code Stop hook: reads its JSON on stdin, prints a
+                      notice when the move advice newly applies (nothing while
+                      sessionAdvice is off); never fails the turn
   remove <name>       Remove an account (by name or email; --org to disambiguate)
   disable <name>      Temporarily exclude an account from rotation
   enable <name>       Re-enable a disabled account (also clears a stuck error)
@@ -4331,7 +4826,8 @@ Commands:
   usage undo          Remove everything 'usage import' added
   api <path>          Call an API endpoint with account credentials
   callback login      Sign this install in to callback.net (prints a URL to
-                      approve in any browser; --no-browser to not open one).
+                      approve in a browser, then asks for the code it shows;
+                      --no-browser to not open one).
                       While signed in, OAuth account tokens are kept in step
                       with every other signed-in install of yours
   callback status     Show who is signed in to callback.net
@@ -4377,7 +4873,9 @@ Environment:
                       accountUuid/orgUuid, or a display name/email:
                         TC_ACCT=me@example.com teamclaude run
                       A comma list of API-key accounts (TC_ACCT=a,b,c) moves
-                      along the list when billing refuses the current one.
+                      along the list when billing refuses the current one; a
+                      list of subscriptions keeps the session to them, in
+                      order, moving on when one's quota is spent.
                       Prefer a UUID for anything scripted: display names are
                       rewritten when an email gains a second org. Read by 'run'
                       and 'env', then removed from the environment so it never
@@ -4476,13 +4974,17 @@ function orgLabel(a) {
  * @param {boolean} [storeRouting] - false when `routing` was borrowed from the
  * existing entry rather than given with --routing: used, never written. True
  * with a null `routing` is `--routing none`: the entry's routing is cleared.
- * @param {{ fatal?: boolean, notify?: boolean }} [opts] The CLI exits on an
+ * @param {{ fatal?: boolean, notify?: boolean, renew?: string | null }} [opts] The CLI exits on an
  *   unidentifiable account and pokes a running server afterwards. The TUI's
  *   login runs INSIDE that server: it must survive a failed login (`fatal:
  *   false` throws instead) and reloads itself rather than over HTTP.
+ *   `renew` names the entry this sign-in is meant to renew (the dashboard's
+ *   `account`): the credentials are saved onto that entry, and a sign-in that
+ *   is another account or organization throws WrongAccountError with nothing
+ *   written (signInMatchesEntry).
  * @returns {Promise<{ action: 'updated' | 'added', name: string, fileBacked?: boolean }>}
  */
-async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true } = {}) {
+async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true, renew = null } = {}) {
   // Fetch profile to auto-name and deduplicate by account+org identity. A
   // credentials file is routinely past its access token's hour while its
   // refresh token is still good, so a stale token is renewed first and the
@@ -4491,7 +4993,8 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
   // A long-lived token (long-lived.js) is not asked: the profile endpoint
   // needs a scope it does not carry and would answer 403. What stands in is
   // the shape of a profile that could not be read, so the account goes by the
-  // name given, which loginCommand has already required.
+  // name given, which loginCommand has already required, and by the account
+  // its sign-in's token response named, when it named one (startOAuthLogin).
   const longLived = creds.longLived === true;
   // The refresh goes through the callback.net lock when this install is
   // signed in there: the token being imported may be one the store holds, and
@@ -4521,9 +5024,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
     process.exit(1);
   }
 
-  if (longLived) {
-    console.log('A long-lived token serves inference only: the account is saved under the name given, with no profile lookup.');
-  } else if (!profileOk) {
+  if (!longLived && !profileOk) {
     console.error(`Warning: importing named account without profile detection — ${profile?.error ? sanitizeText(profile.error) : 'profile unavailable'}`);
   }
   if (!name && profile?.email) {
@@ -4543,6 +5044,9 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
   let outcome = { action: 'added', name: name || '' };
   /** @type {Record<string, any>|null} */
   let signedIn = null;
+  // Another entry holding the name a long-lived login was given with --name,
+  // when the login was saved onto a different one (see below).
+  let namesake = false;
   const config = await atomicConfigUpdate(config => {
     if (!name) {
       const n = config.accounts.filter(a => a.name.startsWith('account-')).length + 1;
@@ -4553,7 +5057,10 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       name,
       type: 'oauth',
       source,
-      ...oauthIdentityFields(profile),
+      // A long-lived login's is what its token response named: as a profile
+      // does for any other login, it decides which entry this is, so a token
+      // signed in as another account is not saved under this one's ids.
+      ...oauthIdentityFields(longLived ? creds : profile),
       ...oauthEmailField(profile),
       organizationType: profile?.organizationType || null,
       rateLimitTier: profile?.rateLimitTier || creds.rateLimitTier || null,
@@ -4570,8 +5077,8 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       ...(longLived && { longLived: true }),
     };
     // No profile was read for a long-lived login, so it states no plan. The
-    // keys are left off rather than written as null: onto an entry of the
-    // same name, what an earlier full login learned about the account stays.
+    // keys are left off rather than written as null: onto the entry it
+    // updates, what an earlier full login learned about the account stays.
     if (longLived) {
       for (const field of ['organizationType', 'rateLimitTier', 'seatTier', 'hasClaudeMax', 'hasClaudePro']) delete (/** @type {Record<string, any>} */ (account))[field];
     }
@@ -4581,7 +5088,18 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
     // Deduplicate by account+org identity (same email in a different org is a
     // distinct account), then by name — but only where the name is not standing in
     // for a different account+org, which is exactly the multi-org case below.
-    const idx = findUpsertTarget(config.accounts, account);
+    let idx = findUpsertTarget(config.accounts, account);
+    if (renew != null) {
+      // Checked against this fresh read, so an entry renamed or removed since
+      // the sign-in started is not written to under its old name.
+      idx = config.accounts.findIndex((/** @type {Record<string, any>} */ a) => a?.name === renew);
+      if (idx < 0) throw new Error(`no account is named "${sanitizeText(renew)}" any more; nothing was saved`);
+      if (!signInMatchesEntry(config.accounts, idx, account)) {
+        const held = findUpsertTarget(config.accounts, account);
+        const who = [profile?.email, account.orgName].filter(Boolean).map(v => sanitizeText(String(v))).join(', ') || 'another account';
+        throw new WrongAccountError(`this sign-in is ${who}${held >= 0 ? `, which is the account "${sanitizeText(config.accounts[held].name)}"` : ''}, not the account "${sanitizeText(renew)}"; nothing was saved`);
+      }
+    }
 
     if (idx >= 0) {
       // Same account+org: refresh credentials and org info, but keep the existing
@@ -4594,10 +5112,19 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       setRefreshTokenExpiry(config.accounts[idx], creds.refreshTokenExpiresAt);
       // As in upsertProviderLogin: an importFrom entry keeps reading its file.
       outcome = { action: 'updated', name: prev.name, fileBacked: !!prev.importFrom };
+      namesake = longLived && userNamed && prev.name !== name && config.accounts.some((/** @type {Record<string, any>} */ a, /** @type {number} */ i) => i !== idx && a.name === name);
       if (storeRouting && !routing) delete config.accounts[idx].routing; // --routing none
       console.log(`Updated account "${prev.name}"`);
       if (!storeRouting) noteUnusedRouting(prev, routing);
     } else {
+      // Not under the name it was given, or its profile's email, when an
+      // API-key account holds that name (apiKeyNamed). A --name of one was
+      // refused before anything was spent (refuseApiKeyName); this catches a
+      // name known only now (a profile's email, or a sign-in as another
+      // account than the OAuth entry of that name), whose token is then
+      // dropped. The " (org)" name a second organization gets below is not
+      // checked. Thrown, the update is abandoned and nothing is written.
+      if (apiKeyNamed(config.accounts, account.name)) throw new ConfigOpError(apiKeyNameRefusal(account.name, fatal));
       // Before the namesakes below are renamed: a refused add changes nothing.
       assertAccountLimit(config.accounts, account);
       // New org for this person: if another entry shares the accountUuid, the bare
@@ -4620,10 +5147,18 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
     signedIn = config.accounts[idx >= 0 ? idx : config.accounts.length - 1];
   }).catch((err) => {
     // A CLI login says it and exits; the TUI and dashboard show the message.
-    if (!fatal || !(err instanceof AccountLimitError)) throw err;
+    if (!fatal || !(err instanceof AccountLimitError || err instanceof ConfigOpError)) throw err;
     console.error(err.message);
     process.exit(1);
   });
+  // Said once the entry is known: one that already holds the account the
+  // token answer named is renewed under its own name, not the one given.
+  if (longLived) console.log(`A long-lived token serves inference only: saved as "${outcome.name}", with no profile lookup.`);
+  // A renewal meant for the entry named with --name that the token answer
+  // placed on another one: the named entry keeps its old token, which lapses.
+  if (namesake) {
+    console.log(`"${sanitizeText(name)}" was left as it is: this token is for the account "${sanitizeText(outcome.name)}" already holds. If "${sanitizeText(name)}" was an earlier long-lived login of the same account, remove it with: teamclaude remove ${JSON.stringify(sanitizeText(name))}`);
+  }
   console.log(`Saved to ${getConfigPath()}`);
   // Before the server is told: its reload pass would otherwise read a tombstone
   // for an account that was just signed in again and remove it.
@@ -4651,7 +5186,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
  *
  * The id is exact and survives the refresh that rewrites the credential. A file
  * written before the field existed gets its ids persisted at startup
- * (persistMintedAccountIds), so the in-memory ids are the on-disk ids.
+ * (loadConfigWithIdsOnDisk), so the in-memory ids are the on-disk ids.
  */
 function findConfigAccount(diskConfig, account) {
   if (!account?.id) return -1;
@@ -4659,23 +5194,25 @@ function findConfigAccount(diskConfig, account) {
 }
 
 /**
- * Persist the entry ids loadConfig just minted, if the file did not carry them.
+ * The config, with any entry id the file lacked written to it first, so the ids
+ * in the copy handed out are the ids on disk; a first run creates the file.
  *
  * Every later token write pairs its row by id and re-reads the file to do it. A
  * config written before the field existed has ids in memory only, and the
  * re-read would mint a second, different set — nothing would pair until the
- * next start, and refreshed tokens would never reach disk. One save up front
- * makes the in-memory ids the on-disk ids. A file that already carries a
- * complete, unique set is left alone.
+ * next start, and refreshed tokens would never reach disk. A file that already
+ * carries a complete, unique set is not written, and its read takes no lock.
+ *
+ * Through loadConfigEnsuringIds, which writes missing ids under the config lock
+ * and hands out the read it wrote. This used to save the copy loaded first,
+ * read outside the lock, over the whole file, and whatever another writer had
+ * saved since that read was lost: a refresh token the running server had
+ * rotated went back to its old, dead value.
  */
-async function persistMintedAccountIds(config) {
-  let raw;
-  try {
-    raw = JSON.parse(await readFile(getConfigPath(), 'utf-8'));
-  } catch {
-    return; // nothing on disk to reconcile with (or unreadable — the next save will tell)
-  }
-  if (!accountIdsComplete(raw?.accounts)) await saveConfig(config);
+async function loadConfigWithIdsOnDisk() {
+  // null when there is no file: the one created then has no accounts, so no
+  // id to write.
+  return (await loadConfigEnsuringIds()) ?? await loadOrCreateConfig();
 }
 
 // ── helpers ─────────────────────────────────────────────────

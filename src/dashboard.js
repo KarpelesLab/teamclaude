@@ -15,7 +15,7 @@
 // operator/OAuth-derived, but they still never reach innerHTML.
 
 import { createHash } from 'node:crypto';
-import { UNAVAILABLE_TEXT, RESET_CREDIT_MAX_AGE_MS, outsideSpendText, forecastText, fleetForecastText, showSessionRow, showWeeklyRow, creditText, probeRetryAt, clockText } from './status-renderer.js';
+import { UNAVAILABLE_TEXT, RESET_CREDIT_MAX_AGE_MS, outsideSpendText, forecastText, fleetForecastText, showSessionRow, showWeeklyRow, creditText, heldResetKinds, heldResetCredits, probeRetryAt, clockText } from './status-renderer.js';
 import { USAGE_WINDOWS } from './client-usage.js';
 import { EVENT_LOG_CAPACITY, displayText } from './event-log.js';
 import { CREDIT_EXPIRY_WINDOW_MS } from './codex-reset-credits.js';
@@ -756,21 +756,34 @@ export function accountBadges(account, current, currentAccounts, now, fleetThres
   var credits = reading.available;
   var at = now == null ? Date.now() : now;
   var stale = Number.isFinite(reading.seenAt) && at - reading.seenAt > RESET_CREDIT_MAX_AGE_MS;
-  // A Claude banked reset states when it lapses: drop it past then, and say
-  // the date while it stands (the claude.ai Resets page names it the same way).
-  var expired = Number.isFinite(reading.expiresAt) && reading.expiresAt <= at;
-  if (Number.isFinite(credits) && credits > 0 && !stale && !expired) {
-    var expires = Number.isFinite(reading.expiresAt)
-      ? ' \u00b7 expires ' + new Date(reading.expiresAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
-      : '';
+  if (Number.isFinite(credits) && credits > 0 && !stale) {
     // Fable resets (oauth.js bankedResets) clear the Fable weekly only, so they
     // are named apart from the resets that put every model back.
     var fable = Number.isFinite(reading.fable) ? Math.min(Math.max(reading.fable, 0), credits) : 0;
     var general = credits - fable;
+    // A Claude banked reset states when it lapses: drop it past then, and say
+    // the date while it stands (the claude.ai Resets page names it the same way).
+    // The two kinds are dated apart; a reading without `fableExpiresAt` has one
+    // date for all it holds (status-renderer.js heldResetKinds, same rule).
+    var generalEnds = Number.isFinite(reading.expiresAt) ? reading.expiresAt : null;
+    var fableEnds = 'fableExpiresAt' in reading
+      ? (Number.isFinite(reading.fableExpiresAt) ? reading.fableExpiresAt : null)
+      : generalEnds;
+    if (generalEnds != null && generalEnds <= at) general = 0;
+    if (fableEnds != null && fableEnds <= at) fable = 0;
+    /** @param {string} text @param {number|null} ends */
+    var dated = function (text, ends) {
+      return ends == null ? text
+        : text + ' \u00b7 expires ' + new Date(ends).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    };
     var held = [];
     if (general > 0) held.push(general + ' reset credit' + (general === 1 ? '' : 's'));
     if (fable > 0) held.push(fable + ' Fable reset' + (fable === 1 ? '' : 's'));
-    badges.push({ cls: 'meta resets', text: held.join(', ') + expires });
+    if (general > 0 && fable > 0 && generalEnds !== fableEnds) {
+      badges.push({ cls: 'meta resets', text: dated(held[0], generalEnds) + ', ' + dated(held[1], fableEnds) });
+    } else if (held.length) {
+      badges.push({ cls: 'meta resets', text: dated(held.join(', '), general > 0 ? generalEnds : fableEnds) });
+    }
   }
   // Arguments 5/6 are optional (the pre-#409 unit test above omits them): with
   // no account switchThreshold at all — the common case — thresholdBadgeText
@@ -1959,7 +1972,7 @@ export function accountSyncApprovalHref(url) {
  */
 export function accountSyncSignInOutcome(res) {
   if (!res || !res.ok) return { done: false, kind: 'warn', text: ACCOUNT_SYNC_FAILED.status + (res && res.error ? ': ' + res.error : '') + '. Still trying.' };
-  if (res.state === 'waiting') return { done: false, kind: '', text: 'Waiting for the approval at callback.net. This finishes by itself.' };
+  if (res.state === 'waiting') return { done: false, kind: '', text: 'Enter the approval code from callback.net.' };
   if (res.state === 'finishing') return { done: false, kind: '', text: 'Approved. Finishing the sign-in…' };
   if (res.state === 'succeeded') return { done: true, kind: 'ok', text: 'Signed in. Account sync is on, and the first sync is running.' };
   if (res.state === 'failed') return { done: true, kind: 'error', text: 'The sign-in failed' + (res.error ? ': ' + res.error : '.') };
@@ -2076,6 +2089,201 @@ export function cardNoteFor(notes, key, now) {
   var n = notes && Object.prototype.hasOwnProperty.call(notes, key) ? notes[key] : null;
   if (!n || now - n.at > CARD_NOTE_MAX_AGE_MS) return null;
   return n;
+}
+
+// The TUI resets panel's own words for a grant's kind and for the limits it
+// clears (RESET_KIND_LABEL and RESET_LIMIT_LABEL in tui.js), duplicated for
+// the reason the threshold tables above are: the browser runs no import.
+// SHARED_CONSTS writes both into the page.
+/** @type {Object<string, string>} */
+export var RESET_KIND_LABELS = { weekly: 'Weekly reset', fable: 'Fable reset', session: 'Session reset', codex: 'Codex reset credit' };
+/** @type {Object<string, string>} */
+export var RESET_LIMIT_LABELS = { five_hour: '5h', seven_day: 'week', seven_day_overage_included: 'Fable week' };
+
+/**
+ * Whether an account card offers "spend reset": the caller may read and spend
+ * resets, and the account's last quota reading holds one that has not lapsed.
+ * It is the count the card's "N reset credits" badge shows, so the button and
+ * the badge appear together.
+ *
+ * @param {any} account  one entry of status.accounts
+ * @param {any} caller  status.caller
+ * @param {number} [now]
+ */
+export function resetOffered(account, caller, now) {
+  if (!callerCan(caller, '/teamclaude/resets/read') || !callerCan(caller, '/teamclaude/resets/redeem')) return false;
+  return heldResetCredits((account || {}).quota, now == null ? Date.now() : now) > 0;
+}
+
+/**
+ * The request for a reset read (`read`) or a spend (`redeem`). A spend names
+ * the grant; `force` is never sent, so the hour's hold after a claim stays a
+ * refusal the server words.
+ *
+ * @param {'read'|'redeem'} step
+ * @param {string} account
+ * @param {string|null|undefined} grantId
+ * @param {string|null|undefined} key
+ */
+export function resetRequest(step, account, grantId, key) {
+  /** @type {{ account: string, grantId?: string }} */
+  var body = { account: account };
+  if (step === 'redeem') body.grantId = grantId || '';
+  return {
+    url: '/teamclaude/resets/' + step,
+    init: {
+      method: 'POST',
+      headers: { 'x-api-key': key || '', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  };
+}
+
+/**
+ * Which windows a grant clears, as the confirmation says it. A Claude grant
+ * lists them; a Codex credit lists none, and clears whatever windows the
+ * account has spent.
+ *
+ * @param {any} grant  one of details.grants
+ */
+export function resetClearsText(grant) {
+  var g = grant || {};
+  if (g.kind === 'codex') return 'the spent rate-limit windows of this Codex account';
+  var clears = (Array.isArray(g.clears) ? g.clears : []).map(function (/** @type {string} */ limit) { return RESET_LIMIT_LABELS[limit] || limit; });
+  return clears.length ? clears.join(' + ') : 'no window the server named';
+}
+
+/**
+ * The grants a card offers, from the details a read answered: the ones that
+ * still hold a reset, as the TUI panel lists them. A blocked grant is listed
+ * with its reason and cannot be chosen.
+ *
+ * @param {any} details  the `details` of /teamclaude/resets/read
+ * @param {number} [now]
+ * @returns {{ id: string, title: string, text: string, blocked: string|null, warnings: string[], grant: any }[]}
+ */
+export function resetGrantRows(details, now) {
+  var at = now == null ? Date.now() : now;
+  var grants = (details && Array.isArray(details.grants)) ? details.grants : [];
+  return grants.filter(function (/** @type {any} */ g) { return g && g.resetsLeft >= 1; }).map(function (/** @type {any} */ g) {
+    var title = RESET_KIND_LABELS[g.kind] || 'Reset';
+    var parts = [g.resetsLeft + ' left', 'clears ' + resetClearsText(g)];
+    if (typeof g.endsAt === 'number' && isFinite(g.endsAt)) {
+      parts.push(g.endsAt <= at ? 'expired' : 'expires ' + new Date(g.endsAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }));
+    }
+    if (g.next) parts.push('next');
+    return {
+      id: g.id,
+      title: title + (g.label && g.label !== title ? ' (' + g.label + ')' : ''),
+      text: parts.join(' · '),
+      blocked: g.blocked || null,
+      warnings: Array.isArray(g.warnings) ? g.warnings : [],
+      grant: g,
+    };
+  });
+}
+
+/**
+ * The grant a confirmation opens on without asking: the only one that can be
+ * spent, when there is exactly one. With several the person chooses.
+ *
+ * @param {{ id: string, blocked: string|null }[]} rows  resetGrantRows
+ * @returns {string|null}
+ */
+export function resetDefaultGrant(rows) {
+  var open = (rows || []).filter(function (r) { return !r.blocked; });
+  return open.length === 1 ? open[0].id : null;
+}
+
+/**
+ * What the account's reading says besides its grants, one line each: how old
+ * it is, whether a fresh read was allowed, the limit state, and the holds a
+ * person should know before spending. The TUI panel's header, for the page.
+ *
+ * @param {any} res  the answer of /teamclaude/resets/read
+ * @param {number} [now]
+ * @returns {{ cls: string, text: string }[]}
+ */
+export function resetSummaryLines(res, now) {
+  var at = now == null ? Date.now() : now;
+  var r = res || {};
+  var d = r.details;
+  /** @type {{ cls: string, text: string }[]} */
+  var lines = [];
+  /** @param {number} ts */
+  var clock = function (ts) { return new Date(ts).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }); };
+  /** @param {number} ms */
+  var secs = function (ms) { return Math.max(0, Math.ceil(ms / 1000)) + 's'; };
+  if (!d) {
+    lines.push({ cls: 'warn', text: 'no reset reading for this account yet' });
+  } else {
+    var age = typeof d.seenAt === 'number' ? Math.max(0, Math.floor((at - d.seenAt) / 1000)) : null;
+    var head = (d.provider === 'codex' ? 'Codex' : 'Claude') + (d.stale ? ' · stale' : '')
+      + (age == null ? '' : ' · as of ' + (age < 60 ? age + 's' : Math.floor(age / 60) + 'm') + ' ago');
+    lines.push({ cls: '', text: head });
+    if (d.error) lines.push({ cls: 'error', text: d.error });
+    if (d.retryAt != null && d.retryAt > at) lines.push({ cls: 'warn', text: 'retry in ' + secs(d.retryAt - at) });
+    if (!d.error || d.seenAt != null) {
+      var limits = (d.exhausted || []).map(function (/** @type {string} */ limit) { return RESET_LIMIT_LABELS[limit] || limit; }).join(' + ');
+      var limit = d.atLimit === true ? 'at a limit' + (limits ? ': ' + limits : '') : d.atLimit === false ? 'not at a limit' : 'limit state unknown';
+      lines.push({ cls: '', text: limit + (d.weeklyResetsAt == null ? '' : ' · week resets ' + clock(d.weeklyResetsAt)) });
+      if (d.cooldownUntil != null && d.cooldownUntil > at) lines.push({ cls: 'warn', text: 'upstream cooldown until ' + clock(d.cooldownUntil) });
+      if (d.fleetHoldUntil != null) lines.push({ cls: 'warn', text: 'a reset was spent, or may have been, within the last hour; hold until ' + clock(d.fleetHoldUntil) });
+      if (d.ineligibleReason) lines.push({ cls: 'error', text: 'ineligible: ' + d.ineligibleReason });
+    }
+  }
+  // The server allows one read every two minutes (or what upstream asked for):
+  // inside that it answered from its cache, and the page says so.
+  if (r.read === false && r.readableAt != null && r.readableAt > at) {
+    lines.push({ cls: 'warn', text: 'this is the last reading; a fresh read is allowed in ' + secs(r.readableAt - at) });
+  }
+  return lines;
+}
+
+/**
+ * The confirmation before a spend, one line each: the account and the grant,
+ * the windows the spend clears, the server's warnings about spending it now,
+ * and that it cannot be undone. A Fable reset says what it leaves spent,
+ * because its name alone does not.
+ *
+ * @param {string} account
+ * @param {{ title: string, warnings: string[], grant: any }} row  one of resetGrantRows
+ * @returns {{ cls: string, text: string }[]}
+ */
+export function resetConfirmLines(account, row) {
+  /** @type {{ cls: string, text: string }[]} */
+  var lines = [
+    { cls: '', text: 'Spend one ' + row.title + ' on ' + account + '?' },
+    { cls: '', text: 'It clears ' + resetClearsText(row.grant) + '.'
+      + (row.grant && row.grant.kind === 'fable' ? ' It does not clear the weekly limit the other models share.' : '') },
+  ];
+  (row.warnings || []).forEach(function (w) { lines.push({ cls: 'warn', text: w }); });
+  lines.push({ cls: 'error', text: 'A spend cannot be undone.' });
+  return lines;
+}
+
+/**
+ * What to say after a spend: the server's own line, with what is left and
+ * what was cleared. A claim with no verdict (502, `uncertain`) is a warning,
+ * since the reset may be gone.
+ *
+ * @param {number} status
+ * @param {any} res
+ * @returns {{ kind: string, text: string }}
+ */
+export function resetRedeemOutcome(status, res) {
+  var r = res || {};
+  if (r.ok && r.redeemed) {
+    var cleared = (Array.isArray(r.cleared) ? r.cleared : []).map(function (/** @type {string} */ limit) { return RESET_LIMIT_LABELS[limit] || limit; });
+    return {
+      kind: 'ok',
+      text: (r.message || 'reset spent') + (r.resetsLeft == null ? '' : ' · ' + r.resetsLeft + ' left')
+        + (cleared.length ? ' · cleared ' + cleared.join(' + ') : ''),
+    };
+  }
+  var why = r.error || r.message || 'status ' + status;
+  if (r.uncertain) return { kind: 'warn', text: why + ' · no verdict was read, so the reset may have been spent' };
+  return { kind: 'error', text: why };
 }
 
 export function switchOutcome(res) {
@@ -2758,7 +2966,7 @@ export function homeHeadline(status, groups, rate, now) {
  *
  * @param {any} status  a GET /teamclaude/status reply
  * @param {boolean} canSignIn  whether this caller may start a sign-in
- * @returns {{ title: string, text: string, signIn: string|null, who: string|null, action: string, href: string } | null}
+ * @returns {{ title: string, text: string, signIn: string|null, account?: string, who: string|null, action: string, href: string } | null}
  */
 export function homeAlert(status, canSignIn) {
   var s = status || {};
@@ -2775,7 +2983,7 @@ export function homeAlert(status, canSignIn) {
     var more = claudeFirst.length - 1;
     if (more) text.push(more === 1 ? '1 more account is signed out.' : more + ' more accounts are signed out.');
     var who = a.email || a.name;
-    return { title: who + ' is signed out.', text: text.join(' '), signIn: canSignIn ? needsSignIn(a) : null, who: who, action: 'Sign in again', href: '#accounts' };
+    return { title: who + ' is signed out.', text: text.join(' '), signIn: canSignIn ? needsSignIn(a) : null, account: a.name, who: who, action: 'Sign in again', href: '#accounts' };
   }
   var p = problems(s)[0];
   return p ? { title: p.text, text: '', signIn: null, who: null, action: 'See problems', href: '#problems' } : null;
@@ -5086,6 +5294,7 @@ const SHARED_HELPERS = [
   passwordLoginRequest, passwordLoginOutcome, dashboardLoginRequest, dashboardLoginOutcome,
   outsideSpendHideRequest, outsideSpendHideOutcome, outsideSpendText, forecastText, fleetForecastText, showSessionRow, showWeeklyRow, callerCan, callerNotice, cardNoteKey, accountEmailLine, cardNoteFor, backendQuotaRows,
   canRefreshQuota, refreshQuotaRequest, refreshQuotaOutcome, lastQuotaReadAt, quotaProbeNote, refreshQuotaButtonState, accountNotes, probeRetryAt, clockText, creditText,
+  heldResetKinds, heldResetCredits, resetOffered, resetRequest, resetClearsText, resetGrantRows, resetDefaultGrant, resetSummaryLines, resetConfirmLines, resetRedeemOutcome,
   codexResetsLeft, codexResetsSummary, canRedeemReset, redeemResetRequest, redeemResetOutcome, resetClickStep,
   codexResetExpiry, shortDate, resetsLeftText, resetCreditAlerts,
   meterTone, quotaMeter, exhaustedMeter, fableLabel, statesWindows, accountMeters, accountQuotaExhausted, poolSummary, accountGroup, groupLabel, providerTabs,
@@ -5113,6 +5322,8 @@ const SHARED_HELPERS = [
 const SHARED_CONSTS = [
   `var STARVED_MIN = ${STARVED_MIN};`,
   `var STARVED_LIST_MAX = ${STARVED_LIST_MAX};`,
+  `var RESET_LIMIT_LABELS = ${JSON.stringify(RESET_LIMIT_LABELS)};`,
+  `var RESET_KIND_LABELS = ${JSON.stringify(RESET_KIND_LABELS)};`,
   `var RESET_CREDIT_MAX_AGE_MS = ${RESET_CREDIT_MAX_AGE_MS};`,
   `var CREDIT_EXPIRY_WINDOW_MS = ${CREDIT_EXPIRY_WINDOW_MS};`,
   `var RESET_ALERT_NEW_MS = ${RESET_ALERT_NEW_MS};`,
@@ -7565,6 +7776,119 @@ ${SHARED_HELPERS}
     if (!view.shown.length && accounts.length) box.appendChild(el('div', 'acard acempty')).appendChild(el('div', 'empty', 'No accounts match these filters.'));
   }
 
+  function postJson(r) {
+    return fetch(at(r.url), r.init).then(function (res) {
+      if (res.status === 401) { localStorage.removeItem(KEY); showKeybox(); return null; }
+      return res.json().catch(function () { return { ok: false, error: 'status ' + res.status }; })
+        .then(function (json) { return { status: res.status, json: json }; });
+    });
+  }
+
+  // ── Spend reset ─────────────────────────────────────────────────────────
+  // One panel at a time, under the card it was opened from:
+  //   { key, account, phase, res, grantId, error }
+  // phase is reading, then choose or confirm, then spending; or failed. It is
+  // page state because the poll rebuilds every card; render() draws it back in.
+  var resetPanel = null;
+
+  function closeReset() {
+    resetPanel = null;
+    if (lastStatus) render(lastStatus);
+  }
+
+  // The click on a card: one fresh read first. The server holds reads to one
+  // every two minutes and answers from its cache inside that, saying so.
+  function openReset(a) {
+    var panel = { key: cardNoteKey(a), account: a.name, phase: 'reading', res: null, grantId: null, error: null };
+    resetPanel = panel;
+    if (lastStatus) render(lastStatus);
+    postJson(resetRequest('read', a.name, null, localStorage.getItem(KEY)))
+      .then(function (ans) {
+        if (!ans || resetPanel !== panel) return;
+        if (!ans.json.ok) { panel.phase = 'failed'; panel.error = 'reset read failed: ' + (ans.json.error || 'status ' + ans.status); return; }
+        panel.res = ans.json;
+        panel.grantId = resetDefaultGrant(resetGrantRows(ans.json.details));
+        panel.phase = panel.grantId ? 'confirm' : 'choose';
+      })
+      .catch(function (e) { if (resetPanel === panel) { panel.phase = 'failed'; panel.error = 'reset read failed: ' + e.message; } })
+      .finally(function () { if (resetPanel === panel && lastStatus) render(lastStatus); });
+  }
+
+  function spendReset(panel) {
+    // The confirmation is consumed here, before the request leaves: a second
+    // click finds the panel already spending and sends nothing.
+    if (resetPanel !== panel || panel.phase !== 'confirm' || !panel.grantId) return;
+    panel.phase = 'spending';
+    if (lastStatus) render(lastStatus);
+    postJson(resetRequest('redeem', panel.account, panel.grantId, localStorage.getItem(KEY)))
+      .then(function (ans) {
+        if (!ans) return;
+        var out = resetRedeemOutcome(ans.status, ans.json);
+        cardNote(panel.key, out.kind, out.text, false);
+      })
+      // The request may have reached the server before the connection failed,
+      // so this cannot say the reset is still there.
+      .catch(function (e) { cardNote(panel.key, 'warn', 'spend not confirmed: ' + e.message + ' · the reset may have been spent; open spend reset again to read', false); })
+      .finally(function () {
+        if (resetPanel === panel) resetPanel = null;
+        if (lastStatus) render(lastStatus);
+        poll();
+      });
+  }
+
+  function renderResetPanel(panel) {
+    var box = el('div', 'resetpanel');
+    var lines = function (list) { list.forEach(function (l) { box.appendChild(el('div', 'cardnote ' + l.cls, displayText(l.text))); }); };
+    var buttons = el('div', 'acact');
+    var closeBtn = function (label) {
+      var b = el('button', 'btn', label);
+      b.addEventListener('click', closeReset);
+      return b;
+    };
+    if (panel.phase === 'reading') {
+      box.appendChild(el('div', 'cardnote', 'Reading the banked resets of ' + displayText(panel.account) + '…'));
+      return box;
+    }
+    if (panel.phase === 'spending') {
+      box.appendChild(el('div', 'cardnote', 'Spending the reset on ' + displayText(panel.account) + '…'));
+      return box;
+    }
+    if (panel.phase === 'failed') {
+      box.appendChild(el('div', 'cardnote error', panel.error));
+      buttons.appendChild(closeBtn('Close'));
+      box.appendChild(buttons);
+      return box;
+    }
+    var rows = resetGrantRows(panel.res.details);
+    lines(resetSummaryLines(panel.res));
+    var chosen = panel.phase === 'confirm' ? rows.filter(function (r) { return r.id === panel.grantId && !r.blocked; })[0] : null;
+    if (chosen) {
+      lines(resetConfirmLines(panel.account, chosen));
+      var yes = el('button', 'btn', 'Spend it');
+      yes.addEventListener('click', function () { spendReset(panel); });
+      buttons.appendChild(yes);
+      buttons.appendChild(closeBtn('Cancel'));
+      box.appendChild(buttons);
+      return box;
+    }
+    if (!rows.length) box.appendChild(el('div', 'cardnote', 'no banked resets'));
+    rows.forEach(function (r) {
+      var line = el('div', 'acact');
+      line.appendChild(el('span', 'name', r.title));
+      line.appendChild(el('span', 'tag', r.text));
+      if (r.blocked) line.appendChild(el('span', 'warnt', 'cannot be spent: ' + r.blocked));
+      else {
+        var pick = el('button', 'btn', 'spend this one');
+        pick.addEventListener('click', function () { panel.grantId = r.id; panel.phase = 'confirm'; if (lastStatus) render(lastStatus); });
+        line.appendChild(pick);
+      }
+      box.appendChild(line);
+    });
+    buttons.appendChild(closeBtn('Close'));
+    box.appendChild(buttons);
+    return box;
+  }
+
   function accountCardEl(a, s, canSignIn, canRemove, strips) {
     var key = cardNoteKey(a);
     var model = accountCard(a, isCurrentAccount(a, s));
@@ -7628,6 +7952,7 @@ ${SHARED_HELPERS}
     if (model.text) card.appendChild(el('div', 'usage', model.text));
 
     card.appendChild(accountActions(a, s, key, canSignIn, canRemove));
+    if (resetPanel && resetPanel.key === key) card.appendChild(renderResetPanel(resetPanel));
     return card;
   }
 
@@ -7645,13 +7970,14 @@ ${SHARED_HELPERS}
     }
     var again = needsSignIn(a);
     if (again && canSignIn) {
-      act.appendChild(button('btn ' + again, 'Sign in again', function () { startSignIn(again, a.email || a.name); }));
+      act.appendChild(button('btn ' + again, 'Sign in again', function () { startSignIn(again, a.email || a.name, a.name); }));
     }
     if (!isCurrentAccount(a, s) && !a.disabled) {
       var ctlSwitch = button('btn', 'Switch to', function () { doSwitch(a.name, key, ctlSwitch); });
       act.appendChild(ctlSwitch);
     }
     if (canRedeemReset(a, s.caller)) act.appendChild(resetButton(a, key));
+    else if (resetOffered(a, s.caller)) act.appendChild(button('btn', 'Spend reset', function () { openReset(a); }));
     if (callerCan(s.caller, '/teamclaude/disable')) {
       var ctlDisable = button('btn', a.disabled ? 'Enable' : 'Disable', function () { doControlAccount(a.name, key, { disabled: !a.disabled }, ctlDisable); });
       act.appendChild(ctlDisable);
@@ -8696,7 +9022,28 @@ ${SHARED_HELPERS}
       one.appendChild(line);
       snippet(one, 'Sign-in link for another device', syncSignIn.url, 0, '••••••••');
       steps.appendChild(one);
-      steps.appendChild(el('li', '', 'Come back here: the sign-in on ' + where + ' finishes by itself once you approve.'));
+      var cur = syncSignIn;
+      var paste = el('li', '', 'Only approve a link you opened here. Paste the code from callback.net to sign in on ' + where + '.');
+      var input = el('input', '');
+      input.type = 'password';
+      input.autocomplete = 'off';
+      input.placeholder = 'Approval code';
+      input.setAttribute('aria-label', 'Callback.net approval code');
+      var send = button('btn primary', 'Submit code', function () {
+        if (!input.value.trim() || cur !== syncSignIn || cur.done) return;
+        send.disabled = true;
+        syncFetch('code', { id: cur.id, code: input.value.trim() }, cur.target)
+          .then(function (j) { if (!j.ok) throw new Error(j.error); })
+          .catch(function (err) {
+            if (cur !== syncSignIn || cur.done) return;
+            cur.status = { kind: 'error', text: err.message };
+            renderSyncSignIn();
+          });
+        input.value = '';
+      });
+      paste.appendChild(input);
+      paste.appendChild(send);
+      steps.appendChild(paste);
       box.appendChild(steps);
     }
     var st = syncSignIn.status || { kind: '', text: '' };
@@ -8770,8 +9117,7 @@ ${SHARED_HELPERS}
           if (!j || !syncSignIn || syncSignIn.seq !== seq || syncSignIn.done) return;
           var out = accountSyncSignInOutcome(j);
           if (out.done) { settleSyncSignIn(out); if (j.state === 'succeeded') poll(); return; }
-          syncSignIn.status = out;
-          renderSyncSignIn();
+          if (j.state !== 'waiting') { syncSignIn.status = out; renderSyncSignIn(); }
           pollSyncSignIn(seq);
         });
     }, SYNC_POLL_MS);
@@ -11912,10 +12258,10 @@ ${SHARED_HELPERS}
   // say which login to use; null for a new account. A sign-in already under
   // way keeps its panel until the server has taken the new one: it refuses
   // while the last one is finishing, and that one's outcome must still show.
-  function startSignIn(provider, who) {
+  function startSignIn(provider, who, account) {
     var prev = signIn && signIn.id && !signIn.done ? signIn : null;
     var seq = ++signInSeq;
-    var next = { seq: seq, provider: provider, who: who, id: null, plan: null, done: false, pasteError: null, notice: null, status: { kind: '', text: 'Starting the sign-in…' } };
+    var next = { seq: seq, provider: provider, who: who, account: account, id: null, plan: null, done: false, pasteError: null, notice: null, status: { kind: '', text: 'Starting the sign-in…' } };
     showPage('accounts');
     if (!prev) {
       stopSignInPoll();
@@ -11934,7 +12280,7 @@ ${SHARED_HELPERS}
       next.status = { kind: 'error', text: text };
       renderSignIn();
     };
-    signInFetch('start', { provider: provider })
+    signInFetch('start', { provider: provider, account: provider === 'claude' ? account : undefined })
       .then(function (json) {
         if (!json) return;
         if (json.ok !== true) { refused('The sign-in could not start' + (json.error ? ': ' + json.error : '')); return; }
@@ -12122,8 +12468,9 @@ ${SHARED_HELPERS}
     box.appendChild(signInStatusEl);
     if (signIn.done) {
       var who = signIn.who;
+      var account = signIn.account;
       var provider = p;
-      box.appendChild(button('btn ' + p, 'Try again', function () { startSignIn(provider, who); }));
+      box.appendChild(button('btn ' + p, 'Try again', function () { startSignIn(provider, who, account); }));
     }
   }
 
@@ -13450,7 +13797,7 @@ ${SHARED_HELPERS}
   // page that deals with it.
   document.getElementById('hmAlertBtn').addEventListener('click', function () {
     if (!hmAlertNow) return;
-    if (hmAlertNow.signIn) startSignIn(hmAlertNow.signIn, hmAlertNow.who);
+    if (hmAlertNow.signIn) startSignIn(hmAlertNow.signIn, hmAlertNow.who, hmAlertNow.account);
     else showPage(hmAlertNow.href.slice(1));
   });
   document.getElementById('acSearch').addEventListener('input', function () {

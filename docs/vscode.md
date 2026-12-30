@@ -120,7 +120,7 @@ teamclaude service install
 
 A restart drops requests in flight, so do it between tasks. `teamclaude version` names the installed version and `teamclaude status --json` names the running one (`server.version`). While they differ, the restart is still due.
 
-A copy installed with pnpm is updated with pnpm (`pnpm add -g @karpeleslab/teamclaude@latest`, which `teamclaude update` prints for such a copy); one installed with another tool, such as Yarn or Bun, with that tool. Restart the service after that update too.
+A copy installed globally with pnpm is updated with pnpm, which `teamclaude update` runs for it as it runs npm for an npm install (see [Auto-update](usage.md#auto-update) for the cases where it prints the command instead); one installed with another tool, such as Yarn or Bun, with that tool. Restart the service after that update too.
 
 Restart it as well when `teamclaude env` or `teamclaude run` warns that the MITM certificate is due for renewal: it does not name a host the accounts need (such as `chatgpt.com` once the first Codex account is added, which the running proxy tunnels untouched, on the client's own login, until then) or has less than 30 days left. While the proxy runs they keep the certificate it presents, and a starting proxy renews it. The renewal comes with a new CA, so after the restart, run `teamclaude env --mitm` again and check that the `NODE_EXTRA_CA_CERTS` path is unchanged (it is, unless you moved the config); conversations opened before the restart need reopening.
 

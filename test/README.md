@@ -66,10 +66,17 @@ port a probe just released can be taken before the child's `listen()` — and
 if what took it was another test's in-process `createProxyServer`, its
 `/teamclaude/status` answers 200, the poll is satisfied, and the test drives
 the wrong server (a `POST /teamclaude/reload` there is a 501). `spawnServer()`
-treats a status reply as readiness only when its `server.pid` is the child's
-own, and respawns on a fresh port when the child lost the race. `closedPort()`
-from the same module is still right for a *dead* upstream, where a port nothing
-listens on is the point.
+asks for status only once the child prints that it is listening, so a
+neighbor that took the port never sees the polls. `spawnServer()` treats a
+reply as readiness only when its `server.pid` is the child's own, and respawns
+on a fresh port when the child lost the race. For a *dead* upstream, use
+`closedPort()` from the same module: it returns a low port that `listen(0)`
+never hands out and that refuses connections, so no other test's server can be
+listening there, and `fetch()` dials it rather than rejecting a blocked port.
+A port bound and released instead is soon some neighbor's stub, which then
+answers requests meant to be refused. Given `signal: t.signal`,
+`spawnServer()` stops a child that never comes up and rejects once the test
+has ended (see "Clean up in `finally`" below).
 
 The helper lives outside `test/` because node's default test glob is
 `**/test/**/*.js`: anything under this directory is run as a test file.
@@ -105,3 +112,22 @@ it goes stale, and the failure lands on whoever happens to run the suite next
 rather than on whoever wrote it. Derive the value from `Date.now()`, or assert
 the parse rather than the ordering. Both forms are in `quota-probe.test.js` and
 `scoped-weekly.test.js` after #260.
+
+## Find routing changes no test catches
+
+`scripts/mutate-routing.mjs` makes small edits (mutants) to the routing decision
+code, one at a time: a comparison flipped, a condition forced true or false, a
+block emptied, a call dropped. For each it runs the test files that execute the
+edited function, cheapest first, until one fails. A mutant they all pass is a
+survivor: no test notices that change.
+
+```sh
+node scripts/mutate-routing.mjs --only AccountManager._spendLimit --jobs 4
+```
+
+`--only` also takes a file of the scope (`rollover.js`). `--json <file>` writes
+the results with source offsets. Each job edits its own copy of the tree under
+the temp directory, never the checkout. First every test file runs once with
+coverage, then each mutant runs the files that cover it. One function takes
+minutes. The script needs a POSIX shell and `acorn`, a dev dependency: run
+`npm install` first.

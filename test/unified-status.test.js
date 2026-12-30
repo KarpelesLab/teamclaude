@@ -125,3 +125,98 @@ test('a rejection does not outlive the 5-hour window that produced it', () => {
   assert.equal(am._isAvailable(am.accounts[0]), true, 'the rejection went with the window');
   assert.equal(am.accounts[0].quota.unifiedStatus, null);
 });
+
+// A rejection names the window(s) that refused it in the per-window status
+// headers. The sweep ends a rejection only with a window it was about: the
+// other shared window rolling over says nothing about the one still refusing.
+const H = 3600_000;
+const NOW = Date.UTC(2026, 10, 2, 12);
+const pooled = (name, priority) => ({ name, id: name, accountUuid: name, priority,
+  type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: NOW + 30 * 24 * H });
+const pool = () => new AccountManager([pooled('a', 0), pooled('b', 1)], 0.98);
+const healthyB = { id: 'b', accountUuid: 'b',
+  quota: { unified5h: 0.1, unified5hReset: NOW + 3 * H, unified7d: 0.1, unified7dReset: NOW + 100 * H } };
+const rejected = (window, resetMs) => ({
+  'anthropic-ratelimit-unified-status': 'rejected',
+  [`anthropic-ratelimit-unified-${window}-status`]: 'rejected',
+  [`anthropic-ratelimit-unified-${window}-reset`]: String(Math.floor(resetMs / 1000)),
+});
+
+for (const [label, before, after] of [['while the request is in flight', 61_000, 61_000], ['after it is stored', 30_000, 31_000]]) {
+  test(`a weekly rejection outlives a 5-hour reset that passes ${label}`, t => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW });
+    const am = pool();
+    am.restoreQuotaState([
+      { id: 'a', accountUuid: 'a', quota: { unified5h: 0.5, unified5hReset: NOW + 60_000, unified7d: 0.5, unified7dReset: NOW + 72 * H } },
+      healthyB,
+    ]);
+    t.mock.timers.tick(before);
+    am.updateQuota(0, rejected('7d', NOW + 72 * H), null, 429);
+    am.markRateLimited(0, 10);
+    t.mock.timers.tick(after);
+    assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected');
+    assert.equal(am.getActiveAccount()?.name, 'b');
+  });
+}
+
+test('a 5-hour rejection outlives a weekly reset that passes before it', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const am = pool();
+  am.restoreQuotaState([
+    { id: 'a', accountUuid: 'a', quota: { unified5h: 0.5, unified5hReset: NOW + 3 * H, unified7d: 0.5, unified7dReset: NOW + 120_000 } },
+    healthyB,
+  ]);
+  t.mock.timers.tick(1000);
+  am.updateQuota(0, rejected('5h', NOW + 3 * H), null, 429);
+  am.markRateLimited(0, 60);
+  t.mock.timers.tick(119_000);
+  assert.equal(am.getActiveAccount()?.name, 'b');
+  assert.equal(am.accounts[0].quota.unified7d, null, 'the weekly window ended');
+  assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected');
+});
+
+test('a 5-hour rejection outlives the end of a weekly window whose saved reading was unreadable', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const am = pool();
+  am.restoreQuotaState([
+    { id: 'a', accountUuid: 'a', quota: { unified5h: 0.5, unified5hReset: NOW + 3 * H, unified7d: 'n/a', unified7dReset: NOW + 120_000 } },
+    healthyB,
+  ]);
+  t.mock.timers.tick(1000);
+  am.updateQuota(0, rejected('5h', NOW + 3 * H), null, 429);
+  am.markRateLimited(0, 60);
+  t.mock.timers.tick(119_000);
+  assert.equal(am.getActiveAccount()?.name, 'b');
+  assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected');
+});
+
+test('a rejection attributed to both windows holds until both have ended', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const am = pool();
+  am.restoreQuotaState([
+    { id: 'a', accountUuid: 'a', quota: { unified5h: 1, unified5hReset: NOW + 60_000, unified7d: 1, unified7dReset: NOW + 72 * H } },
+    healthyB,
+  ]);
+  am.updateQuota(0, { ...rejected('5h', NOW + 60_000), ...rejected('7d', NOW + 72 * H) }, null, 429);
+  t.mock.timers.tick(61_000);
+  am.refreshExpiredQuotas();
+  assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected', 'the weekly window still refuses');
+  t.mock.timers.tick(72 * H);
+  am.refreshExpiredQuotas();
+  assert.equal(am.accounts[0].quota.unifiedStatus, null);
+});
+
+test('a saved weekly rejection keeps its window across a restart', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const am = pool();
+  am.restoreQuotaState([
+    { id: 'a', accountUuid: 'a', quota: { unified5h: 0.5, unified5hReset: NOW + 60_000, unified7d: 0.5, unified7dReset: NOW + 72 * H } },
+    healthyB,
+  ]);
+  am.updateQuota(0, rejected('7d', NOW + 72 * H), null, 429);
+  const restarted = pool();
+  restarted.restoreQuotaState(JSON.parse(JSON.stringify(am.exportQuotaState())));
+  t.mock.timers.tick(61_000);
+  assert.equal(restarted.getActiveAccount()?.name, 'b');
+  assert.equal(restarted.accounts[0].quota.unifiedStatus, 'rejected');
+});

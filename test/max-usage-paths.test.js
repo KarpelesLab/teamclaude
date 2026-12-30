@@ -127,6 +127,17 @@ test('with no reset known, a capped family reading is held for one weekly window
   assert.equal(capped.quota.unified7dFable, null, 'past a week: revalidated');
 });
 
+test('a removal that renumbers an account at its Fable cap keeps it off Fable', () => {
+  const am = new AccountManager([oauth('x'), oauth('capped', { maxUsage: { unified7dFable: 0.5 } }), oauth('d')], 0.98);
+  const capped = am.accounts[1];
+  Object.assign(capped.quota, { unified7dFable: 0.6, unified7dFableReset: Date.now() + 48 * H, unified7dFableSeenAt: Date.now() });
+
+  // The cursor on `x` lands on `capped`, which can still serve other models.
+  am.removeAccount(0);
+
+  assert.equal(am.getActiveAccount(null, FABLE)?.name, 'd');
+});
+
 // ── The advisor's family cap ────────────────────────────────
 
 test("the exhausted-fleet probe skips an account at the advisor's family cap", () => {
@@ -236,6 +247,61 @@ test("a family window's room is also bounded by the shared weekly cap", () => {
   });
   const p = am._expiryPressure(capped, FABLE, now);
   const expected = 0.05 / ((reset - now) / 1000);
+  assert.ok(p != null && Math.abs(p - expected) <= expected * 1e-9, `${p} is not ${expected}`);
+});
+
+// docs/quota.md: "While the shared weekly is unread, as after it resets, that
+// bound is the shared weekly cap itself" (#785). Unread is not zero, but no
+// reading could leave more room than the cap, so the room after a roll is never
+// more than it would be at a fresh 0.
+test("an unread shared weekly still bounds a family window's room", () => {
+  const am = new AccountManager([oauth('a', { maxUsage: { unified7d: 0.5, unified7dFable: 0.6 } })], 0.98,
+    { expiryRouting: { enabled: true } });
+  const a = am.accounts[0];
+  const now = Date.now();
+  const room = () => /** @type {number} */ (am._expiryPressure(a, FABLE, now)) * 24 * 3600;
+  Object.assign(a.quota, {
+    unified7d: 0.45, unified7dReset: now - 1000,
+    unified7dFable: 0.05, unified7dFableReset: now + 24 * H,
+  });
+  am._clearExpiredQuotas(a);
+  assert.equal(a.quota.unified7d, null, 'the weekly rolled, so it is unread');
+  const unread = room();
+  Object.assign(a.quota, { unified7d: 0, unified7dReset: now + 7 * 24 * H });
+  const readAtZero = room();
+  assert.ok(Math.abs(readAtZero - 0.5) <= 1e-9, `read at 0: ${readAtZero}`);
+  assert.ok(unread <= readAtZero + 1e-9, `unread ${unread}, read at 0 ${readAtZero}`);
+});
+
+// docs/quota.md: "a plan that meters no weekly window (a Team seat) has no such
+// bound".
+test("a family window's room is not bounded by a weekly the plan does not meter", () => {
+  const am = new AccountManager([oauth('a', { maxUsage: { unified7d: 0.5, unified7dFable: 0.6 } })], 0.98,
+    { expiryRouting: { enabled: true } });
+  const a = am.accounts[0];
+  const now = Date.now();
+  Object.assign(a.quota, {
+    weeklyWindowStated: false, unified7d: null,
+    unified7dFable: 0.05, unified7dFableReset: now + 24 * H,
+  });
+  const room = /** @type {number} */ (am._expiryPressure(a, FABLE, now)) * 24 * 3600;
+  assert.ok(Math.abs(room - 0.55) <= 1e-9, `room ${room} is not the Fable cap's 0.55`);
+});
+
+// docs/quota.md: "a capped account's pressure is the room left under its cap,
+// not under 100%".
+test("a family window's room is its own cap's alone when the shared weekly has none", () => {
+  const am = new AccountManager([oauth('capped', { maxUsage: { unified7dFable: 0.8 } })], 0.98,
+    { expiryRouting: { enabled: true } });
+  const capped = am.accounts[0];
+  const now = Date.now();
+  const reset = now + 24 * H;
+  Object.assign(capped.quota, {
+    unified7d: 0.3, unified7dReset: reset,
+    unified7dFable: 0.2, unified7dFableReset: reset,
+  });
+  const p = am._expiryPressure(capped, FABLE, now);
+  const expected = 0.6 / ((reset - now) / 1000);
   assert.ok(p != null && Math.abs(p - expected) <= expected * 1e-9, `${p} is not ${expected}`);
 });
 

@@ -14,11 +14,20 @@ The browser is sent back to a listener on this machine, so it has to run here. O
 
 Run it once per account. You can add accounts while the server is running — press **R** in the TUI to reload.
 
+A server that runs with no terminal can take the sign-in from its browser dashboard instead: **Add account** there shows the sign-in link, takes the pasted code, and saves the account into the config file the running server reads. It adds Claude logins only. See [Status dashboard (browser)](usage.md#status-dashboard-browser).
+
 If the profile cannot be identified, login stops without adding a placeholder
 account. Retry after confirming the credential is valid, or pass
 `teamclaude login --name <name>` to add it without profile detection. A
 credential the upstream rejects with 401 (and that cannot be refreshed) is
-refused regardless of `--name` — log in again to get a fresh one.
+refused regardless of `--name` — log in again to get a fresh one. A login or
+import whose `--name` is an API-key account's, and no Claude OAuth account's, is
+refused before anything is opened, read or renewed. One that would still end up
+saved under such a name (a sign-in as another account than the OAuth one of that
+name, or a login or import without `--name` whose profile's email is that name)
+is refused when it is saved, and its token, or the one a renewal gave it, is
+dropped. Either way nothing is written: give it another `--name`, or remove or
+rename that account first.
 
 ## Starting with no accounts
 
@@ -76,15 +85,15 @@ When this install is signed in to [callback.net](#syncing-accounts-across-machin
 teamclaude login --long-lived --name work
 ```
 
-Signs an account in with a token that lasts a year and is never refreshed. It makes the request `claude setup-token` makes: the usual sign-in flow, on the same client id and addresses, asking for the scope `user:inference` alone, with `expires_in` set to one year when the code is exchanged. The flow is the copy/paste one of `login --token`. The entry is saved with `"longLived": true` and no refresh token.
+Signs an account in with a token that lasts a year and is never refreshed. It makes the request `claude setup-token` makes: the usual sign-in flow, on the same client id and token endpoint, asking for the scope `user:inference` alone, with `expires_in` set to one year when the code is exchanged. The flow is the copy/paste one of `login --token`. The entry is saved with `"longLived": true` and no refresh token.
 
 Use it for an account that only has to serve completions through the proxy, where you would rather renew one login a year than depend on every refresh succeeding. For everything else, the ordinary `teamclaude login` is the better choice, because an inference-only token leaves out the following.
 
-- **`--name` is required.** The token cannot read the account's profile, so the proxy has no email, plan or organization to name it by, and the login stops before the sign-in link is shown when `--name` is missing. The account is known by that name only. Giving the name of an existing account replaces that account's token and keeps what an earlier full login recorded about it (its ids, organization and plan).
+- **`--name` is required.** The token cannot read the account's profile, so the proxy has no email, plan or organization to name it by, and the login stops before the sign-in link is shown when `--name` is missing. The account is known by that name, and by the account and organization the token endpoint's answer names, when it names both (an answer that names no organization counts as naming no account). Unless the answer names another account, giving the name of an existing account replaces that account's token and keeps what an earlier full login recorded about it (its ids, organization and plan). An answer that names an account decides which entry the token goes to, as the profile does for `teamclaude login`: an entry that already holds that account in that organization (or with no organization recorded) is the one renewed, under its own name, and it becomes long-lived (an ordinary one stops syncing on this install). Otherwise the name given decides: an entry of that name holding no account ids is renewed and takes the answer's, one holding another account is left as it was and the sign-in is added beside it under that name, and with no entry of that name the sign-in is added under it. The login prints the name it saved the token under.
 - **No usage reads.** The quota probe, the profile re-check and `teamclaude accounts` skip the account, because the usage and profile endpoints answer such a token with `403 oauth_scope_insufficient`. Its quota is what the responses to its own requests state in their headers. Until it has served a request, its bars are empty, and what only the usage read reports (extra-usage spend, banked resets) is not shown.
 - **No resets.** Automatic and manual reset redemption leave the account out.
-- **Re-login once a year.** Nothing renews the token. `teamclaude status` shows `Login    long-lived token expires in 200 days (2027-06-04)`. From 14 days out the row turns yellow and names the command, the TUI draws the same line under the account's row, and the server logs one line per account per day. After the date, the first request the token is refused for takes the account out of rotation as `error`, with `teamclaude login --long-lived` as the remedy. Renew it with the same `--name`.
-- **Not synced.** With [callback.net sync](#syncing-accounts-across-machines-callbacknet), the token is never stored for your other installs, and a refreshing login stored by another install never replaces it.
+- **Re-login once a year.** Nothing renews the token. `teamclaude status` shows `Login    long-lived token expires in 200 days (2027-06-04)`. From 14 days out the row turns yellow and names the command, the TUI draws the same line under the account's row, and the server logs one line per account per day. After the date, the first request the token is refused for takes the account out of rotation as `error`, with `teamclaude login --long-lived` as the remedy. Renew it with the same `--name`. A renewal is saved onto the entry that already holds the account the token names; when that is not the entry given with `--name` (a long-lived entry saved before the account was known, next to a synced login of the same account), the command says so and the named entry is left to remove.
+- **Not synced.** With [callback.net sync](#syncing-accounts-across-machines-callbacknet), the token is never stored for your other installs, and a refreshing login stored by another install never replaces it. Removing the account still travels, and it removes the account, not only this token: when the entry carries an account's ids (those its sign-in named, or an earlier full login recorded), `teamclaude remove` writes the tombstone into the store's row for that account and organization, and every other install removes it too, an ordinary sign-in of it there included. The tombstone goes only into the row stored under exactly the account and organization the entry names (an entry that names no organization goes by the row stored without one). When the store has no such row, nothing is recorded, and the store's other accounts of that person that this one kept out are added here at the next pass, as refreshing accounts; removing one of those removes it on every install. The running proxy's log says so; `teamclaude remove` itself prints nothing about it.
 
 `teamclaude status` marks the account with a `Token` row saying so, and its `Probe` row reads `not applicable`. `GET /teamclaude/status` carries `accounts[].longLived: true` and `accounts[].expiresAt` (epoch ms) for such an account, and neither key for any other.
 
@@ -192,7 +201,9 @@ teamclaude routing <name> none  # clear it
 teamclaude routing <name> --check  # test the proxy the account already has
 ```
 
-Rename while the server runs: an API-key account's saved quota readings are matched by name, so a rename made with the server stopped loses them on the next start. Sessions launched with `TC_ACCT=<old name>` pin by name and need relaunching with the new one.
+`teamclaude accounts` reads the profile, and first renews a token about to expire, only for Claude logins. Those are Anthropic's endpoints, so a Codex account's tokens and a [third-party backend](#third-party-backend-accounts)'s key are never sent there: those rows are listed as `Codex` and `third-party backend`. `teamclaude api <path>` likewise resolves a path against the account's own host: `https://chatgpt.com` for a Codex login, `upstream` for a backend. With no `--account` it uses the first Claude login, or the first Codex login for an absolute `https://chatgpt.com/…` URL; an absolute URL on a provider's own host is refused when no login of that provider is configured. Any other absolute URL is used as given, so name the account with `--account`.
+
+A rename keeps quota readings, and an account removed and added back as a new entry starts with none. The first start after upgrading can still match them by name. Sessions launched with `TC_ACCT=<old name>` pin by name and need relaunching with the new one.
 
 `login`, `import`, `accounts import`, `enable`, `disable`, `priority`, `rename` and `routing` notify a running server to reload, so credential, priority, enable/disable, name and routing changes are picked up live; the same reload (POST `/teamclaude/reload`, or **R** in the TUI) also applies hand edits to an account's `upstream`/`modelMap`. Account **removals** made on disk (`teamclaude remove` from another shell, or a hand edit) are applied by the same reload: a running account whose entry is gone from the file is dropped from the fleet, and the reload reports how many it added and how many it removed. An account added in the TUI is safe during the moment between its addition and its save — a reload that reads the file first leaves it alone rather than treating the missing row as a removal. Removing one from the TUI, the dashboard's [Remove](#removing-an-account) or the [MCP endpoint](usage.md#mcp-endpoint)'s `remove_account` takes effect at once.
 
@@ -201,7 +212,7 @@ Rename while the server runs: an API-key account's saved quota readings are matc
 A pooled OAuth token lives a few days, and then has to be signed in again — on every machine that holds a copy. Sign each install in to [callback.net](https://www.callback.net/) instead, and they keep each other's tokens:
 
 ```bash
-teamclaude callback login      # prints a URL to approve in any browser (--no-browser to not open one)
+teamclaude callback login      # prints a URL to approve, then asks for the code callback.net shows (--no-browser to not open one)
 teamclaude callback status     # who this install is signed in as
 teamclaude callback sync       # reconcile the running server with the store now
 teamclaude callback logout     # revoke the session and stop syncing
@@ -209,7 +220,7 @@ teamclaude callback logout     # revoke the session and stop syncing
 
 **From the dashboard.** The **Settings** page has an **Account sync** card that does the same without a terminal:
 
-- **Turn on account sync** starts the sign-in and shows the approval link (**Open callback.net**, plus the link itself to copy to another device). Approve it at callback.net and the card finishes by itself: the token is saved and the first pass runs.
+- **Turn on account sync** starts the sign-in and shows the approval link (**Open callback.net**, plus the link itself to copy to another device). Approve only a link you opened yourself. Paste the code from callback.net into **Approval code** and click **Submit code**. The selected machine exchanges the code, saves the token and starts the first sync.
 - When it is on, the card shows which callback.net account this machine uses, how many accounts the store holds, when it last synced, and how many accounts wait for a sign-in. **Sync now** runs a pass at once. **Sign out** (click it twice) revokes the session and stops syncing; the accounts stay on the machine.
 - While this machine is signed in, the card refuses to start another sign-in. To move the machine to another callback.net account, sign out first. That way a sign-in can never quietly send this machine's tokens to a different store.
 - With [linked instances](usage.md#linked-instances), the **Linked instances** table has an **Account sync** column for each machine. It shows whether that machine syncs and as whom, and warns when it uses a different callback.net account from this one (then the two share nothing). A machine where sync is off has a **Set up** button, which starts its sign-in from this page through the link. You approve it in the same way, so one dashboard can turn sync on for every machine. To see or change the full card for a linked machine, pick it in the Instance picker.
@@ -228,18 +239,18 @@ An OAuth login is shared only when it names its account: a Claude account UUID, 
 
 - **A pass** runs when the server starts, on every reload (`callback login`, `login`, `import` and `callback sync` all trigger one) and once a day. A row with no local account becomes one, so signing in on a new machine brings every account over. A row whose token is newer than the local one — the later `expiresAt`, which a renewal always pushes forward — replaces it. A local account newer than its row updates the row, and one with no row creates it — but only with a token this install just renewed (below).
 - **Only fresh tokens are stored.** A token is written to the store only when the token endpoint has just minted it: a renewal on this install, or a `login` or `import`. A token read from the config at start, or from disk on a reload, may have died while the proxy was down, and one that served a request may still have been revoked since, so neither is ever stored. An account holding one only reads (it adopts newer tokens and follows tombstones); its next renewal writes the row. That renewal is still made under a lock: with no row yet, it first creates one holding only the account's identity and no token, so that two installs started from the same config renew the account once, not twice.
-- **A token refresh** goes through the row's advisory lock, so one install renews and the rest adopt. A refresh rotates the token family, and two installs renewing one account at once would each invalidate the other's copy — which is exactly the "sign in again everywhere" this exists to end. With the lock taken, the row is read first (the lock answers with it): if it holds a token other than this install's, another install renewed or signed in since, and that token is adopted whatever its expiry; the provider is not called. The one exception is a row this install wrote itself with an older token than it holds now, a renewal of its own that never reached the store, which is renewed over rather than taken back. Refused, another install is renewing: a token that is still good (the refresh runs five minutes ahead of expiry) is simply kept, the renewal arrives through the store, and the next request asks again. A token that has already expired, or that upstream just rejected, waits instead, re-reading every 5 seconds for 30 seconds, adopts what the holder stores, and otherwise tries the lock again, three rounds in all before that refresh fails; a lock that nobody releases times out after 30 seconds.
+- **A token refresh** goes through the row's advisory lock, so one install renews and the rest adopt. A refresh rotates the token family, and two installs renewing one account at once would each invalidate the other's copy — which is exactly the "sign in again everywhere" this exists to end. With the lock taken, the row is read first (the lock answers with it): if it holds a token other than this install's, another install renewed or signed in since, and that token is adopted whatever its expiry; the provider is not called. Two kinds of row are renewed over rather than taken back, as taking them would revive a refresh token this install already used: a row holding the very tokens the proxy's last renewal of the account started from, whoever wrote that row (the renewal was made while signed out of callback.net, or every write of it failed, or another install wrote those tokens back since), until the proxy restarts, which forgets them (a command-line renewal keeps no such note); and a row this install wrote itself with an older token than it holds now, a renewal of its own that never reached the store. Refused, another install is renewing: a token that is still good (the refresh runs five minutes ahead of expiry) is simply kept, the renewal arrives through the store, and the next request asks again. A token that has already expired, or that upstream just rejected, waits instead, re-reading every 5 seconds for 30 seconds, adopts what the holder stores, and otherwise tries the lock again, three rounds in all before that refresh fails; a lock that nobody releases times out after 30 seconds.
 - **An unreachable store stops renewals.** When callback.net cannot be reached, or refuses this install's session, a refresh does not wait: nothing renews a token the store holds without the lock, so a token that is still good is kept and the next request asks again, and one that has expired, or that upstream just rejected, fails that refresh at once. While the store is out of reach no OAuth account is renewed at all: each serves until its token expires, and then its refreshes fail until the store answers. `teamclaude callback logout` stops the sync, and the next refresh goes without the lock. While signed in, the only renewal made without the lock is when a read of the store finds neither a row for the account nor one holding its token, and the account is one the store cannot carry (no identity to key a row on) or one in error, which no other install can hold.
-- **A sign-in** (`login`, `import`) is stored right away, over whatever the row held.
+- **A sign-in** (`login`, `import`) is stored right away, over whatever the row held (not a [long-lived login](#long-lived-login), which is never stored).
 - **An account in error never writes.** Once upstream has rejected an account's token (status `error`, "needs re-login"), what this install holds is dead, so it is never stored — not by a pass, not as a token change — however late its `expiresAt`. It only reads: the moment it goes into error, and at every pass after, a row holding a different token (another install renewed it, or you signed in there) is adopted whatever its expiry, and the account is back in rotation. If instead the row still holds the very refresh token that was rejected, the row is emptied: under its lock, and only if it is unchanged once locked, its refresh token becomes `""`. An empty refresh token means "needs a sign-in": no install adopts it or adds an account from it, and the first install with a working token for that account overwrites it, whatever the expiry.
 - **Removal travels.** `teamclaude remove` (or the TUI, or the MCP endpoint) writes a tombstone into the account's row — `{"_deleted": "<time>"}` — and every other install removes the account at its next pass.
   - **Under the lock.** The tombstone is written under the row's lock, so a renewal another install has in progress stores its token first and the tombstone lands after it.
-  - **A sign-in brings it back.** An explicit sign-in (`login`, `import`) replaces the tombstone, which is how a removed account comes back everywhere.
+  - **A sign-in brings it back.** An explicit sign-in (`login`, `import`) replaces the tombstone, which is how a removed account comes back everywhere. A [long-lived login](#long-lived-login) is never stored, so it does not: the account is back on that install only, and stays removed on the others until an ordinary sign-in. A long-lived login made on the install that removed the account, while that removal is still waiting to land (below), does not end it either: the tombstone lands as it would have at once.
   - **A refresh does not.** A token refresh on an install that has not yet seen the tombstone still goes through and does not write over it, with two exceptions: a renewal whose write lands after its lock's lease ran out, and a token written without the lock (a pass pushing a renewal, or one stored after a renewal made outside the lock), in the moment between its read and its write.
   - **No row, nothing recorded.** A removal of an account the store holds no row for records nothing, so an install that still holds it and stores it later brings it back.
   - **A removal the store cannot take at once** (out of reach, or its lock held throughout) is tried again about 1, 6, 21 and 51 minutes after the removal (the last of these ends about 54 minutes in, waits for its lock included, when the store answers at once; a slow store stretches the waits, and a retry that comes round past the hour gives the removal up), then at each pass (at start, on reload, daily, and the one a renewal starts when it meets a tombstone), until it lands. Until then this install does not add the account back from its row, and a sign-in made on another install meanwhile is removed again when it lands.
   - **For one hour at most.** A removal still not recorded more than an hour after it was made is given up on, so that it cannot land days later on a sign-in made elsewhere since. So is one this install finds itself signed out of callback.net for (a removal made while signed out records nothing at all), or signed in to it again since (`callback login`, as anyone): the new session may be another user's, and the tombstone must not land on their row for the same account. Nothing is written, and the log says the removal was not recorded for your other installs. The account then comes back here from its row, if the store holds one, at the next pass that reads it: enabled, in rotation, and without the priority, routing or disabled setting it had here. Remove it again then. A restart forgets a pending removal without a line, and the next start adds the account back from its row the same way.
-  - **From the command line.** `teamclaude remove` tries once, without waiting for the lock, and says so when that did not land. A running proxy, which it then tells to reload, records the removal with those retries. With no proxy running the next start adds the account back, so remove it again then.
+  - **From the command line.** `teamclaude remove` tries once, without waiting for the lock, and says so when that did not land (not for a long-lived account whose removal is given up for want of its own row, above, which only the running proxy's log mentions). A running proxy, which it then tells to reload, records the removal with those retries. With no proxy running the next start adds the account back, so remove it again then.
   - **A tombstone lasts a week.** A tombstone older than a week is deleted by whichever pass sees it. An install that ran no pass in that week (switched off, or signed out of callback.net) never saw it. If it still holds the account and its refresh token still renews, it stores it again (at its first pass after signing back in, if it renewed the token while signed out, or at its next renewal) and the other installs add it back, so remove it there too.
 
 `teamclaude status --json` carries the sync's state under `callbackSync`: the last pass, its error if it failed, how many accounts the store holds, how many tombstones, and how many rows are emptied and waiting for a sign-in (`signInNeeded`).
@@ -413,7 +424,7 @@ Besides the CLI there are two more places to set it. In the TUI, **`g`** then **
 
 Routing covers what TeamClaude does with the account's own credential. Two kinds of traffic are outside that, and both keep the fleet path:
 
-- Claude Code's own identity calls (`/api/oauth/*`, `/v1/code/*`, the claude.ai connector list `/v1/mcp_servers`, the Remote Control bridge's `/v1/environments/*`, `/v1/sessions/*`, `/v2/session_ingress/*` and `/v2/ccr-sessions/*`, and its token refresh), along with its [bootstrap, policy, feature, WebFetch and registry calls](proxy-modes.md#mitm-proxy-mode-default) unless `proxy.controlPlane` is `"pool"`, are relayed with the credential of the Claude Code login, never with a pooled account's, so they belong to no account here. That holds even when the login is the same person as a routed account.
+- Claude Code's own identity calls (`/api/oauth/*`, `/v1/code/*`, the claude.ai connector list `/v1/mcp_servers`, the privacy consents `/v1/privacy-consents`, the Remote Control bridge's `/v1/environments/*`, `/v1/sessions/*`, `/v2/session_ingress/*` and `/v2/ccr-sessions/*`, and its token refresh), along with its [bootstrap, policy, feature, WebFetch and registry calls](proxy-modes.md#mitm-proxy-mode-default) unless `proxy.controlPlane` is `"pool"`, are relayed with the credential of the Claude Code login, never with a pooled account's, so they belong to no account here. That holds even when the login is the same person as a routed account.
 - A sign-in or import that names no account. Which account it belongs to is only known once the profile has been read, so that lookup cannot use a proxy it has not found yet. Pass `--name` (or `--routing`) and it can.
 
 ### The proxy is tested before anything depends on it
@@ -451,9 +462,9 @@ Accounts can also be added, removed and reordered from the TUI settings screen: 
 
 ### Why an account is in `error`
 
-An account leaves rotation as `error` when upstream rejects its refresh token, or answers 401 to a token that has none to refresh with. `teamclaude status` names which, instead of pointing at the logs — `needs a re-login: upstream rejected its refresh token (400 invalid_grant: Refresh token expired); last good refresh 3d ago — run: teamclaude login`, with the token endpoint's own OAuth error and description when it sent them, and when the last refresh that worked happened if this process saw one — and `GET /teamclaude/status` carries the same under `accounts[].errorReason`: `code` (`refresh_rejected` or `credential_rejected`), `detail`, `since` (epoch ms), `remedy`, the login command that brings it back, and `link` (`null` here). It is `null` whenever the account is not in `error`. `accounts[].lastRefreshAt` (epoch ms, `null` until a refresh succeeds in this process) is the last refresh that worked: an expired token after days idle reads differently from one rotated away by a login elsewhere. The TUI names the reason in the status column (`re-login` for those two codes, `on hold` for `account_on_hold`, `refused` for upstream's other account refusals below, `error` for any other) and draws the same line under the account's row. For a Claude account, upstream rejects the refresh token only with the token endpoint's own `invalid_grant`, or with a refusal for an account on hold (`account_on_hold`, below). Any other `400`, `401` or `403` to a refresh, such as a page from a firewall or proxy in front of the endpoint, or an OAuth error about the client or the request, leaves the account in rotation with its token, as a `5xx` does. Unlike a `5xx`, it also holds that refresh token for 30 seconds: no request or probe sends it again until then, while a different one that reaches the account (a sign-in, an import, a renewal another install stored on callback.net, once a sync pass takes it) is tried at once. An account has one such hold at a time: if that different token is answered the same way, its own hold replaces the first.
+An account leaves rotation as `error` when upstream rejects its refresh token, or answers 401 to a token that has none to refresh with: on a request, or on the quota probe's usage or profile read, so an idle account is caught without waiting for traffic (the usage read can answer such a token 429, the profile read says 401). The probe then stops sending that token until new tokens arrive. A 401 that says the token lacks a scope for that endpoint is not counted: the account stays in rotation (see [Token scope denials](routing.md#token-scope-denials)). The server log quotes upstream's message for each 401, so it shows why an account was taken out. `teamclaude status` names which, instead of pointing at the logs — `needs a re-login: upstream rejected its refresh token (400 invalid_grant: Refresh token expired); last good refresh 3d ago — run: teamclaude login`, with the token endpoint's own OAuth error and description when it sent them, and when the last refresh that worked happened if this process saw one — and `GET /teamclaude/status` carries the same under `accounts[].errorReason`: `code` (`refresh_rejected` or `credential_rejected`), `detail`, `since` (epoch ms), `remedy`, the login command that brings it back, and `link` (`null` here). It is `null` whenever the account is not in `error`. Both codes are kept in the state file against a digest of the account's tokens (never the tokens), so a restart does not put a rejected token back in rotation to take a 401 on its first request; a sign-in since then changes the tokens and clears it. A refusal about the account itself, below, is not kept: the first request after a restart asks upstream again. `accounts[].lastRefreshAt` (epoch ms, `null` until a refresh succeeds in this process) is the last refresh that worked: an expired token after days idle reads differently from one rotated away by a login elsewhere. The TUI names the reason in the status column (`re-login` for those two codes, `on hold` for `account_on_hold`, `refused` for upstream's other account refusals below, `error` for any other) and draws the same line under the account's row. For a Claude account, upstream rejects the refresh token only with the token endpoint's own `invalid_grant`, or with a refusal for an account on hold (`account_on_hold`, below). Any other `400`, `401` or `403` to a refresh, such as a page from a firewall or proxy in front of the endpoint, or an OAuth error about the client or the request, leaves the account in rotation with its token, as a `5xx` does. Unlike a `5xx`, it also holds that refresh token for 30 seconds: no request or probe sends it again until then, while a different one that reaches the account (a sign-in, an import, a renewal another install stored on callback.net, once a sync pass takes it) is tried at once. An account has one such hold at a time: if that different token is answered the same way, its own hold replaces the first.
 
-**Knowing ahead of time.** A refresh token can have a lifetime of its own, counted from the sign-in and not extended by the refreshes in between; once it lapses the account needs a new login whatever state it was in. TeamClaude takes that date from where it is stated: the token endpoint's response at login or refresh (`refresh_token_expires_in`, the field Claude Code reads; `refresh_token_expires_at` is read too), or the credential file an account was imported from (Claude Code's own store carries `refreshTokenExpiresAt`). For a Claude account, a `teamclaude login` whose response states no lifetime records 30 days from the sign-in, which is what Claude Code records in the same case, and matches the 28 to 30 days measured in [#674](https://github.com/KarpelesLab/teamclaude/issues/674). That date is an expectation, not a statement from the provider: if a refresh still succeeds after it, the date is dropped. Nothing else is assumed: a refresh that states no lifetime leaves the date as it was, a Codex login gets one only when its response states it, and an account signed in before this was recorded shows none until its next login, which says nothing about how long its token has left. Where the date is known, `teamclaude status` prints it under the account — `Login    refresh token expires in 6 days (2026-12-10)` — and `GET /teamclaude/status` / `status --json` carry it as `accounts[].refreshTokenExpiresAt` (epoch ms; the key is absent when unknown). From 5 days out the row turns yellow and names the login command, the TUI draws the same line under the account's row, and the running server logs one line per account per day: `Account "<name>": its refresh token expires in 3 days — run: teamclaude login`. Past the date it reads `expired` for as long as the account is still in rotation. A refresh keeps the earlier of the date held and the one newly stated; a new login or import replaces it, or clears it when it states none. With [callback.net sync](#syncing-accounts-across-machines-callbacknet), the date travels in the same row as the token it describes, between installs recent enough to write it; a token taken from an older install arrives without one.
+**Knowing ahead of time.** A refresh token can have a lifetime of its own, counted from the sign-in and not extended by the refreshes in between; once it lapses the account needs a new login whatever state it was in. TeamClaude takes that date from where it is stated: the token endpoint's response at login or refresh (`refresh_token_expires_in`, the field Claude Code reads; `refresh_token_expires_at` is read too), or the credential file an account was imported from (Claude Code's own store carries `refreshTokenExpiresAt`). For a Claude account, a `teamclaude login` whose response states no lifetime records 30 days from the sign-in, which is what Claude Code records in the same case, and matches the 28 to 30 days measured in [#674](https://github.com/KarpelesLab/teamclaude/issues/674). One whose response states a lifetime that cannot be believed (further out than ten years, zero, or more than a day past) records none. That date is an expectation, not a statement from the provider: if a refresh still succeeds after it, the date is dropped. Nothing else is assumed: a refresh that states no lifetime leaves the date as it was, a Codex login gets one only when its response states it, and an account signed in before this was recorded shows none until its next login, which says nothing about how long its token has left. Where the date is known, `teamclaude status` prints it under the account — `Login    refresh token expires in 6 days (2026-12-10)` — and `GET /teamclaude/status` / `status --json` carry it as `accounts[].refreshTokenExpiresAt` (epoch ms; the key is absent when unknown). The MCP `get_status` tool reports it as `accounts[].loginExpiresAt`, present on every subscription login: an ISO time, or `null` when unknown, and for a [long-lived](#long-lived-login) account its token's own date. An API key or a [third-party backend](#third-party-backend-accounts) has no sign-in and no such key. From 5 days out the row turns yellow and names the login command, the TUI draws the same line under the account's row, and the running server logs one line per account per day: `Account "<name>": its refresh token expires in 3 days — run: teamclaude login`. Past the date it reads `expired` for as long as the account is still in rotation. A refresh keeps the earlier of the date held and the one newly stated; a new login or import replaces it, or clears it when it states none. With [callback.net sync](#syncing-accounts-across-machines-callbacknet), the date travels in the same row as the token it describes, between installs recent enough to write it; a token taken from an older install arrives without one.
 
 It also leaves rotation when upstream refuses the account itself ([account refusals](routing.md#account-refusals)). Then `code` is upstream's error code, such as `verification_required` or `account_on_hold`, `detail` is upstream's message, and `link` is the address in that message when it is a plain https link on `claude.ai`, `anthropic.com` (or a subdomain of either) or `platform.claude.com`. Status reads `refused by upstream: <message> — once resolved, run: teamclaude login`: resolve it at the link, then sign in again to bring the account back. A sign-in on another install signed in to [callback.net](#syncing-accounts-across-machines-callbacknet) puts it back in rotation here too, at this install's next pass. So does any other new token for the account, since this install cannot tell one from a sign-in: one another install renewed, at the next pass, or tokens changed on disk, at the next reload. That is a trade-off: if upstream still refuses the account, the first request sent to it is refused again and fails over, which takes the account out of rotation again, and until then status shows it active, without the refusal. A refused account's refresh token failing afterwards does not replace the refusal, and a refusal replaces a dead-token error, since signing in again alone would not bring the account back.
 
@@ -488,11 +499,15 @@ On a local terminal a browser also opens on this machine, and the sign-in finish
 
 The server decides whether its terminal is remote from its own environment (`SSH_CONNECTION` or `SSH_TTY`; on Linux, no `DISPLAY` or `WAYLAND_DISPLAY`). A server that a service started inside tmux, and that you attach to over SSH later, still has the service's environment. It then opens a browser on the host as well, which nobody sees; the link and the paste work as usual. Start such a server with `TEAMCLAUDE_REMOTE=1` to say it is remote (`0` says local). Inside tmux, the clipboard and the link only reach your terminal with the tmux options in [Signing accounts in over SSH](#signing-accounts-in-over-ssh).
 
-The tokens go to the account the browser actually signed in as, matched by identity exactly as `teamclaude login` does — not to whichever row was highlighted. Sign in as a different account and that account is updated (or added) instead, the activity pane says so, and the row you picked still needs its login.
+The tokens go to the account the browser actually signed in as, matched by identity exactly as `teamclaude login` does — not to whichever row was highlighted. Sign in as a different account and that account is updated (or added) instead, the activity pane says so, and the row you picked still needs its login. A [long-lived](#long-lived-login) account is not signed in from here: this sign-in is the ordinary one, which would make it a refreshing account, so on its row the pane names `teamclaude login --long-lived --name <name>` to run instead.
 
 The sign-in runs in the server's process, so the key is not offered in `teamclaude attach`. You can also sign in on a machine that has a browser: if that install and the server are both signed in to [callback.net](#syncing-accounts-across-machines-callbacknet), run `teamclaude login` there, and the server takes the new token at its next pass (press **R** in its TUI, or run `teamclaude callback sync` on it, to start one now).
 
 **Reorder accounts** sets the order the account list is drawn in — `↑`/`↓` pick an account, `←`/`→` move it up and down, each move saved as you make it. It writes a `displayOrder` on the entry and touches nothing else: an account keeps its place in the `accounts` array, so route pins, session pins and `TC_ACCT` all go on naming the same accounts, and rotation order stays `priority`'s business alone. An account with no `displayOrder` — every account, until the first time you arrange them, and every one added afterwards — lists after the ones that have one, which is where a newly added account appeared anyway. A [third-party backend](#third-party-backend-accounts) served by a local process is infrastructure rather than a seat to rotate between: the TUI keeps those at the end of the list, and the screen leaves them there.
+
+### Signing in again from the dashboard
+
+The dashboard sends `{"provider":"claude","account":"<name>"}` to `POST /teamclaude/login/start` for **Sign in again**. A different identity leaves the original account unchanged. Use **Try again** to start over. The separate Claude-only routes can renew one account in particular. `POST /teamclaude/claude-login/start` with `{"account": "<name>"}`, the account's name in the config, starts a sign-in whose finish saves onto that account only. If the code's sign-in is a different account or organization (an account uuid or organization that differs from the one the entry holds, or an identity another entry already holds), `POST /teamclaude/claude-login/finish` answers `409`, saves nothing, and leaves the sign-in waiting under the same id with a new link in the answer's `url`. An entry with no account uuid stored, or whose organization cannot be compared, takes the sign-in. Without `account` the finish saves whichever account signed in, as `teamclaude login` does. The routes are described under [Status dashboard (browser)](usage.md#status-dashboard-browser); a new sign-in omits `account`.
 
 ## Signing accounts in over SSH
 
@@ -562,6 +577,14 @@ teamclaude login --codex     # browser sign-in, repeat per account
 Add `--no-browser` to print the URL instead of opening one, and `--name` to
 label the account yourself (it defaults to the email on the login). Over SSH,
 or on Linux with no display, no browser is opened.
+
+A login updates the row of the ChatGPT account (workspace) and user it signs
+in as. One email in two workspaces, such as a Personal plan and a Business
+workspace, is two accounts: the second one added without `--name` is named
+`email (plan)`, for example `me@example.com (plus)`, or `email (2)` when the
+plan is unknown or that name is taken too. A row that has no account id yet,
+such as one that imports `~/.codex/auth.json` (below), is still matched by its
+name: give it a name other than the email, or sign in with `--name`.
 
 On a terminal you can finish the sign-in from another device. Open the URL
 there and sign in. The browser is then sent to
@@ -810,7 +833,8 @@ nothing is ever sent upstream. On a pool of two this is what almost every
 request gets. Only the accounts a reset would actually return to service are
 considered — an account you disabled or capped stays out whatever its windows
 say — and when several qualify, the one whose credit expires soonest is asked
-first.
+first (under [`autoRedeemMaxShare`](#the-spending-strategy), the most exhausted
+is).
 
 While it is on, a credit is spent only when **all** of this holds:
 
@@ -855,7 +879,9 @@ That has two consequences the switch above knows nothing about.
 
 Three keys shape what the switch spends, all off unless set, so a fleet that
 never sets them behaves exactly as before. They narrow the automatic policy and
-never widen it: every condition above still has to hold.
+never widen it: every condition above still has to hold. A key set to a value
+it cannot read, such as `50` for a half share or `"3d"` for three days, is off
+as well, and the server names it in the log at start and at each reload.
 
 - [`autoRedeemMinDaysToReset`](configuration.md) — never auto-redeem an
   account whose natural reset is closer than this many days. The account is
@@ -865,13 +891,20 @@ never widen it: every condition above still has to hold.
 - [`autoRedeemMaxShare`](configuration.md) — of the armed accounts whose
   natural resets fall on the same UTC calendar day (a **cohort**), redeem at
   most this share (rounded up), most-exhausted first, so the rest keep their
-  phase. The cohort is sized as it was before any of it was redeemed this week;
+  phase. A disabled or cordoned account, or one waiting for a sign-in, is
+  never offered a reset, so it does not count towards its cohort's size unless
+  it was redeemed this week; a capped one does. The cohort is sized as it was
+  before any of it was redeemed this week;
   otherwise each redemption would shrink it and let the next one through. A
   cohort is a calendar day, not a 24-hour span: two resets an hour apart on
   either side of 00:00 UTC are in different cohorts. An account whose reset
   time is not known is in no cohort, and this cap does not hold it.
 - [`autoRedeemMaxPerDay`](configuration.md) — at most this many automatic
-  redemptions per rolling 24 hours, across all Codex accounts.
+  redemptions per rolling 24 hours, across all Codex accounts. The six-hour
+  hold after each redemption this cap counts already keeps those to 4 in any
+  24 hours, so a value of 4 or more never stops one. A consume whose answer
+  was lost arms only a 30-minute hold and is not counted until a retry reads
+  its answer, so it does not use up any of this cap.
 
 A credit you spend by hand from the resets panel is not stopped by any of the
 three. It is still recorded: it counts towards its cohort's share, because it
@@ -887,20 +920,33 @@ All three concern Codex accounts only. A
 [Claude banked reset](#claude-banked-usage-limit-resets) leaves the weekly
 timer where it was, so none of them is applied to it.
 
-Every account the policy passes over is logged, once per reason and at most
-every ten minutes while the reason stands:
+Each account the floor or the share cap passes over is logged with its
+reason. The per-day cap stops the whole fleet at once, so it is logged against
+the first account it stops. A reason is logged when it first applies to an
+account, and again at most every ten minutes while it stands:
 `[TeamClaude] Codex rate-limit reset on "<name>" skipped — <reason>`.
+The caps are asked before any account's credit rows are read, since a read
+costs a token refresh and a request, so a line for a cap can name an account
+that turns out to hold no credit. The share cap is asked again after the
+reads: a refresh token upstream rejects during them leaves its account
+waiting for a sign-in, and so out of the cohort the other accounts are
+counted in.
 
 While `autoRedeemResets` is on, `teamclaude status` prints a `Redeem` line
 under each Codex account — `armed` or `exempt — <reason>`, and what a credit
 spent now is worth (`credit worth 0.43 of a week (3.0d to reset)`). The JSON
 carries the same under `accounts[].autoRedeem`
-(`{ armed, exemptReason, creditValueWeeks }`; `null` on a non-Codex row, and on
-every row while the switch is off) and the fleet's `redeemPolicy`
+(`{ armed, exemptReason, creditValueWeeks, daysToReset }`, the credit's worth
+in weeks to the hundredth below and the days to the natural reset to the tenth
+below, as the floor's reason gives them; `null` on a non-Codex row, and on
+every row while the switch is off) and the fleet's
+`redeemPolicy`
 (`{ minDaysToReset, maxShare, maxPerDay, redeemedLast24h }`, where
-`redeemedLast24h` counts automatic redemptions). `armed` is about the policy
-and the caps, not the moment: an armed account whose weekly window is still
-healthy is armed and simply not exhausted.
+`redeemedLast24h` counts automatic redemptions). `armed` does not wait for the
+account to run out: an armed account whose weekly window is still healthy is
+armed and simply not exhausted. It does move with the clock, as the floor and
+the caps do: under a 2-day minimum an account reads `armed` 3.5 days before its
+reset and `exempt` the day before it.
 
 ## Grok accounts (experimental)
 
@@ -1032,12 +1078,16 @@ the Fable weekly and leaves the shared weekly at 80%. It is worth the most on an
 account whose Fable weekly is spent. The usage payload's `weekly_scoped_shares`
 says how much of the weekly Fable has used. The surfaces count the two kinds
 apart: `FR3` on the TUI row (`RC1 FR2` for an account holding both), and
-"Fable resets" on the `Reset` line and the dashboard badge.
+"Fable resets" on the `Reset` line and the dashboard badge. The two kinds lapse
+on their own dates (the October resets in December, the Fable ones in March),
+so an account holding both shows each date beside its kind, and one kind past
+its date drops out while the other stays.
 
 A bucket the account cannot serve from right now is marked on its own bar:
-`⊘Wk` in place of `Wk`, `⊘F` in place of `F7`, `⊘S` in place of `S7`. Only a
-bucket whose bar the row does not draw (a terminal too narrow for the family
-bars) falls back to the trailing tag, `⊘ Fable`.
+`⊘Wk` in place of `Wk`, `⊘F` in place of `F7`, `⊘S` in place of `S7`, and
+`⊘Mo` in place of a third-party backend's `Mon`. Only a bucket whose bar the
+row does not draw (a terminal too narrow for the family bars) falls back to the
+trailing tag, `⊘ Fable`.
 
 The probe is off by default, so the count is only as fresh as the last probe:
 `p` in the TUI, or `curl -X POST localhost:3456/teamclaude/probe`, refreshes
@@ -1117,6 +1167,42 @@ request-id replay and set its fleet hold after success or an unread verdict.
 A failed claim may have spent the reset; the next attempt on that grant reuses
 the same request id. A refusal with a verdict spends nothing.
 
+### Reading and spending a reset over the control API
+
+A headless server has no panel, so the same reads and claims are routes on the
+control plane. They take the proxy key (or the loopback exemption), never a
+client key, and a POST from a web page on another origin is refused like every
+other control mutation.
+
+- `GET /teamclaude/resets` lists every OAuth Claude and Codex account with its
+  last in-memory reading in the panel's shape (`details`, `null` before the
+  first read) and `readableAt`, the time a fresh read is allowed again (`null`
+  when it is now). It sends no request upstream, so a page may poll it.
+- `POST /teamclaude/resets/read` with `{"account": "<name>"}` is the panel's
+  **r**: one fresh read, under the same two-minute floor and `Retry-After`.
+  Inside the floor it answers from the cache with `"read": false`.
+- `POST /teamclaude/resets/redeem` with `{"account": "<name>", "grantId": "<id>"}`
+  spends that grant exactly as **y** in the panel does: fresh token and read
+  first, one manual claim at a time, the same hard blocks. The warnings are
+  in `details` for the caller to show before it asks; the route does not ask.
+  A spend answers `200` with `resetsLeft` and `cleared`, a refusal `409` with
+  the reason, and a claim with no verdict `502` with `"uncertain": true` (it
+  may have been spent; read again to learn). Every outcome is logged.
+  For an hour after a claim that landed or may have landed (the hold the
+  panel shows as a warning), the route refuses another with `409`, so a
+  request retried after a lost answer does not spend twice; `"force": true`
+  in the body spends anyway.
+
+With no `proxy.apiKey` set, the three routes answer only requests from this
+machine that name it in `Host`, as the MCP endpoint does.
+
+The account is named as for `teamclaude switch`. Grant ids come from the list
+and stay in memory only, like the panel's.
+
+The browser dashboard's **spend reset** button on an account card drives these
+routes: a read, a confirmation, then the spend. See
+[Status dashboard (browser)](usage.md#status-dashboard-browser).
+
 ### Spending a Claude reset automatically
 
 With [`autoRedeemResets`](configuration.md) on — the same switch, and the same
@@ -1127,7 +1213,10 @@ request before choosing anyone, the redeemer spends a reset, and the request is
 selected again against the account it cleared.
 
 - It spends on the account that would otherwise wait longest for its own
-  windows to reset, since that is where a reset buys the most.
+  windows to reset, since that is where a reset buys the most. Only the
+  windows that bar the refused request's model count (the 5-hour window, the
+  all-models weekly and that model's family weekly), each at the threshold
+  rotation holds that model to.
 - It fires when the pool is dry and the account is in one of two states:
   upstream itself reports it **at** a limit, or the proxy is holding it out of
   rotation because a **weekly** reading is at or past the
@@ -1136,7 +1225,9 @@ selected again against the account it cleared.
   fleet: rotation stops using an account at its threshold, so every account
   parks a little short of upstream's limit and upstream never reports a wall.
   The account's quota is re-read first, and the threshold is judged on that
-  reading.
+  reading. If that reading shows the account can serve the refused request
+  after all (the one the proxy held had gone stale), nothing is spent: the
+  pool was not dry, and the request is selected again.
 - **What the second state gives up:** the reset is spent while the account
   still has the last part of its week below upstream's limit — 2% at the
   default threshold of `0.98`, more with a lower one. That remainder goes with
@@ -1149,14 +1240,26 @@ selected again against the account it cleared.
   those limits are the ones behind the readings that parked it for the
   refused request's model: the all-models weekly (`seven_day`), the Fable
   weekly (`seven_day_overage_included`), and the 5-hour window too if that is
-  over its threshold as well. An account parked on a reading with no known
+  over its threshold as well. They count beside upstream's own limits even when
+  upstream reports a weekly one: an account at its Fable limit that the proxy
+  also holds out on the all-models weekly needs a reset that clears both, not
+  the Fable reset alone. An account parked on a reading with no known
   upstream limit name (the Sonnet weekly, a learned scoped bucket) is passed
   over, as is one out for any other reason (disabled, cordoned, capped by
-  `maxUsage` or `maxSpend`, throttled, in error). While upstream reports a
-  reset cooldown, nothing is claimed.
+  `maxUsage` or `maxSpend`, in error). A rate-limit hold, which the proxy sets
+  on the 429 that usually brings word of upstream's 5-hour wall, does not hide
+  the weekly reading behind it: the reset lifts the hold as well. While
+  upstream reports a reset cooldown, nothing is claimed.
 - An account that holds a usable reset and is passed over is named in the
   log with the reason (`Account "x": banked reset not redeemed: …`), once per
-  account per cooldown (30 minutes) rather than once per refused request.
+  account per cooldown (30 minutes) rather than once per refused request. A
+  reason that depends on the refused request's model (whether a weekly reading
+  parks the account for it) holds only for requests judged on the same
+  readings: those whose model the same weekly bucket governs (the Fable
+  weekly, the Sonnet weekly, or the all-models one, unless a route names
+  another), and, where some account has learned a scoped weekly bucket for
+  the model's family, those of that family. Passing an account over for an
+  Opus request does not pass it over for a Fable one.
 - Among usable, unpaused, unexpired grants that clear every exhausted limit,
   it spends the cheapest kind: **Fable**, then **session**, then **weekly**.
   Within the same kind it spends the soonest-expiring grant (no expiry comes
@@ -1166,7 +1269,8 @@ selected again against the account it cleared.
   none clears the whole wall. Manual selection still chooses any usable grant.
 - `accounts[].autoRedeemReset: false` exempts an account, as it does for Codex;
   so does being disabled, having no organization id, or last reading zero held
-  resets.
+  resets. An account the refused request's model route does not allow is never
+  offered.
 
 After a reset the Claude pool holds off for an hour, so one dry pool costs one
 reset. A claim whose answer never arrived may still have spent the grant: its
@@ -1184,6 +1288,40 @@ credits now spends Claude resets too; exempt an account with
 `autoRedeemReset: false` if that is not wanted. With the switch off — the default — a Claude reset is still
 yours to spend with **r** in the local TUI, on the claude.ai usage page, or with
 `/limit-reset`.
+
+### A last resort after the resets
+
+A third-party backend with budget can always serve, so a pool that contains one
+never runs dry, and the redeemer above never runs: its `priority` decides only
+the order among accounts that can serve, and the backend serves before any
+banked reset is spent. Mark such an account `"afterResets": true` to keep it
+for after the resets:
+
+```json
+{
+  "name": "bedrock",
+  "type": "apikey",
+  "apiKey": "...",
+  "upstream": "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic",
+  "priority": 100,
+  "afterResets": true
+}
+```
+
+Automatic selection leaves the account out while any other account can serve
+the request. When none can, the redeemer runs first, as above. The reserve
+serves the request only if that does not bring an account back into service:
+no reset is held, `autoRedeemResets` is off, the policy declines, the pool is
+holding off after a reset, or a reset landed and still left no account
+selectable. Once a reset lands and an account can serve, traffic goes back to
+it and the reserve sits idle again. Before a [hold](quota.md#hold-on-exhaustion) or an inline
+wait the reserve is offered first, so a request is not held while it can
+serve.
+
+A pinned request (`TC_ACCT`, `/tc-acct/<name>/`) reaches the account directly.
+The flag works on any account, not only a backend, and with several marked
+accounts they compete among themselves by the usual rules. `teamclaude status`
+shows `after resets` next to the account. Applied live on reload.
 
 ## Third-party backend accounts
 
@@ -1248,6 +1386,23 @@ A [Z.ai GLM Coding Plan](https://docs.z.ai/devpack/tool/claude) is the same shap
 ```
 
 Its 5-hour and weekly windows show up in `teamclaude status` (see [third-party backend quota](quota.md#third-party-backend-quota)). `priority: 100` makes it a fallback once the Claude accounts are spent — and then the `modelMap` above rewrites the Claude names onto GLM. A [route](routing.md#model-routes) matching `glm-*` sends a session to it on purpose, but a route only restricts who serves the models it matches; it does not keep the account out of ordinary rotation for the rest, so keep the priority high either way.
+
+[Amazon Bedrock](https://docs.aws.amazon.com/bedrock/)'s Anthropic route takes a Bedrock API key in `x-api-key`, so it is an `apikey` account with its regional `upstream` and the Bedrock model IDs in `modelMap`. Two things Claude Code sends must be stripped, or it fails on the first request: Bedrock checks `metadata.user_id` against a pattern Claude Code's value does not match, and it does not support the advisor tool (`400 tool type 'advisor_20260301' is not supported`). `tools.advisor` drops the tool along with its history and beta token, and selection then treats the account as one that cannot run the advisor (see [`stripRequestFields`](configuration.md#fields)). Bedrock also refuses `anthropic-beta` tokens it does not know (`400 Unexpected value(s)`): the `oauth-…` token of a signed-in Claude Code is dropped on every API-key account without an entry, and `beta.advanced-tool-use` drops the other one Claude Code sends that Bedrock was seen to refuse:
+
+```json
+{
+  "name": "bedrock",
+  "type": "apikey",
+  "apiKey": "your-bedrock-api-key",
+  "upstream": "https://bedrock-runtime.us-west-2.amazonaws.com/anthropic",
+  "priority": 100,
+  "stripRequestFields": ["metadata", "tools.advisor", "beta.advanced-tool-use"],
+  "modelMap": {
+    "claude-opus-5-5": "global.anthropic.claude-opus-5-5",
+    "claude-haiku-5-5": "global.anthropic.claude-haiku-5-5"
+  }
+}
+```
 
 Reserve the backend for sessions that explicitly ask for its models with a [route](routing.md#model-routes):
 

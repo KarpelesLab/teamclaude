@@ -99,7 +99,7 @@ export const ADAPTIVE_DEFAULTS = {
   fiveHourSoftMargin: 0,
 };
 
-const SCORING_MODES = ['burndown', 'pressure'];
+export const SCORING_MODES = ['burndown', 'pressure'];
 
 // The fields that are fractions of a window, or EWMA weights: bounded to the
 // unit interval, and the alphas additionally non-zero (an alpha of 0 would
@@ -200,6 +200,15 @@ export class BurnRateLearner {
     this.opts = { ...ADAPTIVE_DEFAULTS, ...opts };
     // "index:bucket" -> burn-rate observation state
     this.state = new Map();
+  }
+
+  /**
+   * Replace the settings, keeping what has been learned. The next reading is
+   * measured with the new ones.
+   * @param {object} [opts] validated `adaptiveDistribution` fields
+   */
+  configure(opts = {}) {
+    this.opts = { ...ADAPTIVE_DEFAULTS, ...opts };
   }
 
   _slot(index, bucket) {
@@ -370,6 +379,18 @@ export class ConcurrencyLearner {
   constructor(opts = {}) {
     this.opts = { ...ADAPTIVE_DEFAULTS, ...opts };
     this.caps = new Map(); // index -> learned cap
+  }
+
+  /**
+   * Replace the settings, keeping the learned caps. A cap outside a new
+   * [minConcCap, maxConcCap] is brought inside it at once, as restore() does.
+   * @param {object} [opts] validated `adaptiveDistribution` fields
+   */
+  configure(opts = {}) {
+    this.opts = { ...ADAPTIVE_DEFAULTS, ...opts };
+    for (const [index, cap] of this.caps) {
+      this.caps.set(index, clamp(cap, this.opts.minConcCap, this.opts.maxConcCap));
+    }
   }
 
   cap(index) {

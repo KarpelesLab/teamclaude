@@ -163,3 +163,174 @@ test('status names the lost plan, since when, and what to do', () => {
   const text = renderStatus(am.getStatus(), { color: false });
   assert.match(text, /Plan\s+its OAuth profile no longer shows the Claude Max plan \(since .+ ago\) — renew the plan or disable the account/);
 });
+
+// A token with nothing to refresh it, rejected upstream, stayed `active` under
+// the probe: the usage read can answer such a token 403 rather than 401, and a
+// 401 from the profile read was dropped as an error. The account kept its place
+// in rotation until a request routed to it took the 401.
+const REJECTED = { error: 'HTTP 401: OAuth access token has been revoked.', status: 401 };
+const UNAVAILABLE = { error: 'HTTP 403: Usage unavailable.', status: 403 };
+
+test('a 401 from the profile read takes a token with nothing to refresh out of rotation', async () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, probeFn: async () => UNAVAILABLE, profileFn: async () => REJECTED, log: () => {} });
+  await prober.probeAll();
+  const row = am.getStatus().accounts[0];
+  assert.equal(row.status, 'error');
+  assert.equal(row.errorReason.code, 'credential_rejected');
+});
+
+test('a 401 from the usage read does the same', async () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, probeFn: async () => REJECTED, profileFn: async () => MAX, log: () => {} });
+  await prober.probeAll();
+  assert.equal(am.getStatus().accounts[0].errorReason?.code, 'credential_rejected');
+});
+
+test('an account with a refresh token is left to the refresh, not marked by the probe', async () => {
+  const am = new AccountManager([oauth('a', { ...MAX, refreshToken: 'r-a' })], 0.98, { refreshFn: async () => { throw Object.assign(new Error('Token refresh failed (503)'), { status: 503 }); } });
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, probeFn: async () => UNAVAILABLE, profileFn: async () => REJECTED, log: () => {} });
+  await prober.probeAll();
+  assert.equal(am.getStatus().accounts[0].status, 'active');
+});
+
+test('a rejected token is not sent again by the probe until it changes', async () => {
+  const am = new AccountManager([oauth('a', MAX)], 0.98);
+  let reads = 0;
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, probeFn: async () => { reads++; return UNAVAILABLE; }, profileFn: async () => REJECTED, log: () => {} });
+  await prober.probeAll();
+  const { since } = am.getStatus().accounts[0].errorReason;
+  await prober.probeAll();
+  assert.equal(reads, 1);
+  assert.equal(am.getStatus().accounts[0].errorReason.since, since);
+  am.updateAccountTokens(0, { accessToken: 't-new', expiresAt: Date.now() + 3600_000 });
+  await prober.probeAll();
+  assert.equal(reads, 2, 'a new token is probed again');
+});
+
+// ── when the profile is read (#816) ───────────────────────────
+// An on-demand probe re-reads the profile at once; a failed read is tried again
+// on the next cycle instead of an hour later; the hourly recheck is measured
+// from the cycle's start; an answer about a token replaced mid-read is dropped.
+
+/** A promise with its resolve handle, for a read the test lets finish. */
+function deferred() {
+  /** @type {(v?: any) => void} */
+  let resolve = () => {};
+  const promise = new Promise(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+test('a forced probe re-reads the profile inside the recheck interval', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const am = new AccountManager([oauth('a', { ...MAX, email: 'a@example.com' })], 0.98);
+  let reads = 0;
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, probeFn: usage, profileFn: async () => { reads++; return MAX; }, log: () => {} });
+  await prober.probeAll();
+  await prober.probeAll();
+  assert.equal(reads, 1, 'a scheduled cycle waits for the interval');
+  await prober.probeAll({ forceProfile: true });
+  assert.equal(reads, 2, 'a forced one does not');
+});
+
+test('a forced probe during a running cycle runs one forced cycle after it, and its caller waits for that', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const am = new AccountManager([oauth('a', { ...MAX, email: 'a@example.com' })], 0.98);
+  const gate = deferred();
+  const called = deferred();
+  let usageReads = 0;
+  let reads = 0;
+  const probeFn = async () => {
+    usageReads++;
+    if (usageReads === 1) { called.resolve(); await gate.promise; }
+    return usage();
+  };
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, probeFn, profileFn: async () => { reads++; return MAX; }, log: () => {} });
+  const first = prober.probeAll();
+  await called.promise;
+  assert.equal(prober.getStatus().running, true);
+  await prober.probeAll(); // a scheduled tick: skipped, as before
+  let forcedDone = false;
+  const forced = [prober.probeAll({ forceProfile: true }), prober.probeAll({ forceProfile: true })]
+    .map(p => p.then(() => { forcedDone = true; }));
+  gate.resolve();
+  await first;
+  await Promise.all(forced);
+  assert.ok(forcedDone);
+  assert.equal(usageReads, 2, 'the skipped tick ran nothing, the two forced asks ran one cycle');
+  assert.equal(reads, 2, 'the forced cycle read the profile inside the interval');
+  assert.equal(prober.getStatus().running, false);
+});
+
+test('the recheck is timed from the cycle start, not from when the usage read returned', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const am = new AccountManager([oauth('a', { ...MAX, email: 'a@example.com' })], 0.98);
+  let reads = 0;
+  let usageReads = 0;
+  // Only the first usage read is slow: the read an hour later must be due at
+  // the cycle's own start, before its usage read returns.
+  const slowUsage = async () => { if (usageReads++ === 0) t.mock.timers.setTime(Date.now() + 30_000); return usage(); };
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, probeFn: slowUsage, profileFn: async () => { reads++; return MAX; }, log: () => {} });
+  await prober.probeAll();
+  t.mock.timers.setTime(START + PROFILE_RECHECK_MS);
+  await prober.probeAll();
+  assert.equal(reads, 2, 'the cycle an hour after the last one reads again');
+});
+
+test('a failed profile read is tried again on the next cycle, and shows on an ok row', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const am = new AccountManager([oauth('a', { ...MAX, email: 'a@example.com' })], 0.98);
+  const answers = [{ error: 'HTTP 503', status: 503 }, MAX, MAX];
+  let reads = 0;
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, probeFn: usage, profileFn: async () => answers[reads++], log: () => {} });
+  await prober.probeAll();
+  let row = prober.getStatus().accounts[0];
+  assert.equal(row.status, 'ok');
+  assert.equal(row.error, 'profile: HTTP 503');
+  await prober.probeAll();
+  assert.equal(reads, 2, 'retried on the next cycle');
+  row = prober.getStatus().accounts[0];
+  assert.equal(row.error, null);
+  await prober.probeAll();
+  assert.equal(reads, 2, 'a successful read waits for the interval again');
+});
+
+test('a timed-out profile read is tried again on the next cycle', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: START });
+  const am = new AccountManager([oauth('a', { ...MAX, email: 'a@example.com' })], 0.98);
+  const called = deferred();
+  let reads = 0;
+  const profileFn = () => {
+    reads++;
+    if (reads === 1) { called.resolve(); return new Promise(() => {}); }
+    return Promise.resolve(MAX);
+  };
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, timeoutMs: 1000, probeFn: usage, profileFn, log: () => {} });
+  const run = prober.probeAll();
+  await called.promise;
+  t.mock.timers.tick(1000);
+  await run;
+  assert.equal(prober.getStatus().accounts[0].error, 'profile: timed out');
+  await prober.probeAll();
+  assert.equal(reads, 2);
+});
+
+test('a profile answer about a token replaced mid-read is dropped', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const am = new AccountManager([oauth('a', { ...MAX, email: 'a@example.com' })], 0.98);
+  let reads = 0;
+  const profileFn = async () => {
+    reads++;
+    if (reads === 1) {
+      am.updateAccountTokens(0, { accessToken: 't-new', expiresAt: Date.now() + 3600_000 });
+      return REJECTED;
+    }
+    return MAX;
+  };
+  const prober = new Prober(am, { jitterMs: () => 0, intervalMs: 0, probeFn: usage, profileFn, log: () => {} });
+  await prober.probeAll();
+  assert.equal(am.getStatus().accounts[0].status, 'active', "the old token's 401 does not mark the new one");
+  assert.equal(prober.getStatus().accounts[0].error, null);
+  await prober.probeAll();
+  assert.equal(reads, 2, 'the new token is read on the next cycle');
+});

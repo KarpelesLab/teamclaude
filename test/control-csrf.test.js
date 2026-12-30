@@ -25,9 +25,9 @@ const ACCTS = [
   { name: 'bob@example.com', type: 'apikey', apiKey: 'k2' },
 ];
 
-async function withServer(fn, hooks = {}) {
+async function withServer(fn, hooks = {}, config = CONFIG) {
   const am = new AccountManager(ACCTS, 0.98);
-  const proxy = createProxyServer(am, CONFIG, hooks);
+  const proxy = createProxyServer(am, config, hooks);
   const port = await listen(proxy);
   try {
     await fn(am, port);
@@ -94,6 +94,7 @@ test('priority and disable are refused cross-origin, before any hook runs', asyn
       ['/teamclaude/priority', { account: 'bob@example.com', place: 'first' }],
       ['/teamclaude/disable', { account: 'bob@example.com', disabled: true }],
       ['/teamclaude/account-cordon', { account: 'bob@example.com', cordoned: true }],
+      ['/teamclaude/account-remove', { account: 'bob@example.com' }],
       ['/teamclaude/account-release', { account: 'bob@example.com' }],
     ]) {
       const res = await fetch(`http://127.0.0.1:${port}${path}`, {
@@ -150,6 +151,47 @@ test('a same-origin browser request is allowed through', async () => {
     assert.equal(res.status, 200);
     assert.equal(am.currentIndex, 1);
   });
+});
+
+test('an exact Origin is allowed without configured keys when fetch metadata is absent', async () => {
+  await withServer(async (am, port) => {
+    const res = await switchTo(port, 'bob@example.com', { Origin: `http://127.0.0.1:${port}` });
+    assert.equal(res.status, 200);
+    assert.equal(am.currentIndex, 1);
+  }, {}, { ...CONFIG, proxy: {} });
+});
+
+// Origin matching Host is not sufficient by itself: a DNS-rebound page owns
+// both names. Exercise a listener with no keys, where there is no later
+// key-less loopback Host gate to catch what the Origin fallback missed.
+test('a rebound Origin/Host pair cannot write to a no-key control plane', async () => {
+  const am = new AccountManager(ACCTS, 0.98);
+  const proxy = createProxyServer(am, { proxy: {}, upstream: CONFIG.upstream });
+  const port = await listen(proxy);
+  const body = JSON.stringify({ account: 'bob@example.com' });
+  try {
+    const result = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1', port, path: '/teamclaude/switch', method: 'POST',
+        headers: {
+          host: `attacker.example:${port}`,
+          origin: `http://attacker.example:${port}`,
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+        },
+      }, (res) => {
+        let text = '';
+        res.on('data', chunk => { text += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode, text }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    assert.equal(result.status, 403, result.text);
+    assert.equal(am.currentIndex, 0, 'the refused request must not switch accounts');
+  } finally {
+    proxy.close();
+  }
 });
 
 // The control plane is not the only thing the loopback exemption exposes to a

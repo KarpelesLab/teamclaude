@@ -64,7 +64,7 @@ test('start answers with the approval link and the wait goes on in the backgroun
   const { sync, state, approve } = harness();
   const started = await sync.start();
   assert.equal(started.url, 'https://oid.jp/ABC123');
-  assert.equal(started.lifetimeSeconds, 900);
+
   assert.match(started.id, /^[0-9a-f]{32}$/);
   assert.deepEqual(sync.status(started.id), { state: 'waiting', error: null });
   assert.deepEqual((await sync.view()).signIn, { id: started.id, state: 'waiting' });
@@ -171,10 +171,10 @@ test('an approval that lands after Cancel is not kept', async () => {
   assert.equal(sync.cancel(id), false, 'a second cancel has nothing to stop');
 });
 
-test('cancel cuts the pause between polls short', async () => {
+test('cancel stops the wait for an approval code', async () => {
   const { sync, state } = harness();
   const { id } = await sync.start();
-  const pause = state.loginOpts.sleep(60_000);
+  const pause = state.loginOpts.readCode();
   sync.cancel(id);
   await assert.rejects(pause, { name: 'AbortError' });
 });

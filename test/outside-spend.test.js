@@ -277,6 +277,14 @@ test('the sums persist through exportQuotaState / restoreQuotaState', () => {
   assert.ok(Math.abs(weekly(am2).share - 0.06) < 1e-9);
 });
 
+test('removing an account below another leaves its outside spend with it', () => {
+  const am = new AccountManager([oauth('a'), oauth('b')], 0.98);
+  for (const u of [0.30, 0.36]) am.applyUsageData(1, { sevenDay: { utilization: u, resetAt: RESET } });
+  am.removeAccount(0);
+  assert.equal(weekly(am).state, 'measured');
+  assert.ok(Math.abs(weekly(am).share - 0.06) < 1e-9);
+});
+
 // ── the server marks a forwarded request busy until its body has ended ───
 
 function listen(server) {

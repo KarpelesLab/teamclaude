@@ -138,6 +138,7 @@ test('an in-flight session is never expired, even past the 1h known window', () 
   st.touch('s1', 0, SHARED, clock.t);
   clock.t += SESSION_KNOWN_TTL_MS * 2; // a 2h+ stream
   assert.equal(st.pinnedAccount('s1', SHARED, clock.t), 0, 'pin survives while in flight');
+  assert.equal(st.activeCountFor(0, clock.t), 1, 'and still counts as load on its account');
   assert.equal(st.stats(clock.t).known, 1);
   // Only after it finishes and idles out does it get forgotten.
   st.endRequest('s1', clock.t);
@@ -274,6 +275,32 @@ test('a finished request does not revive a pin it was not spending', () => {
   assert.equal(st.activeCountFor(1, clock.t), 0, 'the quiet Fable pin stays quiet');
 });
 
+// The refresh waits for the session's last outstanding request. One that ends
+// while another is still streaming refreshes no pin, so a pin whose own
+// request is long finished is not kept counted by a sibling that ended later.
+test('a request that ends while another is outstanding refreshes no pin', () => {
+  const { clock, now } = fixedClock();
+  const st = new SessionTracker({ now });
+  const start = clock.t;
+  st.beginRequest('s1', clock.t);
+  st.touch('s1', 0, SHARED, clock.t);              // an Opus stream on account 0
+  clock.t = start + 10_000;
+  st.beginRequest('s1', clock.t);
+  st.touch('s1', 1, FABLE, clock.t);               // a Fable request on account 1
+  clock.t = start + 40_000;
+  st.endRequest('s1', clock.t);                    // ends with the Opus stream outstanding
+  clock.t = start + 60_000;
+  st.beginRequest('s1', clock.t);
+  st.touch('s1', 0, SHARED, clock.t);              // another Opus request, now the newest pin
+  clock.t = start + 70_000;
+  st.endRequest('s1', clock.t);
+  st.endRequest('s1', clock.t);                    // the last one out refreshes the Opus pin
+  // Past the active window from the Fable request's routing, inside it from its end.
+  clock.t = start + 10_000 + SESSION_ACTIVE_TTL_MS + 20_000;
+  assert.equal(st.activeCountFor(0, clock.t), 1);
+  assert.equal(st.activeCountFor(1, clock.t), 0, 'the Fable pin was refreshed by an end that left a request outstanding');
+});
+
 // The in-flight arm of the freshness rule reads the session's counter, which
 // says a request is outstanding but not which pin it is spending. So a live
 // request holds up every pin the session owns, including a stale one on another
@@ -386,6 +413,9 @@ test('a detail row carries the labels and the per-bucket tokens the responses re
   assert.equal(row.tokens[SHARED].context, 960);
   assert.equal(row.inFlight, 1);
   assert.equal(row.active, true);
+  // The status payload's row shape: the routed model stays on the record, off the payload.
+  assert.deepEqual(Object.keys(row), ['id', 'active', 'inFlight', 'requests', 'starved', 'firstSeen', 'lastSeen',
+    'session', 'conversation', 'client', 'dimensions', 'pins', 'tokens']);
 });
 
 test('detail rows are newest-first, and a forgotten session is absent', () => {
@@ -575,4 +605,34 @@ test('distinct active agents count a session once across its conversations witho
   assert.equal(stats.active, 3);
   assert.equal(stats.agents, 2);
   assert.equal(stats.items, undefined);
+});
+
+test('conversationsOf lists the live conversations of one client session', () => {
+  const { clock, now } = fixedClock();
+  const st = new SessionTracker({ now });
+  st.beginRequest('s1#a', clock.t, { sessionId: 's1', conversation: 'a' });
+  st.touch('s1#a', 0, SHARED, clock.t).model = 'claude-opus-4-1';
+  st.recordTokens('s1#a', SHARED, { input_tokens: 500 }, clock.t);
+  st.endRequest('s1#a', clock.t);
+  st.beginRequest('s1#b', clock.t, { sessionId: 's1', conversation: 'b' });
+  st.beginRequest('s2#c', clock.t, { sessionId: 's2', conversation: 'c' });
+  st.touch('s1', 1, SHARED, clock.t);
+
+  const rows = st.conversationsOf('s1', clock.t);
+  assert.deepEqual(rows.map(r => r.id).sort(), ['s1', 's1#a', 's1#b']);
+  const a = rows.find(r => r.id === 's1#a');
+  assert.equal(a?.model, 'claude-opus-4-1');
+  assert.equal(a?.tokens[SHARED].context, 500);
+  assert.deepEqual(a?.pins, { [SHARED]: 0 });
+  assert.equal(a?.pinBucket, SHARED);
+  clock.t += 1;
+  st.touch('s1#a', 1, FABLE, clock.t);
+  assert.equal(st.conversationsOf('s1', clock.t).find(r => r.id === 's1#a')?.pinBucket, FABLE, 'the newest pin');
+  assert.equal(rows.find(r => r.id === 's1#b')?.model, null, 'nothing routed for it yet');
+
+  st.endRequest('s1#b', clock.t);
+  clock.t += SESSION_KNOWN_TTL_MS + 1;
+  st.touch('s1', 1, SHARED, clock.t);
+  assert.deepEqual(st.conversationsOf('s1', clock.t).map(r => r.id), ['s1'], 'expired records are skipped');
+  assert.deepEqual(st.conversationsOf(null, clock.t), []);
 });

@@ -12,10 +12,10 @@ import { WebSignIns, WebSignInError } from '../src/web-login.js';
  */
 function stubFlow({ parse = text => (text === 'good' ? true : text ? (() => { throw new Error('That code is from another sign-in. Open this link again'); })() : false), prompt = {} } = {}) {
   const runs = [];
-  const signIn = (provider, { signal, onPrompt }) => {
+  const signIn = (provider, { signal, onPrompt, account }) => {
     let settle;
     const done = new Promise((resolve, reject) => { settle = { resolve, reject }; });
-    const run = { provider, signal, settle };
+    const run = { provider, signal, settle, account };
     runs.push(run);
     signal.addEventListener('abort', () => {
       const err = new Error('Login cancelled');
@@ -179,4 +179,14 @@ test('a cancel ends the wait as cancelled, not as finishing', async () => {
   assert.equal(signIns.cancel(id), true);
   await tick();
   assert.equal(signIns.status(id).state, 'cancelled');
+});
+
+test('Claude renewal carries the selected account through the web flow', async () => {
+  const { signIn, runs } = stubFlow();
+  const tracker = new WebSignIns({ signIn });
+  await assert.rejects(tracker.start('codex', 'demo'), WebSignInError);
+  await assert.rejects(tracker.start('claude', ' '), WebSignInError);
+  const { id } = await tracker.start('claude', 'demo');
+  assert.equal(runs[0].account, 'demo');
+  tracker.cancel(id);
 });

@@ -10,7 +10,7 @@ import { TUI, maskKey } from '../src/tui.js';
 
 const stripAnsi = s => s.replace(/\x1b\[[0-9;]*m/g, '');
 
-function makeTUI({ sx = null } = {}) {
+function makeTUI({ sx = null, sessionTitles = null } = {}) {
   const am = {
     accounts: [{ name: 'a', index: 0, type: 'oauth', credential: 't' }],
     currentIndex: 0,
@@ -19,7 +19,7 @@ function makeTUI({ sx = null } = {}) {
   };
   const config = { proxy: { port: 1 }, accounts: [{ name: 'a', type: 'oauth' }], routes: [], blockedModels: [] };
   const tui = new TUI({
-    accountManager: am, config, sx,
+    accountManager: am, config, sx, sessionTitles,
     saveConfig: async () => {}, syncAccounts: async () => 0, onQuit: () => {},
   });
   tui.render = () => {};
@@ -64,6 +64,31 @@ test('settings: sx.org rows are drawn once an sx client exists', () => {
   }
 });
 
+// ↑↓ step through _settingsFields() while _renderSettings() decides where each
+// row sits. With "Client mode" listed before "Session titles" and drawn after
+// it, ↓ from "Event logging" skipped a row and the next ↓ went back up.
+test('settings: the cursor walks the rows in the order they are drawn', () => {
+  const sx = {
+    getMode: () => 'always',
+    getProxy: () => ({ host: '203.0.113.7', port: 8080 }),
+    isProvisioned: () => true,
+  };
+  const tui = makeTUI({ sx, sessionTitles: { enabled: true } });
+  tui.config.sx = { apiKey: 'sx-abcd1234' };
+  const fields = tui._settingsFields();
+  assert.ok(fields.some(f => f.id === 'sessionTitles'));
+  assert.ok(fields.some(f => f.id === 'sxmode'));
+
+  const drawnAt = fields.map((_, i) => {
+    tui.setIdx = i;
+    return tui._renderSettings([]);
+  });
+  for (let i = 1; i < fields.length; i++) {
+    assert.ok(drawnAt[i] > drawnAt[i - 1],
+      `"${fields[i].label}" follows "${fields[i - 1].label}" under the cursor but is drawn above it`);
+  }
+});
+
 // first-4 + last-4 of a key eight characters long is the whole key.
 test('a short sx.org key is not shown whole by its mask', () => {
   assert.equal(maskKey('sk-ant-api03-abcdefgh'), 'sk-a…efgh');
@@ -98,6 +123,24 @@ test('the quota-bar percentage toggles on from a config that never had the key',
   await row.right();
   assert.equal(tui.config.quotaBarPercent, false);
   assert.deepEqual(saved, [true, false]);
+});
+
+// The stretched row is the default: a config without the key reads as on, and
+// the first toggle from there has to reach disk as `false`.
+test('the lone-bar stretch toggles off from a config that never had the key', async () => {
+  const saved = [];
+  const tui = makeTUI();
+  tui.saveConfig = async c => { saved.push(c.quotaBarStretch); };
+  const row = tui._settingsFields().find(f => f.id === 'quotaBarStretch');
+  assert.equal(stripAnsi(row.value()), 'on');
+
+  await row.right();
+  assert.equal(tui.config.quotaBarStretch, false);
+  assert.equal(stripAnsi(tui._settingsFields().find(f => f.id === 'quotaBarStretch').value()), 'off');
+
+  await row.right();
+  assert.equal(tui.config.quotaBarStretch, true);
+  assert.deepEqual(saved, [false, true]);
 });
 
 test('probe-disabled toggles on from a config that never had the key', async () => {

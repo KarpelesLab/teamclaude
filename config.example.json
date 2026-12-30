@@ -1,6 +1,7 @@
 {
   "proxy": {
     "port": 3456,
+    "maxBodyBytes": 67108864,
     "apiKey": "tc-change-me-to-a-secret",
     "clientKeys": [
       { "name": "laptop", "key": "tc-laptop-own-secret" },
@@ -23,6 +24,7 @@
   "stripOverageHeaders": false,
   "synthesizeQuotaHeaders": false,
   "poolQuotaHeaders": false,
+  "streamFailover": { "hops": 1, "retries": 0, "retryDelaySeconds": 5 },
   "distributeSessions": false,
   "compactBeforeSwitch": false,
   "persistSessionAffinity": false,
@@ -33,7 +35,10 @@
   "advisorEligibility": "strict",
   "quotaProbeSeconds": 0,
   "outsideSpendHidePercent": 5,
+  "quotaBarStretch": true,
   "autoUpdate": true,
+  "pnpmMinimumReleaseAge": "inherit",
+  "runStatusLine": false,
   "autoRedeemResets": false,
   "autoRedeemMinDaysToReset": 0,
   "autoRedeemMaxShare": 1,
@@ -48,6 +53,12 @@
   "affinity": {
     "nearResetMinutes": 15,
     "weeklyHeadroom": 0.1
+  },
+  "sessionAdvice": {
+    "enabled": false,
+    "maxContextTokens": 150000,
+    "cooldownMinutes": 60,
+    "ask": false
   },
   "accounts": [
     {

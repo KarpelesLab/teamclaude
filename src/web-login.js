@@ -48,6 +48,7 @@ export const WEB_SIGN_IN_PROVIDERS = /** @type {const} */ (['claude', 'codex', '
 
 /**
  * @typedef {(provider: 'claude' | 'codex' | 'grok', opts: {
+ *   account?: string|null,
  *   signal: AbortSignal,
  *   onPrompt: (prompt: import('./login-flow.js').LoginPrompt & { browserUrl?: string | null }) => void,
  * }) => Promise<{ name?: string, action?: 'added' | 'updated', fileBacked?: boolean } | null | undefined>} SignIn
@@ -83,9 +84,13 @@ export class WebSignIns {
    * waiting for the browser, with the link to open; rejects when it could not
    * get that far.
    * @param {string} provider
+   * @param {string|null} [account]
    * @returns {Promise<WebSignInStart>}
    */
-  async start(provider) {
+  async start(provider, account = null) {
+    if (account !== null && (provider !== 'claude' || typeof account !== 'string' || !account.trim())) {
+      throw new WebSignInError('a renewal needs a Claude account name');
+    }
     if (provider !== 'claude' && provider !== 'codex' && provider !== 'grok') throw new WebSignInError('provider must be "claude", "codex" or "grok"');
     // A sign-in whose code is already being exchanged will store an account
     // whatever happens here; replacing it would only stop the page from
@@ -104,7 +109,7 @@ export class WebSignIns {
     let prompted = () => {};
     /** @type {Promise<any>} */
     const prompt = new Promise(resolve => { prompted = resolve; });
-    const outcome = Promise.resolve().then(() => this._signIn(provider, { signal: controller.signal, onPrompt: p => prompted(p) }));
+    const outcome = Promise.resolve().then(() => this._signIn(provider, { account, signal: controller.signal, onPrompt: p => prompted(p) }));
     outcome.then(
       result => {
         entry.state = 'succeeded';

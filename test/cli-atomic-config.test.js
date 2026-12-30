@@ -28,6 +28,16 @@ import { closedPort } from '../test-helpers/spawn-server.js';
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const racePreload = new URL('../test-helpers/config-race.js', import.meta.url).href;
 
+// Each test that routes accounts looks up a second refusing port of its own:
+// the server ignores an account routing that names its own listener (see
+// closedPort). Neither port is looked up at load: a failed probe there would
+// stop every test in the file from registering, including those that open
+// no port.
+/** @type {Promise<number>|undefined} */
+let listenerLookup;
+// A failed lookup is not kept, so a probe error is the failing test's alone.
+const listenerPort = () => (listenerLookup ??= closedPort().catch(err => { listenerLookup = undefined; throw err; }));
+
 const baseConfig = (port) => ({
   proxy: { port, apiKey: 'tc-test' },
   upstream: 'https://api.anthropic.com',
@@ -58,14 +68,17 @@ function rotatedConfig(port) {
 
 /**
  * A config on disk, and beside it the newer one the "server" saves while the
- * command runs. `serverEdit` adds what else the server changed in that save.
+ * command runs. `serverEdit` adds what else the server changed in that save,
+ * and `diskEdit` what the file held differently before it.
  */
-async function stageRace(serverEdit = () => {}) {
-  const port = await closedPort();
+async function stageRace(serverEdit = () => {}, diskEdit = () => {}) {
+  const port = await listenerPort();
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-cli-atomic-'));
   const configPath = join(dir, 'config.json');
   const racePath = join(dir, 'server-save.json');
-  await writeFile(configPath, JSON.stringify(baseConfig(port)));
+  const disk = baseConfig(port);
+  diskEdit(disk);
+  await writeFile(configPath, JSON.stringify(disk));
   const rotated = rotatedConfig(port);
   serverEdit(rotated);
   await writeFile(racePath, JSON.stringify(rotated));
@@ -82,6 +95,11 @@ function runCli({ configPath, racePath }, cliArgs) {
       // The child inherits the shell: keep the reload notification off any proxy.
       HTTPS_PROXY: '', https_proxy: '', ALL_PROXY: '', all_proxy: '',
       HTTP_PROXY: '', http_proxy: '', NO_PROXY: '*', no_proxy: '*',
+      // `accounts` looks up every profile at once, and a pool limit inherited
+      // from the shell can refuse a lookup before it reaches its routing.
+      TEAMCLAUDE_UPSTREAM_MAX_SOCKETS: '', TEAMCLAUDE_UPSTREAM_MAX_QUEUE: '', TEAMCLAUDE_UPSTREAM_QUEUE_TIMEOUT_MS: '',
+      // A short inherited proxy timeout can end the CONNECT before the refusal.
+      TEAMCLAUDE_ROUTING_TIMEOUT_MS: '',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -102,8 +120,8 @@ function runCli({ configPath, racePath }, cliArgs) {
  * Run a command across the staged race and return what it left on disk, having
  * checked that the race ran and that no account lost its rotated tokens.
  */
-async function runAcrossRace(cliArgs, serverEdit) {
-  const staged = await stageRace(serverEdit);
+async function runAcrossRace(cliArgs, serverEdit, diskEdit) {
+  const staged = await stageRace(serverEdit, diskEdit);
   const res = await runCli(staged, cliArgs);
   assert.equal(res.code, 0, res.stderr);
   assert.equal(existsSync(staged.racePath), false, 'the server save was staged between the read and the write');
@@ -203,6 +221,128 @@ test('probe, warmup and distribute keep a token rotated meanwhile', async () => 
   assert.equal(distribute.saved.distributeSessions, true);
 });
 
+// #704 moved these three onto the fresh read too, with nothing here to fail if
+// one went back to saving the copy it had loaded. `routing` most of all: its
+// proxy check (skipped here) can take seconds, all of it inside the window.
+test('routing <url> sets the routing on a fresh read and keeps a token rotated meanwhile', async () => {
+  const { saved, res } = await runAcrossRace(['routing', 'a@example.com', 'socks5://127.0.0.1:9', '--no-check']);
+  assert.equal(byId(saved, 'a-id').routing, 'socks5://127.0.0.1:9');
+  assert.equal('routing' in byId(saved, 'b-id'), false);
+  assert.match(res.stdout, /Routing "a@example\.com" via /);
+});
+
+test('warmup reset and rolling keep a token rotated meanwhile', async () => {
+  const reset = await runAcrossRace(['warmup', 'reset', '05:00', '--timezone', 'UTC']);
+  assert.deepEqual(reset.saved.warmupSchedule, { resetTime: '05:00', timezone: 'UTC' });
+
+  const rolling = await runAcrossRace(['warmup', 'rolling', '05:00', '--timezone', 'UTC']);
+  assert.equal(rolling.saved.warmupSchedule.mode, 'rolling');
+  assert.equal(rolling.saved.warmupSchedule.resetTime, '05:00');
+});
+
+test('uncordon keeps a token rotated meanwhile', async () => {
+  const { saved, res } = await runAcrossRace(['uncordon', 'a@example.com'], config => {
+    config.accounts[0].cordoned = true;
+  });
+  assert.equal('cordoned' in byId(saved, 'a-id'), false);
+  assert.match(res.stdout, /Uncordoned account "a@example\.com"/);
+});
+
+// `accounts` writes the entry ids a file lacks before it pairs any row by id.
+// It saved the copy it had loaded, read outside the lock, over the whole file,
+// so a write landing after that read was lost: here the "server" has rotated
+// the tokens and a login has added an account, in a save that carries ids, as
+// every locked write does (so this run has no id left to write). Each row
+// sends its profile lookup through its own proxy, a closed local port, so the
+// command reaches no network. Each row's proxy carries its own user name, so
+// a status shows which row's lookup produced it.
+const proxyUser = (/** @type {string} */ name) => name.split('@')[0];
+const routeNowhere = (/** @type {number} */ port) => (/** @type {any} */ config) => {
+  for (const account of config.accounts) account.routing = `http://${proxyUser(account.name)}@127.0.0.1:${port}`;
+};
+
+// Each listed account's status has to be its own routing's refusal. A lookup
+// that went anywhere else, such as direct to the real host after the routing
+// was dropped as a loop, or one row's result reported for another, leaves some
+// other status.
+const assertRoutedNowhere = (/** @type {{ stdout: string }} */ res, /** @type {number} */ routingPort, /** @type {string[]} */ names) => {
+  const listed = [...res.stdout.matchAll(/^ {2}\[\d+\] (\S+) \((.*)\)$/gm)];
+  assert.deepEqual(listed.map(m => m[1]), names, 'it listed every account');
+  for (const [, name, status] of listed) {
+    const refused = `(account routing proxy http://${proxyUser(name)}@127.0.0.1:${routingPort}: connect ECONNREFUSED 127.0.0.1:${routingPort})`;
+    assert.ok(status.endsWith(refused), `${name}'s profile lookup was refused at its own routing: ${status}`);
+  }
+};
+
+test('accounts on a file without ids keeps what another writer saved before its locked read', async () => {
+  const routingPort = await closedPort({ exclude: [await listenerPort()] });
+  const nowhere = routeNowhere(routingPort);
+  const { saved, res } = await runAcrossRace(['accounts'], config => {
+    config.accounts.push({
+      id: 'c-id', name: 'c@example.com', type: 'oauth', accountUuid: 'uc', orgUuid: 'oc',
+      accessToken: 'c-at-rotated', refreshToken: 'c-rt-rotated', expiresAt: Date.now() + 3_600_000,
+    });
+    nowhere(config);
+  }, config => {
+    nowhere(config);
+    for (const account of config.accounts) delete account.id;
+  });
+  assert.deepEqual(saved.accounts.map(a => a.id), ['a-id', 'b-id', 'c-id'], 'the ids on disk are the ones the server wrote');
+  assertRoutedNowhere(res, routingPort, ['a@example.com', 'b@example.com', 'c@example.com']);
+  // What it lists is that same read, so the ids it pairs by are those ids.
+  assert.match(res.stdout, /^ {2}\[3\] c@example\.com /m);
+});
+
+// The id write itself, with no race: a file whose rows carry no ids has them
+// on disk after one run, each row its own, and a second run finds nothing to
+// write and leaves the file byte for byte.
+test('accounts writes the ids a file lacks, once', async () => {
+  const routingPort = await closedPort({ exclude: [await listenerPort()] });
+  const nowhere = routeNowhere(routingPort);
+  const { configPath } = await stageRace(undefined, config => {
+    nowhere(config);
+    for (const account of config.accounts) delete account.id;
+  });
+  const first = await runCli({ configPath }, ['accounts']);
+  assert.equal(first.code, 0, first.stderr);
+  assertRoutedNowhere(first, routingPort, ['a@example.com', 'b@example.com']);
+  const written = await readFile(configPath, 'utf8');
+  const ids = JSON.parse(written).accounts.map((/** @type {any} */ a) => a.id);
+  assert.ok(ids.every((/** @type {unknown} */ id) => typeof id === 'string' && id !== ''), `every row has an id: ${JSON.stringify(ids)}`);
+  assert.equal(new Set(ids).size, ids.length, 'and no two rows share one');
+  const second = await runCli({ configPath }, ['accounts']);
+  assert.equal(second.code, 0, second.stderr);
+  assertRoutedNowhere(second, routingPort, ['a@example.com', 'b@example.com']);
+  assert.equal(await readFile(configPath, 'utf8'), written, 'a file that carries every id is not rewritten');
+});
+
+// A first run has no file to read: the config is created then, with no
+// accounts and so no id to write, and the command carries on from it.
+test('accounts on a first run creates the config, with no accounts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-cli-atomic-'));
+  const configPath = join(dir, 'config.json');
+  const res = await runCli({ configPath }, ['accounts']);
+  assert.equal(res.code, 0, res.stderr);
+  assert.match(res.stdout, /^Created config at /m);
+  assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')).accounts, []);
+});
+
+// A run with nothing to write takes no lock. The staged save is renamed in at
+// the first attempt to take it, so finding it still in place says none was
+// made. Locking on every run would make `accounts` wait out another process's
+// hold on the lock (2 s) and print the warning, for a read.
+test('accounts on a file that carries every id takes no config lock', async () => {
+  const routingPort = await closedPort({ exclude: [await listenerPort()] });
+  const nowhere = routeNowhere(routingPort);
+  const staged = await stageRace(nowhere, nowhere);
+  const before = await readFile(staged.configPath, 'utf8');
+  const res = await runCli(staged, ['accounts']);
+  assert.equal(res.code, 0, res.stderr);
+  assertRoutedNowhere(res, routingPort, ['a@example.com', 'b@example.com']);
+  assert.equal(existsSync(staged.racePath), true, 'the command attempted to take the config lock');
+  assert.equal(await readFile(staged.configPath, 'utf8'), before);
+});
+
 test('routing none clears the routing on a fresh read', async () => {
   const { saved, res } = await runAcrossRace(['routing', 'a@example.com', 'none'], config => {
     config.accounts[0].routing = 'http://127.0.0.1:9';
@@ -225,6 +365,11 @@ async function assertUntouched(staged, before, serverSave) {
 for (const [cliArgs, message] of /** @type {Array<[string[], RegExp]>} */ ([
   [['priority', 'nobody@example.com', '3'], /^Account "nobody@example\.com" not found$/m],
   [['priority', 'a@example.com'], /^Provide an integer priority, or --first \/ --last\.$/m],
+  // Outside the safe-integer range, either way: refused in the CLI's own
+  // words, not in the field names the dashboard sends.
+  [['priority', 'a@example.com', '99999999999999999999'], /^Provide an integer priority, or --first \/ --last\.$/m],
+  [['priority', 'a@example.com', '-99999999999999999999'], /^Provide an integer priority, or --first \/ --last\.$/m],
+  [['priority', 'a@example.com', '9007199254740993'], /^Provide an integer priority, or --first \/ --last\.$/m],
   [['disable', 'nobody@example.com'], /^Account "nobody@example\.com" not found$/m],
   [['cordon', 'nobody@example.com'], /^Account "nobody@example\.com" not found$/m],
   [['remove', 'nobody@example.com'], /^Account "nobody@example\.com" not found$/m],

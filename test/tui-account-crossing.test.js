@@ -109,6 +109,22 @@ test('a re-import puts the fresh token on the account its entry owns', async () 
   assert.equal(am.accounts[0].id, idBefore);
 });
 
+test('a re-import that changes the running plan clears its family hold', async () => {
+  const model = 'claude-fable-5-2';
+  const { tui, am } = await makeTUI([
+    { name: 'user@example.com', type: 'oauth', accountUuid: 'uuid-a', accessToken: 't-a', rateLimitTier: 'old-tier' },
+  ]);
+  am.markFamilyRefused(0, model);
+  assert.equal(am.unavailableReason(am.accounts[0], model), 'credits-required');
+  tui._readCredentials = async () => ({ accessToken: 't-a-fresh', refreshToken: 'r-a-fresh', expiresAt: Date.now() + 3600_000 });
+  tui._readProfile = async () => ({ accountUuid: 'uuid-a', email: 'user@example.com', rateLimitTier: 'new-tier' });
+
+  await tui._doImport();
+
+  assert.equal(am.accounts[0].rateLimitTier, 'new-tier');
+  assert.equal(am.unavailableReason(am.accounts[0], model), null);
+});
+
 test('a re-import onto a tokenless entry does not rewrite a live account', async () => {
   // The entry the import updates is the tokenless one: it matches the imported
   // profile by name, and having no accountUuid nothing contradicts that match.
@@ -128,6 +144,23 @@ test('a re-import onto a tokenless entry does not rewrite a live account', async
   assert.equal(am.accounts[0].credential, 't-b', 'the live account keeps its own credential');
   assert.equal(am.accounts[0].accountUuid, 'uuid-b', 'and its own identity');
   assert.equal(am.accounts[0].orgUuid, 'org-b');
+});
+
+// An import whose account is named after an API-key account turned the key's
+// entry into an OAuth one that still held the key. It is refused instead, and
+// nothing changes, on the screen or on disk.
+test('a TUI import named after an API-key account is refused, and changes nothing', async () => {
+  const { tui, am, config, saved } = await makeTUI([{ name: 'a@example.com', type: 'apikey', apiKey: 'k-a' }]);
+  tui._readCredentials = async () => ({ accessToken: 'at-imported', refreshToken: 'rt-imported', expiresAt: Date.now() + 8 * 3_600_000 });
+  tui._readProfile = async () => ({ accountUuid: 'ua', orgUuid: 'oa', email: 'a@example.com' });
+
+  await tui._doImport();
+
+  assert.deepEqual(config.accounts.map(a => [a.name, a.type, a.apiKey, a.accessToken]), [['a@example.com', 'apikey', 'k-a', undefined]]);
+  assert.deepEqual(am.accounts.map(a => [a.name, a.type]), [['a@example.com', 'apikey']]);
+  assert.deepEqual(saved, []);
+  assert.ok(tui.log.some(e => e.msg.includes('Import refused: "a@example.com" already names an API-key account; remove or rename that account first')),
+    tui.log.map(e => e.msg).join('\n'));
 });
 
 test('an account imported from the TUI pairs with the entry that created it', async () => {
