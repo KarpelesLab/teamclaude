@@ -2413,7 +2413,7 @@ export class AccountManager {
     // entry this method writes. For a provider that does not own the slot the
     // entry is read three times over: by the re-seed; by
     // `_currentIndexForProvider`, which status's `currentAccounts`,
-    // `currentIndexes` and route targets, the TUI's ► in a mixed fleet,
+    // `currentIndexes`, route targets and default targets (the TUI's ►),
     // `releasePins` and `_unstrandCursor` go by; and by the session-reset
     // switch on a poll or under a manual choice, which, when the entry names
     // one of that provider's own accounts, weighs that provider's resets
@@ -4086,7 +4086,7 @@ export class AccountManager {
    * exhausted-fleet probe fallback. Returns null when nothing can serve `model`
    * at the moment. The TUI uses this to mark the single account each secondary
    * bucket (Fable/Sonnet) currently routes to — the F7/S7 analogue of the ► that
-   * marks the default route's current account. A session pin resolves ahead of
+   * marks the default target (defaultIndexFor). A session pin resolves ahead of
    * the walk this mirrors, so a distributed session can be routed elsewhere.
    * It decides nothing: no reading is taken and no cursor moves.
    */
@@ -4200,6 +4200,23 @@ export class AccountManager {
    * status; null when nothing can serve that provider. Moves nothing. */
   currentIndexFor(/** @type {string} */ provider) {
     return this._currentIndexForProvider(provider);
+  }
+
+  /** Where a request no route claims lands for one provider: the index behind
+   * status's `defaultTargets`, null when nothing can serve it. Not the cursor
+   * (currentIndexFor): a current account that is blocked or outranked keeps the
+   * cursor while the traffic goes elsewhere. Moves nothing. */
+  defaultIndexFor(/** @type {string} */ provider) {
+    return this.previewRouteIndex(null, provider);
+  }
+
+  /** The current account of one provider when it can serve only past its switch
+   * threshold, else null. defaultIndexFor names nothing once no account is under
+   * its threshold, while the cursor follows the extra-usage fallback that goes on
+   * serving (_selectFallback). Moves nothing. */
+  fallbackIndexFor(/** @type {string} */ provider) {
+    const index = this._currentIndexForProvider(provider);
+    return index != null && this.fallbackTier(this.accounts[index]) ? index : null;
   }
 
   /** The shared slot for the provider that owns it, else the cursor owned by
@@ -8722,17 +8739,22 @@ export class AccountManager {
     /** @type {Record<string, number|null>} */
     const currentIndexes = {};
     const defaultTargets = {};
+    // The same, by position, as currentIndexes is to currentAccounts.
+    /** @type {Record<string, number|null>} */
+    const defaultIndexes = {};
     for (const provider of new Set(this.accounts.map(a => providerOf(a)))) {
       const index = this._currentIndexForProvider(provider);
       currentAccounts[provider] = index == null ? null : this.accounts[index]?.name ?? null;
       currentIndexes[provider] = index ?? null;
       defaultTargets[provider] = this._routeTarget(null, provider);
+      defaultIndexes[provider] = this.defaultIndexFor(provider);
     }
     return {
       currentAccount: this.accounts[this.currentIndex]?.name,
       currentAccounts,
       currentIndexes,
       defaultTargets,
+      defaultIndexes,
       // Where a request no route claims lands right now — the same derivation
       // as each route's `target`, so a status reader need not assume "the
       // current account" when that account is blocked or outranked.

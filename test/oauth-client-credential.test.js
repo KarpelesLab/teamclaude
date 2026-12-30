@@ -47,6 +47,11 @@ const refusingManager = {
   getActiveAccount() { throw new Error('must not rotate a client control-plane request'); },
 };
 
+const managedSettingsPaths = [
+  '/api/claude_code/settings',
+  '/v1/desktop/orgs/test-org/claude_code/bootstrap',
+];
+
 for (const path of [
   '/api/oauth/profile',
   '/api/oauth/usage',
@@ -57,6 +62,7 @@ for (const path of [
   '/api/claude_code/policy_limits',
   '/api/claude_code_grove',
   '/api/claude_code_penguin_mode',
+  ...managedSettingsPaths,
   '/mcp-registry/v0/servers?limit=100',
   '/api/web/domain_info?domain=example.com',
 ]) {
@@ -142,7 +148,14 @@ for (const path of ['/api/claude_code/policy_limits', '/api/web/domain_info?doma
   });
 }
 
-for (const path of ['/api/eval-other/sdk-test', '/api/claude_code/policy_limits_extra', '/api/claude_code_inference', '/api/web/domain_info_other']) {
+for (const path of [
+  '/api/eval-other/sdk-test',
+  '/api/claude_code/policy_limits_extra',
+  '/api/claude_code_inference',
+  '/api/web/domain_info_other',
+  '/api/claude_code/settings_extra',
+  '/v1/desktop/orgs/test-org/claude_code/bootstrap_extra',
+]) {
   test(`${path} is outside the client control plane`, async () => {
     const { server: upstream, port, seen } = await echoAuthUpstream();
     try {
@@ -309,6 +322,7 @@ for (const [path, onWire] of [
   ['/tc-acct/a/api/eval/sdk-test', '/api/eval/sdk-test'],
   ['/tc-acct/a/api/eval-authed/sdk-test', '/api/eval-authed/sdk-test'],
   ['/tc-acct/a/api/claude_code/policy_limits', '/api/claude_code/policy_limits'],
+  ...managedSettingsPaths.map(path => [`/tc-acct/a${path}`, path]),
 ]) {
   test(`${path} keeps the client's own credential`, async () => {
     const { server: upstream, port, seen } = await echoAuthUpstream();
@@ -374,7 +388,7 @@ test('with proxy.controlPlane "pool", a POST to /api/eval/ keeps its body and ge
   }
 });
 
-for (const path of ['/api/oauth/profile', '/v1/code/sessions/abc/worker/events/stream', '/v1/mcp_servers?limit=1000']) {
+for (const path of ['/api/oauth/profile', '/v1/code/sessions/abc/worker/events/stream', '/v1/mcp_servers?limit=1000', ...managedSettingsPaths]) {
   test(`with proxy.controlPlane "pool", ${path} keeps the client's own credential`, async () => {
     const { server: upstream, port, seen } = await echoAuthUpstream();
     try {
