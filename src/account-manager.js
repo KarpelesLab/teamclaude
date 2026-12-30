@@ -1185,6 +1185,19 @@ export class AccountManager {
   }
 
   /**
+   * Whether a bucket's reading has reached its cap. A cap of 0 is a hard stop:
+   * it is reached with any reading, and with none, since no request may be
+   * sent to learn one. `maxUsage: 0` and `{ "default": 0 }` are the same cap.
+   * @param {number|null} cap
+   * @param {unknown} used
+   */
+  _atCap(cap, used) {
+    if (cap == null) return false;
+    if (cap <= 0) return true;
+    return typeof used === 'number' && used >= cap;
+  }
+
+  /**
    * The bucket that has reached this account's cap for `model`, or null.
    *
    * The shared buckets (unified5h, unified7d) cap every request; a family bucket
@@ -1204,14 +1217,14 @@ export class AccountManager {
     // the figure being reached, and a new month lifts it on the next reading
     // by itself.
     if (this._spendCapBinds(account, model)) return 'spend';
-    if (!account?.maxUsage) return null;
+    if (account?.maxUsage == null) return null;
     const q = account.quota;
     // Same reason _isNearQuota does this first: a window that has already reset
     // must not read as capped on a value that no longer applies.
     this._clearExpiredQuotas(account);
 
     const cap5h = this.capFor('unified5h', account);
-    if (cap5h != null && q.unified5h != null && q.unified5h >= cap5h) return 'unified5h';
+    if (this._atCap(cap5h, q.unified5h)) return 'unified5h';
 
     // The shared weekly bucket caps every request, family requests included:
     // family spend meters into BOTH its own bucket and the shared one (#175), so
@@ -1220,7 +1233,7 @@ export class AccountManager {
     // a threshold gates on the governing bucket alone — but a threshold is a
     // preference and a cap is a total.
     const capWeekly = this.capFor('unified7d', account);
-    if (capWeekly != null && q.unified7d != null && q.unified7d >= capWeekly) return 'unified7d';
+    if (this._atCap(capWeekly, q.unified7d)) return 'unified7d';
 
     // …and on top of it, the family bucket that meters THIS model, when the
     // family has one. A Fable cap stops Fable and leaves Opus alone.
@@ -1228,7 +1241,7 @@ export class AccountManager {
     if (familyKey !== 'unified7d') {
       const familyCap = this.capFor(familyKey, account);
       const familyVal = q[familyKey];
-      if (familyCap != null && familyVal != null && familyVal >= familyCap) return familyKey;
+      if (this._atCap(familyCap, familyVal)) return familyKey;
     }
 
     const tokensCap = this.capFor('tokens', account);
@@ -1331,12 +1344,12 @@ export class AccountManager {
       this._clearExpiredQuotas(account);
       if (this._familySpendCapBinds(account, model)) return 'spend';
     }
-    if (!account?.maxUsage) return null;
+    if (account?.maxUsage == null) return null;
     const key = this._weeklyBucketFor(model);
     if (key === 'unified7d') return null;
     const cap = this.capFor(key, account);
     const val = account.quota[key];
-    return cap != null && val != null && val >= cap ? key : null;
+    return this._atCap(cap, val) ? key : null;
   }
 
   /**
@@ -2310,7 +2323,7 @@ export class AccountManager {
    * provider partition, the expiry band. Returns the account or null.
    */
   pickAlternate(exclude, model = null, advisorModel = null, provider = DEFAULT_PROVIDER) {
-    const excluded = this._withoutAdvisorCapped(this._excludeOtherProviders(exclude, provider), model, advisorModel);
+    let excluded = this._withoutAdvisorCapped(this._excludeOtherProviders(exclude, provider), model, advisorModel);
     // The fallback as a last resort, through the same pure picker the
     // selection walk uses: a 429/5xx hop off a probed, spent account would
     // otherwise end the request in a 429 while an account that can still serve
@@ -2326,7 +2339,23 @@ export class AccountManager {
     // this one request and not the fleet.
     const reach = advisorModel && this.advisorEligibility === 'prefer'
       ? this._advisorReach(excluded, model, advisorModel) : null;
-    const selectedAdvisor = reach && reach.eligible < reach.of ? null : advisorModel;
+    // Under 'strict' the advisor is set aside, as selection does, only when no
+    // account can serve it, tried ones included; its family's cap still binds.
+    // A fleet that cannot serve the request at all keeps the advisor, so the
+    // paid fallback honors the advisor's route.
+    let unserved = false;
+    if (advisorModel && this.advisorEligibility !== 'prefer') {
+      const partition = this._excludeOtherProviders(null, provider);
+      const fleet = this._advisorReach(this._withoutAdvisorCapped(partition, model, advisorModel), model, advisorModel);
+      unserved = fleet.of > 0 && fleet.eligible === 0;
+    }
+    if (unserved) {
+      const capped = this.accounts
+        .filter(a => !excluded?.has(a.index) && this._familyCapExceeded(a, advisorModel))
+        .map(a => a.index);
+      if (capped.length) excluded = new Set([...(excluded ?? []), ...capped]);
+    }
+    const selectedAdvisor = (reach && reach.eligible < reach.of) || unserved ? null : advisorModel;
     const extra = this._preferredExtraUsage(excluded, model, selectedAdvisor, provider);
     const normal = this._pickBestAvailable(extra ?? excluded, model, selectedAdvisor);
     if (normal) return normal;
@@ -4384,7 +4413,10 @@ export class AccountManager {
       if (account.status === 'error') return { eligible: false, reason: isRefused(account) ? 'refused by upstream' : 'in an error state and needs a re-login' };
       if (account.status === 'exhausted') return { eligible: false, reason: 'out of quota' };
       if (account.status === 'throttled') return { eligible: false, reason: 'rate-limited' };
-      if (this.unavailableReason(account) === 'cordoned') return { eligible: false, reason: 'cordoned, so it takes no new conversations' };
+      const why = this.unavailableReason(account);
+      if (why === 'cordoned') return { eligible: false, reason: 'cordoned, so it takes no new conversations' };
+      if (why === 'capped' || why === 'spend-capped') return { eligible: false, reason: why === 'capped' ? 'at its maxUsage cap' : 'at its maxSpend cap' };
+      if (why === 'entitlement') return { eligible: false, reason: 'refused by its organization for now' };
       return { eligible: false, reason: 'at or above the switch threshold' };
     }
     // Healthy, but a higher-priority account preempts it on the next selection.
@@ -5175,7 +5207,7 @@ export class AccountManager {
    * @returns {number|null}
    */
   _spendLimit(account, window, used) {
-    if (!account.maxUsage) return null;
+    if (account.maxUsage == null) return null;
     // A learned scoped bucket stands in for a family the shared weekly meters,
     // so the shared weekly's cap is the one that applies to it.
     const key = window.startsWith('scoped:') ? 'unified7d' : window;
@@ -6687,7 +6719,9 @@ export class AccountManager {
       // otherwise read as the soonest reset and hand a capped account the
       // request, clearing its throttle on the way. The probe skips these too.
       if (this.capBars(account, model, advisorModel)) continue;
-      const resetTime = account.rateLimitedUntil
+      // An active account is under no hold: a deadline left on one is a
+      // leftover, and its passing is no reset of anything.
+      const resetTime = (account.status !== 'active' ? account.rateLimitedUntil : null)
         || account.quota.unified5hReset
         || account.quota.unified7dReset
         || (account.quota.resetsAt ? new Date(account.quota.resetsAt).getTime() : null);
@@ -7715,8 +7749,8 @@ export class AccountManager {
 
   /**
    * Whether the account's 5-hour reading is what holds it out of rotation: at
-   * its switch threshold, or at its `maxUsage` cap. A falsy `maxUsage` is no
-   * cap, as in capExceeded, though capFor reads a bare 0 as one. Shared by the
+   * its switch threshold, or at its `maxUsage` cap (a bare 0 is a cap of 0, as
+   * in capExceeded). Shared by the
    * two paths that remove such a reading on a plan with no session window.
    * @param {any} account
    */
@@ -7724,7 +7758,7 @@ export class AccountManager {
     const u = account.quota.unified5h;
     if (u == null) return false;
     if (u >= this.thresholdFor('unified5h', account)) return true;
-    const cap = account.maxUsage ? this.capFor('unified5h', account) : null;
+    const cap = this.capFor('unified5h', account);
     return cap != null && u >= cap;
   }
 
@@ -8146,7 +8180,14 @@ export class AccountManager {
     // refuses, the first request sent to it is refused again and fails over
     // (the account leaves rotation again), and until then status shows it
     // active, without the refusal.
-    if (account.status === 'error') account.status = 'active';
+    // The 429 hold the error replaced goes with it, as on re-enabling
+    // (setDisabled): nothing clears the hold of an account that is not
+    // `throttled`, and once lapsed it read as a quota reset in the
+    // all-unavailable revival (#760).
+    if (account.status === 'error') {
+      account.status = 'active';
+      account.rateLimitedUntil = null;
+    }
     console.log(`[TeamClaude] Updated tokens for account "${safeLine(account.name, 64)}"`);
     // What the account now holds, not what came in: the listener writes these
     // onto the account's config row, and a field left out would blank it there.
