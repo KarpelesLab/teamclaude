@@ -3,7 +3,8 @@
 // `autoRedeemResets` — the same switch, moment and per-account exemption as
 // the Codex reset credits. With `autoRedeemExpiringMinutes` set as well, a
 // timed pass spends a reset that is about to expire on an account it returns
-// to service (redeemExpiring).
+// to service (redeemExpiring), and with `autoRedeemExpiringAnyUsage` on one
+// with room left too.
 //
 // The Codex counterpart is codex-reset-credits.js. Anthropic's version differs
 // in ways that matter for a call that cannot be undone:
@@ -88,6 +89,14 @@ export function expiringWindowWarning(config) {
   if (raw == null || raw === 0 || raw === '0' || expiringWindowMs(config)) return null;
   return `[TeamClaude] autoRedeemExpiringMinutes is ${safeLine(JSON.stringify(raw) ?? String(raw), 40)}, which is not a number of minutes above 0, so no expiring Claude reset is redeemed`;
 }
+
+/**
+ * `autoRedeemExpiringAnyUsage`: whether the timed pass also tries an expiring
+ * reset on an account that is at no limit. Only a literal true.
+ *
+ * @param {Record<string, any>|null|undefined} config
+ */
+const expiringAnyUsage = config => config?.autoRedeemExpiringAnyUsage === true;
 const BUDGET_LAPSED = Symbol('redeem budget lapsed');
 
 // The upstream limit behind each quota reading, in the names a grant's `clears`
@@ -327,6 +336,10 @@ export class ClaudeResetRedeemer {
     this.fleetHoldStartedAt = null;
     // The latest fleet hold this process armed (see fleetHoldUntil).
     this.heldUntil = 0;
+    // Until when no reset is tried on an account with room left: upstream
+    // answered `not_limited` to one, which is its rule and not that account's
+    // state (see _anyUsage).
+    this.anyUsageRefusedUntil = 0;
   }
 
   /**
@@ -744,6 +757,12 @@ export class ClaudeResetRedeemer {
    * was just spent. Attempts still never overlap: a pool-dry refusal that
    * arrives meanwhile waits for the pass and then makes its own attempt.
    *
+   * With `autoRedeemExpiringAnyUsage` on, an account with room left is a
+   * candidate as well, as long as it has used something the reset gives back:
+   * the reset is worth nothing once it has expired. Upstream has the last word
+   * there: a claim it answers `not_limited` spends nothing, and ends those
+   * attempts for the whole pool until that reset has expired.
+   *
    * @returns {Promise<ClaudeRedeemResult[]>} one per account that was read
    */
   async redeemExpiring() {
@@ -793,7 +812,29 @@ export class ClaudeResetRedeemer {
     const soon = (/** @type {unknown} */ at) => typeof at === 'number' && at > now && at - now <= windowMs;
     if (!soon(held.expiresAt) && !soon(held.fableExpiresAt)) return false;
     if (q.unifiedStatus === 'rejected') return true;
+    if (this._anyUsage(now) && this._usedLimits(account).length) return true;
     return Object.keys(LIMIT_FOR_BUCKET).some(bucket => typeof q[bucket] === 'number' && q[bucket] >= (this.am.thresholdFor?.(bucket, account) ?? 1));
+  }
+
+  /**
+   * Whether an account with room left may be tried: the setting is on, and
+   * upstream has not refused such a claim for a reset that is still to expire.
+   *
+   * @param {number} now
+   */
+  _anyUsage(now) {
+    return expiringAnyUsage(this.config) && now >= this.anyUsageRefusedUntil;
+  }
+
+  /**
+   * The upstream limits the account has used any of, by its held readings.
+   *
+   * @param {Record<string, any>} account
+   * @returns {string[]}
+   */
+  _usedLimits(account) {
+    const q = account.quota || {};
+    return Object.keys(LIMIT_FOR_BUCKET).filter(bucket => typeof q[bucket] === 'number' && q[bucket] > 0).map(bucket => LIMIT_FOR_BUCKET[bucket]);
   }
 
   /**
@@ -802,6 +843,9 @@ export class ClaudeResetRedeemer {
    * the weekly readings the proxy parks it on. Unlike the pool-dry walk this
    * spends on a 5-hour wall too, since the grant is lost otherwise, and it
    * leaves the walk's cooldowns alone.
+   *
+   * With `autoRedeemExpiringAnyUsage` on, a reset that gives back any usage
+   * will do where none clears a limit, or where there is no limit to clear.
    *
    * @param {Record<string, any>} account
    * @param {number} deadline
@@ -829,15 +873,37 @@ export class ClaudeResetRedeemer {
     const atLimit = status.atLimit && status.exhausted.length > 0;
     const parked = this._parkedLimits(account, null);
     const exhausted = [...new Set([...(parked?.limits ?? []), ...(atLimit ? status.exhausted : [])])];
-    if (!exhausted.length) return pass('not at a usage limit, nor held out of rotation by its weekly switch threshold');
+    const anyUsage = this._anyUsage(now);
+    if (!exhausted.length && !anyUsage) return pass('not at a usage limit, nor held out of rotation by its weekly switch threshold');
     // Short of any upstream limit, a grant that says it needs one reached
     // would answer `not_limited`.
     const grants = atLimit ? expiring : expiring.filter((/** @type {ResetGrant} */ g) => g.useRequiresLimit !== true);
-    const grant = chooseAutoGrant({ ...status, grants, exhausted }, now);
+    let grant = exhausted.length ? chooseAutoGrant({ ...status, grants, exhausted }, now) : null;
+    // Whether the claim rests on usage alone, with no limit that it clears.
+    const onUsage = !grant && anyUsage;
+    if (onUsage) {
+      const used = this._usedLimits(account);
+      if (!used.length) return pass('nothing used that a reset would give back');
+      if (!grants.length) return pass('its reset about to expire needs a usage limit reached, and none is');
+      grant = chooseAutoGrant({ ...status, grants: grants.filter((/** @type {ResetGrant} */ g) => g.clears.some((/** @type {string} */ limit) => used.includes(limit))), exhausted: [] }, now);
+      if (!grant) return pass(`no reset about to expire gives back ${used.join(', ')}`);
+    }
     if (!grant) return pass(`no reset about to expire clears ${exhausted.join(', ')}`);
     if (status.cooldownUntil != null && status.cooldownUntil > now) return pass('upstream reports a reset cooldown');
     if (!this.am.accounts?.includes(account)) return pass('account is no longer listed');
-    return this.redeemGrant(account, grant.id, { deadline, kind: claudeGrantKind(grant), expiresAt: grant.endsAt });
+    const state = this._stateFor(account);
+    const cooldownUntil = state.cooldownUntil;
+    const result = await this.redeemGrant(account, grant.id, { deadline, kind: claudeGrantKind(grant), expiresAt: grant.endsAt });
+    if (onUsage && 'result' in result && result.result === 'not_limited') {
+      // Upstream wants a limit reached first, and would say so for every other
+      // account with room left: none is tried until this reset has expired.
+      // Accounts at a limit still are, by this pass and by the pool-dry walk,
+      // this one included once it reaches its own.
+      state.cooldownUntil = cooldownUntil;
+      this.anyUsageRefusedUntil = Math.max(this.anyUsageRefusedUntil, grant.endsAt ?? 0);
+      this.log('[TeamClaude] Upstream does not spend a Claude reset on an account with room left; until this one has expired, expiring resets are spent only on accounts at a limit');
+    }
+    return result;
   }
 
   /**
