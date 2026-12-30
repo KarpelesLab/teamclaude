@@ -4172,6 +4172,10 @@ function cordonAnswer(accountManager, result, org) {
   return { ...(result.cordoned ? { remaining: accountManager.cordonRemaining(live.index) } : {}), inService };
 }
 
+// What parks an account on its readings, which a fresh one can lift: the switch
+// threshold, upstream's `rejected` verdict, a spent window (rereadParkedForPool).
+const PARKED_ON_QUOTA = new Set(['quota', 'upstream-rejected', 'exhausted']);
+
 /**
  * The accounts this request could ever have landed on, disabled ones included.
  *
@@ -5190,6 +5194,28 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     }
     ctx.status = 429;
     ctx.account = '(none available)';
+
+    // Before anything is spent or refused on the held readings: an account parked
+    // on its quota may be back already, by a reset spent outside the proxy, and
+    // only a fresh reading shows it (#890). The quota probe's own zero-spend read,
+    // asked once per request; rereadForPool reads only from time to time (one
+    // round for the whole pool every two minutes at most, none with the probe
+    // off), so most refusals cost nothing. Nothing is sent on the client's behalf.
+    if (!ctx.creditsRechecked && !ctx.parkedReread && hooks.rereadParkedForPool) {
+      ctx.parkedReread = true;
+      const parked = candidateAccounts(accountManager, ctx.model, ctx.provider).filter((/** @type {Record<string, any>} */ a) =>
+        !ctx.tried.has(a) && !a.disabled && !a.cordoned
+        && PARKED_ON_QUOTA.has(accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) ?? ''));
+      let read = 0;
+      if (parked.length) {
+        try { read = await hooks.rereadParkedForPool(parked); } catch { /* the refusal stands as it was */ }
+      }
+      if (read && parked.some((/** @type {Record<string, any>} */ a) => accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) === null)) {
+        // No upstream attempt was made, so this costs no retry from the budget.
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+      }
+    }
 
     // A Codex pool that is dry because its weekly windows are spent is the one
     // exhaustion here that a free reset credit can undo — and THIS is where it

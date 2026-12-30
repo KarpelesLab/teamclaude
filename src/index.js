@@ -1307,6 +1307,9 @@ async function serverCommand() {
   // as the TUI's `p` key. Assigned after construction because the hook object
   // is already shared with the server created above.
   hooks.probeQuota = () => prober?.probeAll({ forceProfile: true });
+  // A dry pool re-reads the accounts parked on their quota before it refuses
+  // (#890); the prober decides who is due, and does nothing with the probe off.
+  hooks.rereadParkedForPool = (/** @type {Record<string, any>[]} */ accounts) => prober?.rereadForPool(accounts) ?? 0;
   prober.start();
   // A money cap (accounts[].maxSpend) is judged against the month-to-date
   // figure only the probe refreshes — a response carries none — so with the
