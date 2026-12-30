@@ -18,6 +18,7 @@ function makeTUI() {
   const am = {
     accounts: [{ name: 'a', index: 0, type: 'oauth', quota: {}, status: 'active' }],
     currentIndex: 0, switchThreshold: 0.98,
+    defaultIndexFor() { return 0; },
     getRoutes() { return []; },
     sessionStats() { return { active: 0, known: 0 }; },
     refreshExpiredQuotas() {},
