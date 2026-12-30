@@ -81,7 +81,8 @@ test('the server applies the limit at startup', async (t) => {
   ])) {
     const server = await start(env);
     try {
-      assert.match(server.output(), new RegExp(`^connect attempt limit: ${limit}$`, 'm'));
+      // A headless server stamps each line it prints with the time.
+      assert.match(server.output(), new RegExp(`^(?:\\S+ )?connect attempt limit: ${limit}$`, 'm'));
     } finally {
       await server.stop();
       await rm(server.dir, { recursive: true, force: true });
