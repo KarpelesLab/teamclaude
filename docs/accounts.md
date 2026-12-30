@@ -992,7 +992,26 @@ spends the reset there.
   since that is upstream's rule and not the one account's state, no other
   account with room left is tried until that reset has expired; accounts at a
   limit still are. The reset is spent as soon as the window opens, so use a
-  short window to have more of the week behind it.
+  short window to have more of the week behind it, or the timing below.
+- **When inside the window it is spent** is
+  [`autoRedeemExpiringTiming`](configuration.md). By default that is as soon as
+  the window opens. A reset gives back what the week has used and does not move
+  the weekly timer, so that can be too early, and `"best"` waits instead, for
+  the first of these:
+  - the account is at the limit of the week the reset gives back;
+  - what it has used of that week is as much as it could still use before the
+    week rolls over, going by the faster of its average pace this week and the
+    pace of its latest readings;
+  - 30 minutes are left before the expiry.
+
+  Where the week rolls over before the reset expires, the rollover is free and
+  the reset can give back the next week instead. It is kept for that, on an
+  account at its limit too, when the time after the rollover is worth at least
+  as much as the time before it. An account whose reset is being kept costs no
+  upstream call. `"best"` has nothing to choose from in a short window: give it
+  a day or two (`autoRedeemExpiringMinutes: 2880`). It applies with and without
+  `autoRedeemExpiringAnyUsage`, and never to a reset spent because no account
+  can serve a request.
 - It does not wait out the one-hour hold a spent reset sets, since each of
   these resets is lost on its own account; several accounts whose resets
   expire together are all spent, a few per minute. Choose a window of an hour
