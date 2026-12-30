@@ -45,6 +45,8 @@
   "autoRedeemMaxShare": 1,
   "autoRedeemMaxPerDay": 0,
   "autoRedeemExpiringMinutes": 0,
+  "autoRedeemExpiringAnyUsage": false,
+  "autoRedeemExpiringTiming": "window",
   "expiryRouting": {
     "enabled": false,
     "tolerance": 1.5,
