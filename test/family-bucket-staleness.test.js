@@ -133,3 +133,21 @@ test('the observation stamp survives a restart', () => {
 
   assert.equal(restored.accounts[0].quota.unified7dFableSeenAt, seenAt);
 });
+
+test('a capped family reading below the switch threshold with no reset is released a week after it was seen', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const am = new AccountManager([oauth('a', { maxUsage: { unified7dFable: 0.9 } })], 0.98, { familyStaleMs: STALE_MS });
+  const acct = am.accounts[0];
+
+  // At the cap but under the 0.98 threshold, and the response names no reset.
+  am.updateQuota(0, { 'anthropic-ratelimit-unified-7d_oi-utilization': '0.95' });
+  assert.equal(am.capExceeded(acct, FABLE), 'unified7dFable', 'the fresh capped reading bars Fable');
+
+  t.mock.timers.tick(24 * 3600_000);
+  assert.equal(am.capExceeded(acct, FABLE), 'unified7dFable', 'still held a day later');
+
+  t.mock.timers.tick(6 * 24 * 3600_000 + 60_000);
+  am.refreshExpiredQuotas();
+  assert.equal(acct.quota.unified7dFable, null, 'the resetless capped reading is released after a week');
+  assert.equal(am.capExceeded(acct, FABLE), null, 'and Fable is no longer over cap');
+});

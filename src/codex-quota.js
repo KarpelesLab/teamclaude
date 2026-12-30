@@ -34,6 +34,12 @@ const WINDOW_TOLERANCE = 0.1;
 
 const near = (value, target) => Math.abs(value - target) <= target * WINDOW_TOLERANCE;
 
+/** The longest window each bucket accepts, in minutes. */
+export const LONGEST_WINDOW_MINUTES = Object.freeze({
+  fiveHour: Math.floor(FIVE_HOUR_MINUTES * (1 + WINDOW_TOLERANCE)),
+  weekly: Math.floor(SEVEN_DAY_MINUTES * (1 + WINDOW_TOLERANCE)),
+});
+
 /**
  * The bucket a window of this many minutes belongs to, or null for any other
  * length — a monthly or hourly window is neither, and is dropped rather than
@@ -82,9 +88,10 @@ function collectFamilies(headers) {
 }
 
 /**
- * One window reading: utilization as a 0-1 fraction, reset as ms epoch or null.
+ * One window reading: utilization as a 0-1 fraction, reset as ms epoch or
+ * null, and the window's stated length in ms.
  *
- * @typedef {{utilization: number, resetAt: number|null}} QuotaWindow
+ * @typedef {{utilization: number, resetAt: number|null, windowMs: number}} QuotaWindow
  */
 
 /**
@@ -117,6 +124,7 @@ function classify(windows) {
       utilization: percent / 100,
       // Epoch seconds upstream, milliseconds everywhere in this codebase.
       resetAt: Number.isFinite(w.resetAt) && w.resetAt > 0 ? w.resetAt * 1000 : null,
+      windowMs: minutes * 60_000,
     };
   }
   return out;
@@ -129,8 +137,10 @@ function classify(windows) {
  * @typedef {object} CodexQuota
  * @property {number} [unified5h] Session-window utilization, 0-1.
  * @property {number} [unified5hReset] When that window resets, ms epoch.
+ * @property {number} [unified5hWindowMs] That window's stated length, ms.
  * @property {number} [unified7d] Weekly-window utilization, 0-1.
  * @property {number} [unified7dReset] When that window resets, ms epoch.
+ * @property {number} [unified7dWindowMs] That window's stated length, ms.
  * @property {{slug: string, name: string, utilization: number, resetAt: number|null}[]} [modelBuckets] Model-scoped weekly buckets.
  */
 
@@ -152,10 +162,12 @@ export function parseCodexQuota(headers) {
   const account = classify(families.get('')?.windows || {});
   if (account.fiveHour) {
     quota.unified5h = account.fiveHour.utilization;
+    quota.unified5hWindowMs = account.fiveHour.windowMs;
     if (account.fiveHour.resetAt) quota.unified5hReset = account.fiveHour.resetAt;
   }
   if (account.weekly) {
     quota.unified7d = account.weekly.utilization;
+    quota.unified7dWindowMs = account.weekly.windowMs;
     if (account.weekly.resetAt) quota.unified7dReset = account.weekly.resetAt;
   }
 
@@ -164,6 +176,7 @@ export function parseCodexQuota(headers) {
   // on a subscription it is the only 5h this API ever states.
   /** @type {QuotaWindow|null} */
   let scopedFiveHour = null;
+  let scopedFiveHourMs = 0;
   for (const fam of families.values()) {
     if (!fam.slug) continue;
     const scoped = classify(fam.windows);
@@ -172,6 +185,9 @@ export function parseCodexQuota(headers) {
     if (scoped.fiveHour && (!scopedFiveHour || scoped.fiveHour.utilization > scopedFiveHour.utilization)) {
       scopedFiveHour = scoped.fiveHour;
     }
+    // A less spent limit with a longer window may still gate after the
+    // tightest one's window ends, so the reading is held for the longest.
+    if (scoped.fiveHour && scoped.fiveHour.utilization > 0) scopedFiveHourMs = Math.max(scopedFiveHourMs, scoped.fiveHour.windowMs);
     if (!scoped.weekly) continue;
     (quota.modelBuckets ??= []).push({
       slug: fam.slug,
@@ -193,6 +209,7 @@ export function parseCodexQuota(headers) {
   // to avoid.
   if (quota.unified5h == null && scopedFiveHour) {
     quota.unified5h = scopedFiveHour.utilization;
+    quota.unified5hWindowMs = Math.max(scopedFiveHour.windowMs, scopedFiveHourMs);
     if (scopedFiveHour.resetAt) quota.unified5hReset = scopedFiveHour.resetAt;
   }
 

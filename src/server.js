@@ -5648,6 +5648,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     const entitlementEpoch = account.entitlementEpoch;
     const modelDenialEpoch = account.modelDenialEpoch;
     const familyRefusalEpoch = account.familyRefusalEpoch;
+    let redemptionEpoch = account.redemptionEpoch;
     try {
       upstreamRes = await upstreamFetch(upstreamUrl, {
         method,
@@ -5655,6 +5656,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         // Cancels the admission wait and the request itself when the client
         // goes away (see the listener's AbortController).
         signal: ctx.signal,
+        // A reset redeemed while this waited for a socket came before the send.
+        onAdmitted: () => { redemptionEpoch = account.redemptionEpoch; },
         // This account's own egress proxy, when the operator pinned one
         // (accounts[].routing): every attempt for the account — this one, and
         // any failover that lands back on it — leaves through that proxy, and
@@ -5758,7 +5761,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       && upstreamRes.headers.get('x-should-retry')?.trim().toLowerCase() === 'false';
     // This refusal is about the request, even if it carries incidental quota
     // headers. Do not store those headers as an account-wide quota verdict.
-    if (!nonRetryable429) accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, upstreamRes.status, { movedFrom: ctx.fallbackFrom });
+    // Quota headers from before a redeemed reset are left out; the response
+    // still counts as a request.
+    const quotaHeaders = account.redemptionEpoch === redemptionEpoch ? rateLimitHeaders : {};
+    if (!nonRetryable429) accountManager.updateQuota(account.index, quotaHeaders, ctx.model, upstreamRes.status, { movedFrom: ctx.fallbackFrom });
 
     // Any response at all came back through the account's routing proxy.
     accountManager.clearRoutingFailed(account.index);
@@ -5770,8 +5776,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
     // Any non-429 response is live proof a rate-limit hold no longer binds —
     // this is what lets a revalidation probe (a throttled account selected by
-    // _selectProbe) clear its own hold and return the fleet to service.
-    if (upstreamRes.status !== 429) accountManager.clearRateLimited(account.index);
+    // _selectProbe) clear its own hold and return the fleet to service. Not one
+    // to a request sent before a redeemed reset: the hold can be newer.
+    if (upstreamRes.status !== 429 && account.redemptionEpoch === redemptionEpoch) accountManager.clearRateLimited(account.index);
 
     // Other 429s retain their established classification: quota rejection
     // rotates, while a transient throttle pauses and retries.
@@ -5861,8 +5868,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
             if (reset - nowS > hold + 60) outlasts.push(`${label} window resets in ${formatWait(Math.ceil(reset - nowS))}`);
           }
           const later = outlasts.length ? ` (${outlasts.join(', ')})` : '';
-          console.log(`[TeamClaude] Quota rejection (429) on "${account.name}"${spent} — throttling ${hold}s${later} and switching account`);
-          accountManager.markRateLimited(account.index, hold);
+          // A refusal from before a redeemed reset is about the usage it cleared.
+          const holds = account.redemptionEpoch === redemptionEpoch;
+          console.log(`[TeamClaude] Quota rejection (429) on "${account.name}"${spent} — ${holds ? `throttling ${hold}s${later} and ` : ''}switching account`);
+          if (holds) accountManager.markRateLimited(account.index, hold);
         }
         ctx.tried.add(account);
         if (clientGone(res)) { ctx.abandoned = true; return; }
@@ -7307,12 +7316,24 @@ function blockingResets(accountManager, account, model, advisorModel) {
     .map(at => ({ at, window: null }));
   /** @param {any} at @param {UsageWindow|null} window */
   const add = (at, window) => { resets.push({ at, window }); };
+  /** @param {string} key */
+  const resetOf = key => accountManager.holdEnd(account, key);
+
+  // A stored refusal holds the account until it ends or goes stale, and counts
+  // as a usage-window block only where it ends first. A refused window with no
+  // reset stated can end before the refusal goes stale, so that time is stated
+  // only where it is certain. Otherwise a window that resets while the refusal
+  // may still hold is not stated as the wait.
+  const refusal = accountManager._refusalEnd(account);
+  const known = refusal && (!refusal.inferred || refusal.certain);
+  const openUntil = q.unifiedStatus === 'rejected' && !known ? refusal?.at ?? Date.now() + accountManager.statusStaleMs : 0;
+  if (known) add(refusal.at, refusal.inferred ? null : refusal.key === 'unified5h' ? 'five_hour' : 'seven_day');
 
   // Each threshold is the one that applies to this account (its own
   // `switchThreshold` where it sets one), as the gate reads it: an account held
   // at a threshold below the fleet's is held to that window's reset too.
   if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h', account)) {
-    add(q.unified5hReset, 'five_hour');
+    add(resetOf('unified5h'), 'five_hour');
   }
 
   // The weekly gate, asked of `_governingWeekly` so the question is
@@ -7327,13 +7348,14 @@ function blockingResets(accountManager, account, model, advisorModel) {
   const bucket = accountManager._weeklyBucketFor(model);
   const weeklyThreshold = accountManager.thresholdFor(bucket, account);
   const weekly = accountManager._governingWeekly(account, model);
+  const scoped = bucket === 'unified7d' ? accountManager._scopedWeekly(account, model) : null;
+  const scopedSpent = scoped?.utilization != null && scoped.utilization >= weeklyThreshold;
   if (weekly != null && weekly >= weeklyThreshold) {
-    if (q[bucket] != null && q[bucket] >= weeklyThreshold) add(q[`${bucket}Reset`], 'seven_day');
+    if (q[bucket] != null && q[bucket] >= weeklyThreshold) add(resetOf(bucket), 'seven_day');
     if (bucket !== 'unified7d' && q.unified7d != null && q.unified7d >= weeklyThreshold) {
-      add(q.unified7dReset, 'seven_day');
+      add(resetOf('unified7d'), 'seven_day');
     }
-    const scoped = bucket === 'unified7d' ? accountManager._scopedWeekly(account, model) : null;
-    if (scoped?.utilization != null && scoped.utilization >= weeklyThreshold) add(scoped.resetAt, 'seven_day');
+    if (scopedSpent) add(scoped.resetAt, 'seven_day');
   }
 
   // A third-party backend's own plan windows hold it the same way. Its 5-hour
@@ -7366,16 +7388,17 @@ function blockingResets(accountManager, account, model, advisorModel) {
     const cap = accountManager.capFor(key, account);
     return cap != null && cap > 0 && typeof used === 'number' && used >= cap;
   };
-  if (capped('unified5h', q.unified5h)) add(q.unified5hReset, 'five_hour');
-  if (capped('unified7d', q.unified7d)) add(q.unified7dReset, 'seven_day');
-  if (bucket !== 'unified7d' && capped(bucket, q[bucket])) add(q[`${bucket}Reset`], 'seven_day');
+  if (capped('unified5h', q.unified5h)) add(resetOf('unified5h'), 'five_hour');
+  if (capped('unified7d', q.unified7d)) add(resetOf('unified7d'), 'seven_day');
+  if (bucket !== 'unified7d' && capped(bucket, q[bucket])) add(resetOf(bucket), 'seven_day');
+  if (!scopedSpent && capped('unified7d', scoped?.utilization)) add(scoped?.resetAt, 'seven_day');
   const liftingCap = (/** @type {string} */ key) => {
     const cap = accountManager.capFor(key, account);
     return cap != null && cap > 0 ? cap : null;
   };
   for (const w of backendWindowsOver(q, liftingCap)) add(w.resetAt, BACKEND_USAGE_WINDOW[w.bucket] ?? null);
 
-  return resets;
+  return resets.filter(({ at, window }) => !window || new Date(at).getTime() >= openUntil);
 }
 
 // What a block with no clock is worth: the interval the synthetic 429 always

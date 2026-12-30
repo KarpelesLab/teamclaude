@@ -15,8 +15,8 @@ const payload = {
 
 test('normalizes Codex wham usage windows and model buckets', () => {
   const usage = normalizeCodexUsagePayload(payload);
-  assert.deepEqual(usage.fiveHour, { utilization: 0.25, resetAt: 1700000000000 });
-  assert.deepEqual(usage.sevenDay, { utilization: 0.4, resetAt: 1700604800000 });
+  assert.deepEqual(usage.fiveHour, { utilization: 0.25, resetAt: 1700000000000, windowMs: 18_000_000 });
+  assert.deepEqual(usage.sevenDay, { utilization: 0.4, resetAt: 1700604800000, windowMs: 604_800_000 });
   assert.deepEqual(usage.modelBuckets, [{ slug: 'code_review', name: 'code_review', utilization: 0.1, resetAt: 1700604800000 }]);
   assert.equal(usage.planType, 'pro');
 });
@@ -44,7 +44,7 @@ test('a window that is neither five hours nor seven days is dropped, not misfile
       secondary_window: { used_percent: 40, limit_window_seconds: 604800, reset_at: 1700604800 },
     },
   });
-  assert.deepEqual(both.sevenDay, { utilization: 0.4, resetAt: 1700604800000 });
+  assert.deepEqual(both.sevenDay, { utilization: 0.4, resetAt: 1700604800000, windowMs: 604_800_000 });
 });
 
 test('a weekly-only plan reads as weekly with no five-hour window', () => {
@@ -52,7 +52,7 @@ test('a weekly-only plan reads as weekly with no five-hour window', () => {
     rate_limit: { primary_window: { used_percent: 40, limit_window_seconds: 604800, reset_at: 1700604800 }, secondary_window: null },
   });
   assert.equal(usage.fiveHour, null);
-  assert.deepEqual(usage.sevenDay, { utilization: 0.4, resetAt: 1700604800000 });
+  assert.deepEqual(usage.sevenDay, { utilization: 0.4, resetAt: 1700604800000, windowMs: 604_800_000 });
 });
 
 // The shape a live subscription actually sends: a LIST whose entries name
@@ -121,8 +121,8 @@ test("a shared reading with no five-hour window falls back to an extra limit's",
       },
     ],
   });
-  assert.deepEqual(usage.fiveHour, { utilization: 0.4, resetAt: 1700018000000 });
-  assert.deepEqual(usage.sevenDay, { utilization: 0.07, resetAt: 1700604800000 });
+  assert.deepEqual(usage.fiveHour, { utilization: 0.4, resetAt: 1700018000000, windowMs: 18_000_000 });
+  assert.deepEqual(usage.sevenDay, { utilization: 0.07, resetAt: 1700604800000, windowMs: 604_800_000 });
 });
 
 // The shared window is the account-wide authority. An extra limit meters the
@@ -142,7 +142,7 @@ test('an extra limit never replaces a shared five-hour reading', () => {
       },
     ],
   });
-  assert.deepEqual(usage.fiveHour, { utilization: 0.1, resetAt: 1700018000000 });
+  assert.deepEqual(usage.fiveHour, { utilization: 0.1, resetAt: 1700018000000, windowMs: 18_000_000 });
 });
 
 // The weekly guard builds the model bucket; it must not also decide whether the
@@ -159,7 +159,7 @@ test('an extra limit stating only a five-hour window still contributes it', () =
       },
     ],
   });
-  assert.deepEqual(usage.fiveHour, { utilization: 0.55, resetAt: 1700018000000 });
+  assert.deepEqual(usage.fiveHour, { utilization: 0.55, resetAt: 1700018000000, windowMs: 18_000_000 });
   assert.deepEqual(usage.modelBuckets, []);
 });
 

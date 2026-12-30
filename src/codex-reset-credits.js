@@ -1047,6 +1047,7 @@ export class ResetCreditRedeemer {
    */
   async _refresh(account, name, deadline) {
     this.am.clearRateLimited(account.index);
+    this.am.forgetCodexResets(account.index);
     const timeoutMs = this._timeLeft(deadline);
     if (timeoutMs <= 0) {
       this.log(`[TeamClaude] Out of time to re-read Codex quota for "${name}" after the reset — it will be re-learned from traffic`);

@@ -1295,7 +1295,10 @@ function modelRoutingLine(account, thresholdFor, blocked, now, paint) {
     || overCap(q.unified7d, 'unified7d');
 
   const credits = heldFamilyRefusals(account.familyRefusals, now);
-  const cell = (label, bucketKey, reset) => {
+  // A hold with no reset lifts at its window end, which the status row carries.
+  /** @param {string} key */
+  const endOf = key => account.windowEnds?.[key] ?? q[`${key}Reset`];
+  const cell = (label, bucketKey) => {
     // A plan that wants usage credits for the family cannot serve it either.
     if (credits.has(label.toLowerCase())) {
       return `${label} ${paint.red('⊘')}${paint.dim(' needs credits')}`;
@@ -1345,10 +1348,14 @@ function modelRoutingLine(account, thresholdFor, blocked, now, paint) {
     // once a per-account table sets them apart (#409).
     const t = Number(thresholdFor(bucketKey));
     const over = [];
+    // The bucket's own cap holds it as its threshold does (`weeklyOver`).
+    if (q[bucketKey] != null && overCap(q[bucketKey], bucketKey)) over.push(parseTs(endOf(bucketKey)));
     if (!Number.isNaN(t)) {
-      if (q[bucketKey] != null && q[bucketKey] >= t) over.push(parseTs(reset));
-      if (bucketKey !== 'unified7d' && q.unified7d != null && q.unified7d >= t) {
-        over.push(parseTs(q.unified7dReset));
+      if (q[bucketKey] != null && q[bucketKey] >= t && !overCap(q[bucketKey], bucketKey)) over.push(parseTs(endOf(bucketKey)));
+      // The shared weekly holds a family at its own threshold or at its cap
+      // (`sharedOver`), and either way the cell recovers no sooner than it does.
+      if (bucketKey !== 'unified7d' && q.unified7d != null && (q.unified7d >= t || overCap(q.unified7d, 'unified7d'))) {
+        over.push(parseTs(endOf('unified7d')));
       }
     }
     const resetTs = over.length && over.every(Boolean) ? Math.max(...over) : null;
@@ -1356,9 +1363,9 @@ function modelRoutingLine(account, thresholdFor, blocked, now, paint) {
     return `${label} ${mark}${when}`;
   };
 
-  const cells = [cell('Opus', 'unified7d', q.unified7dReset)];
-  if (metered('Sonnet')) cells.push(cell('Sonnet', 'unified7dSonnet', q.unified7dSonnetReset));
-  if (metered('Fable')) cells.push(cell('Fable', 'unified7dFable', q.unified7dFableReset));
+  const cells = [cell('Opus', 'unified7d')];
+  if (metered('Sonnet')) cells.push(cell('Sonnet', 'unified7dSonnet'));
+  if (metered('Fable')) cells.push(cell('Fable', 'unified7dFable'));
   return `${paint.dim('Models'.padEnd(8))} ${cells.join('   ')}`;
 }
 

@@ -334,8 +334,10 @@ export class Warmer {
     // sent the warm-up into it; on one running behind, it skipped an account
     // rotation had already taken back.
     if (am.isEntitlementDenied(account.index)) return 'entitlement cooldown';
-    const reset = account.quota?.unified5hReset;
-    if (reset && now < reset) return '5h window already running'; // a future reset ⇒ session already running
+    // A future reset, or for a reading with none its window end: the session
+    // window is already running.
+    const reset = am.windowEnd(account, 'unified5h')?.at;
+    if (reset && now < reset) return '5h window already running';
     return null;
   }
 
@@ -347,9 +349,12 @@ export class Warmer {
     const generation = this._scheduleGeneration;
     const targets = [];
     const deferred = [];
-    for (const account of this.am.accounts) {
+    const am = /** @type {import('./account-manager.js').AccountManager} */ (this.am);
+    for (const account of am.accounts) {
       if (!this._isWarmCandidate(account)) continue;
-      const resetAt = Number(account.quota?.unified5hReset);
+      // The window end _warmSkipReason reads, so an account it skips as
+      // running near that end is deferred past it rather than dropped.
+      const resetAt = Number(am.windowEnd(account, 'unified5h')?.at);
       const resetRemaining = resetAt - now;
       if (this.schedule?.mode === 'rolling'
         && Number.isFinite(resetAt)

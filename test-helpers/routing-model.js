@@ -654,13 +654,31 @@ export function routesFor(row, h) {
  * @typedef {{ id: string, priority: number, org: string|null, maxUsage: any, endsAt: number|null,
  *   barred: Set<string>, disabled: boolean, cordoned: boolean,
  *   billedUntil: number|null, deniedUntil: number|null, denials: number, refused: boolean,
- *   u5h: number|null, r5h: number|null, u7d: number|null, r7d: number|null, f: number|null, fr: number|null }} Fed
+ *   u5h: number|null, r5h: number|null, u7d: number|null, r7d: number|null, s7d: number|null, f: number|null, fr: number|null }} Fed
  */
 
 /** @param {Fed} a @param {string} model */
 export function governing(a, model) {
   if (model === FABLE && a.f != null) return { window: 'unified7dFable', used: a.f, reset: a.fr };
   return { window: 'unified7d', used: a.u7d, reset: a.r7d };
+}
+
+/** The shared weekly deadline is its reset, or for a reading with none, one
+ * week after it was seen while that is still ahead. Past that, the reading
+ * dates no window running now.
+ * @param {Fed} a @param {number} now */
+export function weeklyEnd(a, now) {
+  if (a.r7d) return a.r7d;
+  const end = a.u7d != null && a.u7d > 0 && a.s7d != null ? a.s7d + WEEK : null;
+  return end != null && end > now ? end : null;
+}
+
+/** When the governing window ends, for the band, the ratio and the tiebreak
+ * alike (_governingEnd).
+ * @param {Fed} a @param {string} model @param {number} now */
+export function governingEnd(a, model, now) {
+  const g = governing(a, model);
+  return g.reset || (g.window === 'unified7d' ? weeklyEnd(a, now) : null) || null;
 }
 
 /** The deadline pressure and the soonest-reset rules price on (_deadline).
@@ -799,7 +817,7 @@ export function pressure(a, model, now) {
   const g = governing(a, model);
   if (g.used == null) return { kind: 'absent', bound: null };
   const room = Math.max(0, clamp01(limitOf(a, model)) - clamp01(g.used));
-  const d = deadline(a, g.reset ?? null, now);
+  const d = deadline(a, governingEnd(a, model, now), now);
   if (!d) return { kind: 'absent', bound: room / (WEEK / SEC) };
   const seconds = (d - now) / SEC;
   return { kind: 'known', value: seconds <= 0 ? 0 : room / seconds };
@@ -1116,7 +1134,7 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
     id: a.id, priority: a.priority, org: a.org, maxUsage: a.maxUsage, endsAt: a.endsAt,
     barred: new Set(), disabled: false, cordoned: false,
     billedUntil: null, deniedUntil: null, denials: 0, refused: false,
-    u5h: null, r5h: null, u7d: null, r7d: null, f: null, fr: null,
+    u5h: null, r5h: null, u7d: null, r7d: null, s7d: null, f: null, fr: null,
   }]));
   // Windows past their reset that the manager has not cleared: a request's
   // walk clears every account, and a fresh reading replaces its own windows.
@@ -1157,7 +1175,7 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
     f.u5h = x.u5h; f.r5h = x.r5h;
     if (what.weekly) {
       usage.sevenDay = { utilization: x.u7d, ...(x.clockless7d ? {} : { resetAt: x.r7d }) };
-      f.u7d = x.u7d; if (!x.clockless7d) { f.r7d = x.r7d; lapsed.get(x.id)?.delete('unified7d'); }
+      f.u7d = x.u7d; f.s7d = Date.now(); if (!x.clockless7d) { f.r7d = x.r7d; lapsed.get(x.id)?.delete('unified7d'); }
     }
     if (what.fable && x.F != null) {
       usage.sevenDayFable = { utilization: x.F, ...(x.clocklessF ? {} : { resetAt: x.FR }) };
@@ -1177,7 +1195,7 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
       'anthropic-ratelimit-unified-5h-reset': String(Math.floor(x.r5h / SEC)),
       'anthropic-ratelimit-unified-7d-utilization': String(x.u7d),
     };
-    f.u5h = x.u5h; f.r5h = Math.floor(x.r5h / SEC) * SEC; f.u7d = x.u7d;
+    f.u5h = x.u5h; f.r5h = Math.floor(x.r5h / SEC) * SEC; f.u7d = x.u7d; f.s7d = Date.now();
     if (!x.clockless7d) { out['anthropic-ratelimit-unified-7d-reset'] = String(Math.floor(x.r7d / SEC)); f.r7d = Math.floor(x.r7d / SEC) * SEC; }
     if (model === FABLE && x.F != null) {
       out['anthropic-ratelimit-unified-7d_oi-utilization'] = String(x.F);
@@ -1477,7 +1495,7 @@ export function play({ AccountManager, validateAdaptiveConfig, t, history: h, ro
       const f = /** @type {Fed} */ (fed.get(x.id));
       if (f.billedUntil != null && now >= f.billedUntil) { f.billedUntil = null; released.set(f.id, 'billing'); }
       if (f.deniedUntil != null && now >= f.deniedUntil) { f.deniedUntil = null; released.set(f.id, 'entitlement'); }
-      if (f.r7d != null && now >= f.r7d) { lapsed.get(f.id)?.set('unified7d', f.r7d); f.u7d = null; f.r7d = null; }
+      if (f.r7d != null && now >= f.r7d) { lapsed.get(f.id)?.set('unified7d', f.r7d); f.u7d = null; f.r7d = null; f.s7d = null; }
       if (f.fr != null && now >= f.fr) { lapsed.get(f.id)?.set('unified7dFable', f.fr); f.f = null; f.fr = null; }
       // A reading the manager holds is refreshed when its window rolls; one it
       // has never been told stays unknown until a response reveals it.

@@ -1,12 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { AccountManager } from '../src/account-manager.js';
+import { fetchCodexUsage, normalizeCodexUsagePayload } from '../src/codex-usage.js';
 import { createDefaultConfig } from '../src/config.js';
 import { accountBadges } from '../src/dashboard.js';
+import { Prober } from '../src/prober.js';
 import { createProxyServer } from '../src/server.js';
 import { renderStatus, resetCreditLine, RESET_CREDIT_MAX_AGE_MS } from '../src/status-renderer.js';
 import { syncAccountsFromDisk } from '../src/sync-accounts.js';
+import { upstreamFetch, upstreamPoolStatus } from '../src/upstream-fetch.js';
 import { TUI, resetCreditTag } from '../src/tui.js';
 import {
   CODEX_RESET_CREDITS_CONSUME_URL,
@@ -316,6 +320,71 @@ function harness({ accounts = [codex('a')], credits = [credit()], code = 'reset'
   const offer = () => redeemer.maybeRedeemForPool([am.accounts[0]]);
   return { am, redeemer, calls, offer };
 }
+
+// A redemption starts new windows, so the reset learned before it ends none of
+// them. A fresh reading stated with no reset is held to its own end.
+test('a redemption re-read with no reset drops the reset learned before it', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 10, 2, 12) });
+  const start = Date.now();
+  const { am, offer } = harness({ usage: { sevenDay: { utilization: 0.01, resetAt: null, windowMs: 10080 * 60_000 } } });
+  const a = am.accounts[0];
+  const result = await offer();
+  t.mock.timers.setTime(start + DAY);
+  am.applyCodexUsageData(0, { sevenDay: { utilization: 0.99, resetAt: null, windowMs: 10080 * 60_000 } });
+  t.mock.timers.setTime(start + 3 * DAY + 60_000);
+  assert.deepEqual(
+    { redeemed: result.redeemed, reason: am.unavailableReason(a), reading: a.quota.unified7d },
+    { redeemed: true, reason: 'quota', reading: 0.99 },
+  );
+});
+
+// The reset learned before a redemption ended no window the redemption left
+// running, so with no fresh reading it does not release the account either: a
+// resetless reading that follows is held one window from when it was seen.
+test('a redemption whose re-read fails does not leave the reset learned before it to release the account', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 10, 2, 12) });
+  const start = Date.now();
+  const week = { windowMs: 10080 * 60_000 };
+  const { am, offer } = harness({
+    usage: { error: 'HTTP 503' },
+    quota: account => Object.assign(account.quota, { unified7d: 1, unified7dReset: start + 3 * DAY, unified7dSeenAt: start, unified7dWindowMs: week.windowMs }),
+  });
+  const a = am.accounts[0];
+  t.mock.timers.setTime(start + 60_000);
+  const result = await offer();
+  t.mock.timers.setTime(start + DAY);
+  am.applyCodexUsageData(0, { sevenDay: { utilization: 0.99, resetAt: null, ...week } });
+  const at = (/** @type {number} */ ms) => { t.mock.timers.setTime(ms); return am.unavailableReason(a); };
+  assert.deepEqual(
+    { redeemed: result.redeemed, pastOldReset: at(start + 3 * DAY + 60_000), atEnd: at(start + 8 * DAY) },
+    { redeemed: true, pastOldReset: 'quota', atEnd: null },
+  );
+});
+
+// With no fresh reading after a redemption, the readings from before it are
+// still held to the resets stated with them. A failed re-read never holds the
+// account longer than those resets did.
+test('a redemption whose re-read fails leaves the held readings ending at their own resets', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 10, 2, 12) });
+  const start = Date.now();
+  const { am, offer } = harness({
+    usage: { error: 'HTTP 503' },
+    quota: account => Object.assign(account.quota, {
+      unified5h: 0.99, unified5hReset: start + 2 * 3600_000, unified5hSeenAt: start, unified5hWindowMs: 300 * 60_000,
+      unified7d: 1, unified7dReset: start + DAY, unified7dSeenAt: start, unified7dWindowMs: 10080 * 60_000,
+    }),
+  });
+  const a = am.accounts[0];
+  t.mock.timers.setTime(start + 60_000);
+  const result = await offer();
+  const ends = { fiveHour: am.windowEnd(a, 'unified5h'), weekly: am.windowEnd(a, 'unified7d') };
+  t.mock.timers.setTime(start + DAY + 60_000);
+  assert.deepEqual({ redeemed: result.redeemed, ends, reason: am.unavailableReason(a) }, {
+    redeemed: true,
+    ends: { fiveHour: { at: start + 2 * 3600_000, inferred: false }, weekly: { at: start + DAY, inferred: false } },
+    reason: null,
+  });
+});
 
 test('a successful redemption clears the hold and re-reads the quota', async () => {
   const { am, calls, offer } = harness();
@@ -790,6 +859,169 @@ async function forwardOneRefusedRequest({ onRedeem, accounts = [codex('a')], pat
     proxy.close();
     upstream.close();
   }
+}
+
+// ── an answer in flight across a redemption ─────────────────────────────────
+
+const START = Date.UTC(2026, 10, 2, 12);
+/** What upstream states: a weekly use and its reset, as a usage read and as headers. */
+const stated = (/** @type {number} */ percent, /** @type {number} */ resetAt) => ({
+  usage: normalizeCodexUsagePayload({ rate_limit: { primary_window: { used_percent: percent, limit_window_seconds: 10080 * 60, reset_at: resetAt / 1000 } } }),
+  headers: { 'x-codex-primary-used-percent': String(percent), 'x-codex-primary-window-minutes': '10080', 'x-codex-primary-reset-at': String(resetAt / 1000) },
+});
+
+/** The two ways a Codex reading arrives. Each `send` resolves once the answer
+ * is stored, and calls `sent` when upstream holds the request. */
+const LATE_PATHS = {
+  'usage probe': async () => ({
+    account: {},
+    send: async (/** @type {any} */ am, /** @type {any} */ { sent, answer }) => {
+      const prober = new Prober(am, { intervalMs: 0, codexProbeFn: async () => { sent(); return (await answer).usage; }, log: () => {} });
+      await prober.probeAll();
+    },
+    close: () => {},
+  }),
+  'response headers': async () => {
+    /** @type {any} */
+    let current;
+    const upstream = http.createServer(async (_req, res) => {
+      current.sent();
+      res.writeHead(200, { 'content-type': 'application/json', ...(await current.answer).headers });
+      res.end('{"ok":true}');
+    });
+    await new Promise(r => upstream.listen(0, '127.0.0.1', () => r(null)));
+    const url = `http://127.0.0.1:${/** @type {any} */ (upstream.address()).port}`;
+    /** @type {any} */
+    let proxy;
+    return {
+      account: { upstream: url },
+      send: async (/** @type {any} */ am, /** @type {any} */ exchange) => {
+        current = exchange;
+        if (!proxy) {
+          proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: url }, {});
+          await new Promise(r => proxy.listen(0, '127.0.0.1', () => r(null)));
+        }
+        const res = await fetch(`http://127.0.0.1:${proxy.address().port}/backend-api/codex/responses`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5.6-sol', input: [] }),
+        });
+        await res.text();
+      },
+      close: () => { for (const s of [proxy, upstream]) { s?.close(); s?.closeAllConnections(); } },
+    };
+  },
+};
+
+for (const [path, open] of Object.entries(LATE_PATHS)) {
+  for (const reread of ['works', 'fails']) {
+    for (const storedReset of [START + 3 * DAY, null]) {
+      test(`${path} sent before a redemption stores nothing (re-read ${reread}, ${storedReset ? 'a' : 'no'} reset stored)`, async t => {
+        t.mock.timers.enable({ apis: ['Date'], now: START });
+        const link = await open();
+        try {
+          const { am, redeemer } = poolHarness({
+            accounts: [codex('a', { ...link.account, expiresAt: START + 30 * DAY })],
+            usageFn: async () => (reread === 'works' ? stated(1, START + 7 * DAY).usage : { error: 'HTTP 503' }),
+          });
+          const [a] = am.accounts;
+          const reading = () => ({ used: a.quota.unified7d, reset: a.quota.unified7dReset, seenAt: a.quota.unified7dSeenAt });
+          Object.assign(a.quota, { unified7d: 0.5, unified7dReset: storedReset, unified7dSeenAt: START });
+
+          /** @type {(value: any) => void} */
+          let answer = () => {};
+          /** @type {(value?: any) => void} */
+          let sent = () => {};
+          const held = new Promise(r => { answer = r; });
+          const inFlight = new Promise(r => { sent = r; });
+          const late = link.send(am, { sent, answer: held });
+          await inFlight;
+          a.quota.unified7d = 1;
+          t.mock.timers.setTime(START + 60_000);
+          assert.equal((await redeemer.maybeRedeemForPool(am.accounts)).redeemed, true);
+          const redeemed = reading();
+          assert.deepEqual(redeemed, reread === 'works'
+            ? { used: 0.01, reset: START + 7 * DAY, seenAt: START + 60_000 }
+            : { used: 1, reset: storedReset, seenAt: START });
+          t.mock.timers.setTime(START + 120_000);
+          answer(stated(99, START + 3 * DAY));
+          await late;
+          assert.deepEqual(reading(), redeemed);
+
+          // One sent since is stored. The spent reading a failed re-read left
+          // is dropped first, so the proxy has an account to send it from.
+          a.quota.unified7d = 0.5;
+          await link.send(am, { sent: () => {}, answer: Promise.resolve(stated(2, START + 7 * DAY)) });
+          assert.deepEqual(reading(), { used: 0.02, reset: START + 7 * DAY, seenAt: START + 120_000 });
+        } finally {
+          link.close();
+        }
+      });
+    }
+  }
+}
+
+test('a probe answer to the retry of a 401 is stored when the reset was redeemed before that retry', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const { am, redeemer } = poolHarness({
+    accounts: [codex('a', { expiresAt: START + 30 * DAY })],
+    usageFn: async () => ({ error: 'HTTP 503' }),
+  });
+  const [a] = am.accounts;
+  Object.assign(a.quota, { unified7d: 1, unified7dReset: START + 3 * DAY, unified7dSeenAt: START });
+  const redeemed = [];
+  am.ensureTokenFresh = async (_index, force) => { if (force) redeemed.push((await redeemer.maybeRedeemForPool(am.accounts)).redeemed); };
+  const answers = [{ error: 'HTTP 401', status: 401 }, stated(2, START + 7 * DAY).usage];
+  await new Prober(am, { intervalMs: 0, codexProbeFn: async () => answers.shift(), log: () => {} }).probeAll();
+  assert.deepEqual({ redeemed, used: a.quota.unified7d, reset: a.quota.unified7dReset }, { redeemed: [true], used: 0.02, reset: START + 7 * DAY });
+});
+
+// Every socket to the upstream is taken, so the read or request waits, and the
+// reset is redeemed before it is sent. The probe goes out by the account's own
+// egress proxy, the route on which it queues with the forwarded requests.
+for (const path of ['usage probe', 'response headers']) {
+  test(`${path} that waited for a socket across a redemption is stored`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: START });
+    /** @type {any[]} */
+    const taken = [];
+    const fresh = stated(2, START + 7 * DAY);
+    const upstream = http.createServer((req, res) => {
+      if (req.url === '/hold') { res.write('x'); taken.push(res); return; }
+      res.writeHead(200, { 'content-type': 'application/json', ...(req.url === '/usage' ? {} : fresh.headers) });
+      res.end(req.url === '/usage' ? JSON.stringify({ rate_limit: { primary_window: { used_percent: 2, limit_window_seconds: 10080 * 60, reset_at: (START + 7 * DAY) / 1000 } } }) : '{"ok":true}');
+    });
+    const egress = http.createServer().on('connect', (req, client) => {
+      const [host, port] = String(req.url).split(':');
+      const out = net.connect(Number(port), host, () => { client.write('HTTP/1.1 200 OK\r\n\r\n'); client.pipe(out).pipe(client); });
+      for (const s of [client, out]) s.on('error', () => { client.destroy(); out.destroy(); });
+    });
+    const listening = async (/** @type {any} */ server) => { await new Promise(r => server.listen(0, '127.0.0.1', () => r(null))); return `http://127.0.0.1:${server.address().port}`; };
+    const url = await listening(upstream);
+    /** @type {any} */
+    let proxy;
+    try {
+      const { am, redeemer } = poolHarness({
+        accounts: [codex('a', { expiresAt: START + 30 * DAY, ...(path === 'usage probe' ? { routing: await listening(egress) } : { upstream: url }) })],
+        usageFn: async () => ({ error: 'HTTP 503' }),
+      });
+      const [a] = am.accounts;
+      Object.assign(a.quota, { unified7d: 0.5, unified7dReset: START + 3 * DAY, unified7dSeenAt: START });
+      proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: url }, {});
+      const through = await listening(proxy);
+      const holds = await Promise.all(Array.from({ length: upstreamPoolStatus().perOriginLimit }, () => upstreamFetch(`${url}/hold`)));
+
+      const waiting = path === 'usage probe'
+        ? new Prober(am, { intervalMs: 0, codexProbeFn: (/** @type {any} */ account, /** @type {any} */ opts) => fetchCodexUsage(account, { ...opts, url: `${url}/usage` }), log: () => {} }).probeAll()
+        : fetch(`${through}/backend-api/codex/responses`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5.6-sol', input: [] }) }).then(res => res.text());
+      for (let turn = 0; turn < 10_000 && !upstreamPoolStatus().queued; turn++) await new Promise(r => setImmediate(r));
+      assert.equal(upstreamPoolStatus().queued, 1);
+      a.quota.unified7d = 1;
+      assert.equal((await redeemer.maybeRedeemForPool(am.accounts)).redeemed, true);
+      for (const res of taken) res.end();
+      await Promise.all([waiting, ...holds.map(res => res.text())]);
+      assert.deepEqual({ used: a.quota.unified7d, reset: a.quota.unified7dReset }, { used: 0.02, reset: START + 7 * DAY });
+    } finally {
+      for (const s of [proxy, egress, upstream]) { s?.close(); s?.closeAllConnections(); }
+    }
+  });
 }
 
 test('a pool-dry refusal asks whether to redeem, and serves the request when one was', async () => {
