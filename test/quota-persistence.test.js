@@ -299,6 +299,57 @@ test('an older row whose spent reading came in after its reset passed restores a
   assert.equal(am.unavailableReason(am.accounts[0]), 'quota');
 });
 
+test('restating an older row\'s passed reset does not free its reading early', () => {
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const am = new AccountManager([oauth('a', { accountUuid: 'p1' })], 0.98);
+  am.restoreQuotaState([
+    { accountUuid: 'p1', quota: { unified5h: 0.99, unified5hReset: now - 60_900, unified5hSeenAt: now - 60_500 } },
+  ]);
+  for (const reset of [now + 4 * 3600_000, now - 60_000]) {
+    am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-reset': String(reset / 1000) });
+  }
+  am.refreshExpiredQuotas();
+  assert.equal(am.accounts[0].quota.unified5h, 0.99);
+});
+
+test('an older row\'s refusal ends with the reset that passed before a later reading', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a', { accountUuid: 'p1' })], 0.98);
+  am.restoreQuotaState([
+    { accountUuid: 'p1', quota: {
+      unified5h: 0.1, unified5hReset: now - 60_000, unified5hSeenAt: now - 30_000,
+      unifiedStatus: 'rejected', unifiedStatusSeenAt: now - 90_000,
+    } },
+  ]);
+  assert.equal(am.accounts[0].quota.unified5h, 0.1);
+  assert.equal(am.unavailableReason(am.accounts[0]), null);
+});
+
+test('an older row\'s refusal outlasts the passed reset of a window the plan does not meter', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a', { accountUuid: 'p1' })], 0.98);
+  am.restoreQuotaState([
+    { accountUuid: 'p1', quota: {
+      unified5h: 0.2, unified5hReset: now + 3600_000, unified5hSeenAt: now - 60_000,
+      unified7d: 0.1, unified7dReset: now - 120_000, unified7dSeenAt: now - 60_000, weeklyWindowStated: false,
+      unifiedStatus: 'rejected', unifiedStatusSeenAt: now - 180_000,
+    } },
+  ]);
+  assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected');
+});
+
+test('an older row\'s refusal does not end at restore with a reset still ahead of the clock', () => {
+  const now = Date.now();
+  const am = new AccountManager([oauth('a', { accountUuid: 'p1' })], 0.98);
+  am.restoreQuotaState([
+    { accountUuid: 'p1', quota: {
+      unified5h: 0.1, unified5hReset: now + 60_000, unified5hSeenAt: now + 90_000,
+      unifiedStatus: 'rejected', unifiedStatusSeenAt: now - 30_000, unifiedStatusWindows: ['5h'],
+    } },
+  ]);
+  assert.equal(am.accounts[0].quota.unifiedStatus, 'rejected');
+});
+
 test('a limit of 0 in a state file is not restored, nor its remaining; a positive pair is', () => {
   // Written by a version that stored any limit upstream sent: restored as-is, it
   // handed 1 - 0/0 = NaN back to every standard-quota reader.

@@ -106,17 +106,11 @@ export class QuotaWindows {
 
   /**
    * A reset with no record, as an older version stores it, was stated with the
-   * reading beside it, unless it had already passed when that reading was
-   * seen: that reading is the next window's, and the passed reset cannot end
-   * it (#855). An older version saved such a pair when no sweep ran between.
+   * reading beside it.
    * @param {string} key @returns {WindowRecord}
    */
   #record(key) {
-    const saved = this.q.resetMarks?.[key];
-    if (saved) return saved;
-    const own = this.#last(key);
-    const seen = this.#seen(key);
-    return { own, ownAt: own != null && seen != null && own <= seen ? null : seen, high: null, passedLast: false };
+    return this.q.resetMarks?.[key] ?? { own: this.#last(key), ownAt: this.#seen(key), high: null, passedLast: false };
   }
 
   /** @param {string} key @param {number|null} last @param {WindowRecord|null} record */
@@ -566,6 +560,11 @@ export class QuotaWindows {
         this.#write(key, kept, kept == null ? null : { own: kept, ownAt: this.#seen(key), high: null, passedLast: true });
       } else if (last != null && damaged.damaged) {
         this.#write(key, last, { ...this.#record(key), ...damaged });
+      } else if (q[key] != null && last != null && last >= EARLIEST_STAMP_MS && last <= (this.#seen(key) ?? 0)) {
+        // The reset had passed when the reading came in, so it is an earlier
+        // window's (#855). A refusal seen before it ended with it.
+        if (last <= now && this.refusalEnd(key)?.at === last) this.#endRefusalOf(key);
+        this.#write(key, null, null);
       }
     }
     // One that lost its time would otherwise be dated when first asked about.

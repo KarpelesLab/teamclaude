@@ -8704,12 +8704,13 @@ export class AccountManager {
       const match = saved.find(s => typeof s?.id === 'string' && s.id === account.id && !distinctAccounts(s, account))
         ?? saved.find(s => !(typeof s?.id === 'string' && s.id) && sameIdentity(s, account));
       if (!match || !match.quota) continue;
-      this._windows(account).restore(match.quota, restoredQuotaValue, Date.now());
       for (const f of PERSISTED_QUOTA_FIELDS) {
         if (WINDOW_FIELDS.includes(f)) continue;
         const value = restoredQuotaValue(f, match.quota[f]);
         if (value != null) account.quota[f] = value;
       }
+      // After the stated-window flags, which decide the windows a refusal is about.
+      this._windows(account).restore(match.quota, restoredQuotaValue, Date.now());
       // A state file written before updateQuota refused a limit that is not a
       // positive number can still hold one, and restoring it would hand the
       // NaN back to every reader. Such a pair was one refused reading, so it
