@@ -76,6 +76,7 @@ import { parseRoutingUrl, routingToUrl, describeRouting, checkRouting } from './
 import { proxyFetch } from './upstream-fetch.js';
 import { upstreamFor, applyAuthHeaders, providerForHost } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
+import { applyConnectAttemptTimeout } from './connect-attempts.js';
 import { envVar } from './brand.js';
 import { CALLBACK_PHISHING_WARNING, loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
 import { CredentialSync, refreshOutsideProxy } from './credential-sync.js';
@@ -409,6 +410,8 @@ async function serverCommand() {
   // endpoint cannot say so. The monitor leaves the evidence (one bounded warning
   // per stall in the service log, lag figures under `server.eventLoop`).
   const eventLoopMonitor = startEventLoopMonitor();
+  // Before anything dials: a stall must not fail a connect that succeeded.
+  applyConnectAttemptTimeout();
 
   // With a TUI coming, hold what startup prints until the TUI owns the console,
   // then replay it into the activity pane (and its log file) — see early-log.js.
