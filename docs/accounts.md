@@ -425,18 +425,7 @@ CODEX_HOME=~/.codex-second codex login
   "importFrom": "~/.codex-second/auth.json" }
 ```
 
-Then launch Codex through the proxy:
-
-```bash
-teamclaude run --codex              # arguments after -- go to codex
-```
-
-That sets up either route below for the one launch (see
-[Run the Codex CLI through the proxy](usage.md#run-the-codex-cli-through-the-proxy)).
-To have a plain `codex` reach TeamClaude instead of OpenAI, say so in
-`~/.codex/config.toml`. `teamclaude codex-config --install` writes this entry
-for you, and `--uninstall` removes it (see
-[Routing plain `codex` automatically](usage.md#routing-plain-codex-automatically)):
+Then tell Codex to reach TeamClaude instead of OpenAI, in `~/.codex/config.toml`:
 
 ```toml
 model_provider = "teamclaude"
@@ -453,21 +442,9 @@ MITM mode intercepts `chatgpt.com` as well as `api.anthropic.com`, so a Codex CL
 launched behind the proxy is pooled with no `~/.codex/config.toml` change at all:
 
 ```bash
-teamclaude run --codex
-```
-
-By hand, that is the proxy variables plus the CA under the name the Codex CLI
-reads it from (it does not read `NODE_EXTRA_CA_CERTS`):
-
-```bash
 eval "$(teamclaude env)"   # HTTPS_PROXY + NODE_EXTRA_CA_CERTS
-CODEX_CA_CERTIFICATE="$NODE_EXTRA_CA_CERTS" codex --no-daemon
+codex
 ```
-
-`--no-daemon` matters on a Codex that has it (0.177 does): without it an
-interactive `codex` hands its turns to a shared background server, which was
-started earlier with an environment of its own, and the session runs on the
-CLI's own login with nothing pooled.
 
 Two boundaries worth knowing:
 
@@ -552,12 +529,6 @@ Two details are worth knowing if you read the raw headers:
   a 5-hour window there. Windows are classified by their stated
   `window-minutes`, never by position.
 
-A Codex account at 100% of a window is out of rotation, even when it holds
-**ChatGPT credits** that upstream would bill past the limit. To let the proxy
-draw on them once every Codex account is spent, set `allowExtraUsage: true` on
-the account: see [ChatGPT credits on a Codex account](quota.md#chatgpt-credits-on-a-codex-account).
-It spends the balance, and nothing caps it.
-
 ### Free rate-limit reset credits
 
 OpenAI occasionally grants a ChatGPT account a free **rate-limit reset credit**:
@@ -580,8 +551,8 @@ spent is a separate question — the payload's `applicable_available_count` is
 upstream's own view of how many would reset a window right now, and is named on
 the `status` line when it is zero.
 
-To read fresh credit details and spend a chosen credit by hand, press **m** in
-the local TUI, choose the account and open **Resets**. The panel shows each credit's label,
+To read fresh credit details and spend a chosen credit by hand, select the
+account in the local TUI and press **r**. The panel shows each credit's label,
 expiry and availability before confirmation. A manual spend does not need the
 auto-redeem switch. A weekly window that is not exhausted and a recent fleet
 hold are warnings, not blocks. Disabled or non-OAuth accounts, unavailable or
@@ -767,9 +738,9 @@ it once.
 
 ### Reading and spending a reset by hand
 
-Press **m** from the local TUI's main screen, choose an OAuth Claude or Codex
-account, and press **Enter** on its **Resets** row to show its reset details.
-The row says how many the account was last seen to hold. The panel lists only grants you
+Press **r** from the local TUI's main screen, choose an OAuth Claude or Codex
+account, and press **Enter** to show its reset details. The picker starts
+on the first account with a banked reset. The panel lists only grants you
 still hold: weekly, Fable and session resets, or Codex reset credits. Spent
 grants are not shown. Each row shows the kind in bold, the number left, the
 limits it clears, its expiry and whether it is next. A held but blocked grant
@@ -958,46 +929,8 @@ It is not a documented API, so it is worth watching the activity log the first
 time it fires. A fleet that already turned `autoRedeemResets` on for Codex
 credits now spends Claude resets too; exempt an account with
 `autoRedeemReset: false` if that is not wanted. With the switch off — the default — a Claude reset is still
-yours to spend from the account's manage screen (**m**) in the local TUI, on the claude.ai usage page, or with
+yours to spend with **r** in the local TUI, on the claude.ai usage page, or with
 `/limit-reset`.
-
-### A reset about to expire
-
-The redeemer above runs only when no account can serve a request. A reset held
-by an account that is out while the others still serve is never reached that
-way, and is lost when it expires. Set
-[`autoRedeemExpiringMinutes`](configuration.md) beside `autoRedeemResets` to
-cover that case: once a minute the proxy looks for a Claude account whose
-soonest reset expires within that many minutes and that is at a limit, and
-spends the reset there.
-
-- It starts from the readings the proxy already holds: the expiry the last
-  usage read reported for the account's resets, and a quota reading at its
-  switch threshold or a stored upstream rejection. An account with nothing
-  about to expire, or with room left, costs no upstream call. With the
-  [quota probe](quota.md#quota-probe) off those readings are only as recent as
-  the account's last traffic.
-- An account that passes is read afresh, and judged on that reading. A reset
-  is spent only if it expires inside the window and clears every limit the
-  account is at: the ones upstream reports, and the ones behind a weekly
-  reading the proxy parks it on. Here a 5-hour wall counts too, since the
-  reset is lost otherwise. A later-dated reset is never spent by this pass,
-  even where it is the cheaper kind.
-- **It cannot save a reset on an account that is not limited.** Upstream
-  spends a reset only where a limit is reached (or, for a grant that allows
-  it, where the proxy holds the account at its weekly threshold), so a reset
-  on an account with room left when it expires is lost whatever the setting.
-- It does not wait out the one-hour hold a spent reset sets, since each of
-  these resets is lost on its own account; several accounts whose resets
-  expire together are all spent, a few per minute. Choose a window of an hour
-  or more so that a failed read or an upstream cooldown leaves time for
-  another try: an account that was read and passed over is read again after
-  ten minutes (sooner with a window under half an hour).
-- The same exemptions apply: `accounts[].autoRedeemReset: false`, a disabled
-  or cordoned account, one with no organization id, and a long-lived login.
-  Each account passed over after a read is named in the log
-  (`Account "x": expiring banked reset not redeemed: …`), and each spend says
-  `it expires in N min`.
 
 ### A last resort after the resets
 
@@ -1128,8 +1061,6 @@ claude --model 'deepseek-v4-pro[1m]'
 ```
 
 Model names with brackets (e.g. `deepseek-v4-pro[1m]`) must be quoted in the shell.
-
-To run a model on your own machine instead, see [Local AI](local-ai.md): TeamClaude launches oxinfer, and an account with `"localAI": true` routes to it.
 
 ### Message threads
 

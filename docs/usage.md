@@ -131,22 +131,14 @@ Two commands read the JSON Claude Code passes on stdin and answer from the runni
 - `teamclaude statusline`, for `statusLine`, prints one line: the session's account (`(pinned)` for a manual pin), each account's weekly usage, and the move the server advises, if any — `on a | a 90% · b 25% | move to b`, or `pinned account unavailable, move to b` when the session's requests are not forwarded to its pinned account ([`pinned-unavailable`](routing.md#session-move-advice)). Account names are printed on one line, control characters removed. Without the session's account it prints `session unknown | fleet 40% | a 90% · b 25%`; with no server, `teamclaude offline`. With `sessionAdvice` off it still shows the account and usage.
 - `teamclaude stop-hook`, for the `Stop` hook, prints a hook answer when the advice newly applies, and nothing otherwise or while `sessionAdvice` is off. An `out-of-band` move is announced once until the advice goes away; a change of destination alone is not announced again. A `pinned-unavailable` pin is announced once per pinned account, and again only after the pin has moved to another account that serves. Nothing is announced for `router-moves`, where the router moves the session itself. Suggested moves use the `teamclaude switch --session --to <account>` form, with the account as one shell word, single-quoted unless it is plain. The word is the name with control characters removed and runs of whitespace collapsed, so for a name that has either the printed command names the cleaned name, which matches no account unless one is called exactly that, and fails. The answer is `{"systemMessage": "…"}`; with `sessionAdvice.ask` on, an `out-of-band` move is `{"decision": "block", "reason": "…"}` instead, asking Claude to offer the user the move or `--stay`. A dead pin is never a `block`, since the turn Claude would continue goes to the same account.
 
-The session id is stdin's `session_id`; when the proxy does not know it, `$CLAUDE_CODE_SESSION_ID` is tried. Whether either equals the `x-claude-code-session-id` header the proxy keys sessions by is not established. Once it has something to remember for a session, the Stop hook keeps a file for it, `<session_id>.json` holding `{"outOfBand", "pinnedAnnounced"}`, in `teamclaude-advice/` under the OS temp directory, created mode `0700`; on POSIX systems a directory with other permissions or another owner is not used. Files are left for the OS's temp cleanup. A turn is answered under `<session_id>.lock`, created exclusively in the same directory: a second Stop hook running the same turn finds it held and prints nothing, and a lock older than 10 seconds is taken as left by a hook that died and is cleared. Both commands read with the proxy key, so they need the shared `proxy.apiKey` or a key-exempt loopback caller, not a client key.
+The session id is stdin's `session_id`; when the proxy does not know it, `$CLAUDE_CODE_SESSION_ID` is tried. Whether either equals the `x-claude-code-session-id` header the proxy keys sessions by is not established. Once it has something to remember for a session, the Stop hook keeps a file for it, `<session_id>.json` holding `{"outOfBand", "pinnedAnnounced"}`, in `teamclaude-advice/` under the OS temp directory, created mode `0700`; on POSIX systems a directory with other permissions or another owner is not used. Files are left for the OS's temp cleanup. Both commands read with the proxy key, so they need the shared `proxy.apiKey` or a key-exempt loopback caller, not a client key.
 
 ### Install the Claude Code surfaces
 
-`teamclaude run` (and so the `claude` alias) wires the skill and the Stop hook up for the session it launches, with nothing written to Claude Code's settings files; `teamclaude run --no-surfaces` launches `claude` without them. The status line is added only when asked for, since it shows every account's usage in each session: set [`runStatusLine`](configuration.md) to `true` in the config for every run, or pass `teamclaude run --statusline` for one:
-
-- `--plugin-dir <package>/claude-code` loads the plugin there: the skill, as `/teamclaude:switch`, and the Stop hook, which runs `src/index.js stop-hook` of the same install with `node`. Plugin hooks add to the user's own.
-- With `runStatusLine` or `--statusline`, `--settings '{"statusLine": …}'` sets the status line for that session only. When the user's settings already configure one, teamclaude's runs as `statusline --chain`: it runs that command with the same stdin and prints its output, then its own line. The other fields of that `statusLine` (`padding`, `refreshInterval`) are kept. Nothing is added when the configured status line is already teamclaude's, or when the arguments for `claude` include `--settings`.
-- On Windows, where `run` starts `claude` through `cmd.exe`, the plugin path is passed in double quotes, and the settings go in a file, `teamclaude-run/settings-<hash>.json` under the temp directory, named by its content so concurrent runs share it. The status line command names `node` and `src/index.js` with `/` separators. Nothing is added for a path that holds `%`, which `cmd.exe` would expand.
-
-The status line chained is the one in the user's own settings, `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`). When `.claude/settings.json` or `.claude/settings.local.json` in the project directory configures a `statusLine`, `run` adds none and that one shows as it would without teamclaude: those files come with the repository, Claude Code runs a command they name only once the workspace is trusted, and teamclaude never runs one itself. Managed settings outrank `--settings`, so a managed `statusLine` stays. A session started with `teamclaude run --codex` gets neither the plugin nor the status line, which are Claude Code's.
-
-The advice they show needs `sessionAdvice` on in the server (step 4 below). To wire them up for a `claude` launched without `teamclaude run`:
+The status line, the Stop hook and the `/switch` skill are assets of this repository and are not wired up by installing the package. They read the session advice, so the server must have `sessionAdvice` on.
 
 1. Make `teamclaude` run this code: `npm link` in the clone, or `node <clone>/src/index.js` wherever the examples below say `teamclaude`.
-2. Link the skill from the package or a clone:
+2. Link the skill. `claude-code/` is not in the npm package (`package.json` `files` lists only `src/`), so link it from a clone:
 
    ```bash
    mkdir -p ~/.claude/skills
@@ -154,7 +146,7 @@ The advice they show needs `sessionAdvice` on in the server (step 4 below). To w
    ```
 
    The skill is `/switch`, or `/switch <account>` to move the session without being asked.
-3. Add the status line and the Stop hook to `~/.claude/settings.json`, merging with what is already there. A session started with `teamclaude run` then runs the Stop hook twice, once from here and once from the plugin; the per-session lock below lets only one of them answer a turn:
+3. Add the status line and the Stop hook to `~/.claude/settings.json`, merging with what is already there:
 
    ```json
    {
@@ -187,28 +179,15 @@ Checked in a real Claude Code session: the status line shows the session's own a
 | Key | Action |
 | --- | --- |
 | `s` | Switch active account (`←`/`→` picks the default account or a specific [route](routing.md#model-routes)) |
-| `m` | Manage one account: choose it, then see its details and change it. See [Managing one account](#managing-one-account); local TUI only |
+| `d` | Enable/disable an account |
 | `l` | Sign an account in again (opens on the first account in `error`; not in attach mode). A panel shows the sign-in link, clickable and copied to the clipboard, and takes the pasted answer back, so it works over SSH — see [Signing in again from the TUI](accounts.md#signing-in-again-from-the-tui) |
+| `r` | Choose an OAuth Claude or Codex account, then read and spend a [banked reset](accounts.md#reading-and-spending-a-reset-by-hand). Starts on the first account holding one; local TUI only |
 | `p` | Refresh quota on all accounts (one-shot probe of the zero-spend usage endpoint) |
 | `R` | Reload accounts from config |
 | `g` | Settings (threshold, quota probe, quota-bar contents, routing, add/remove/reorder/sort accounts, upstream and account proxies, sx.org) |
 | `q` | Quit |
 
 In selection mode, use `j`/`k` or the arrow keys to navigate, `Enter` to confirm, `Esc` to cancel.
-
-#### Managing one account
-
-`m` opens the account picker; `Enter` on an account opens its manage screen. The screen lists what can be done to that account, then the account's block of `teamclaude status` (quota, plan, credits, resets held, usage). `↑`/`↓` or `j`/`k` move, `Enter` changes the selected row, `Esc`/`q` goes back to the main screen. A row is listed only where it applies:
-
-| Row | `Enter` |
-| --- | --- |
-| Enabled | Enables or disables the account, as `teamclaude enable` / `disable` do |
-| Extra usage | Sets or clears [`allowExtraUsage`](quota.md#extra-usage-fallback) on a Claude or Codex subscription. Turning it on asks first, since it spends real money |
-| Prefer it | Sets or clears `preferExtraUsage`; listed while extra usage is allowed, and asks before turning on |
-| Resets | Opens the Resets panel for an OAuth Claude or Codex account, to read and spend a [banked reset](accounts.md#reading-and-spending-a-reset-by-hand) |
-| Sign in | Signs the account in again, like `l` |
-
-Changes are written to the config file and applied at once. Closing the Resets or sign-in panel comes back to the manage screen.
 
 In the Resets panel, only held grants are listed; spent grants are hidden. Each row shows the kind in bold, the number left, the limits it clears and its expiry. A held but blocked grant is dimmed, with its reason on the same line. The selected grant alone shows its upstream label below the row, dimmed, and its warnings in yellow. Dates and times are local; expiry is a date more than a day away (with the year only if it differs from this year), or a countdown within a day. An empty list says `no banked resets`. `↑`/`↓` or `j`/`k` choose a held grant, `Enter` shows the spend confirmation and warnings, and `y`/`Y` spends it. Any other key cancels the confirmation. Blocked grants cannot be spent; warnings do not block a manual spend. Opening uses a cached reading up to five minutes old without a request, and the header shows its age (`as of 1m ago`). Claude's quota probe fills this cache from its existing usage request; Codex caches its detail rows. Within the panel, `r` reads again after two minutes, or shows `read 40s ago — wait 80s` without a request. A 429 starts the two-minute wait again; upstream `Retry-After` can extend it. Failed reads keep earlier grants visible with `stale`, their original age and the error, plus `retry in 90s` when upstream gives a retry delay. Without a cached reading, only the error is shown. Grant ids and detail rows stay in memory, never config or saved quota. `Esc`/`q` closes the panel. Spending cannot be undone or cancelled once it starts.
 
@@ -241,22 +220,6 @@ Arguments after `--` go to `claude`:
 ```bash
 teamclaude run -- --model opus
 ```
-
-### Run the Codex CLI through the proxy
-
-```bash
-teamclaude run --codex
-teamclaude run --codex -- exec "Reply with exactly ok"
-```
-
-`--codex` launches `codex` instead of `claude`, on the pool's [Codex accounts](accounts.md#codex-accounts-experimental). It needs at least one (`teamclaude login --codex`) and is refused without. The mode, `--auto-fallback`, `TC_ACCT` and `NO_PROXY` work as they do for Claude Code, and nothing is written to `~/.codex/config.toml`:
-
-- **MITM** (the default): the proxy variables, plus the CA as `CODEX_CA_CERTIFICATE`, which is the variable the Codex CLI reads a root from (it does not read `NODE_EXTRA_CA_CERTS`). The CLI keeps its own provider and login; the proxy swaps in a pooled account on `/backend-api/codex/*` (see [what MITM covers for Codex](accounts.md#through-the-mitm-proxy-no-codex-config-needed)).
-- **`--no-mitm`**: `-c` overrides that define the [`model_providers` entry](accounts.md#codex-accounts-experimental) with `base_url = http://127.0.0.1:<port>/backend-api/codex`, for this launch only.
-
-Either way the CLI is started with `--no-daemon` when it has that flag (0.177 does). An interactive Codex is otherwise a client of its shared background server, which sends the model requests itself, from the environment it was started in: nothing set up for the launch reaches a request, and the session runs on the CLI's own login. For the same reason a plain `codex` in a shell set up with `eval "$(teamclaude env)"` is pooled only with `--no-daemon`, or once that server has been restarted from such a shell (`codex app-server daemon restart`).
-
-Where the running proxy does not terminate `chatgpt.com` (`proxy.terminalOnly`, or a certificate that does not name that host until the proxy restarts), a MITM launch would run on the CLI's own login with nothing pooled. `run --codex` takes the `--no-mitm` route there instead and says so.
 
 **Claude Code still needs a login of its own.** In both modes the client checks its local login (`~/.claude/.credentials.json`, or the Keychain on macOS) before it sends anything, and the proxy only sees a request once that check passes. The pool's accounts do not stand in for it: they are what the proxy uses upstream, and the two expire independently. The exception is a pool account holding this same login, imported with `teamclaude import` or read through `importFrom`: the two then share it, and whichever renews first ends the other's copy (see [Import from Claude Code](accounts.md#import-from-claude-code)). So a `claude` that exits at once with `Failed to authenticate: OAuth session expired and could not be refreshed` is reporting its own login, not the pool — run `claude auth login` and launch again. `run` prints a hint to that effect when `claude` dies within seconds of launch and the local login is missing or past its expiry.
 
@@ -294,19 +257,6 @@ This is an interactive-shell alias — it affects `claude` typed at a prompt, no
 
 The Claude Code extension for VS Code starts `claude` itself in its chat panel, so neither the alias nor `run` reaches it there. It takes the proxy settings from its own setting instead: see [VS Code extension](vscode.md). In terminal mode (`claudeCode.useTerminal`) on macOS and Linux, and on Windows in a Git Bash or WSL terminal, it types `claude` into an integrated terminal, where the alias does apply.
 
-### Routing plain `codex` automatically
-
-`run --codex` routes one launch. To route every Codex on the machine, write the [`model_providers` entry](accounts.md#codex-accounts-experimental) into the Codex CLI's own config:
-
-```bash
-teamclaude codex-config              # print the entry
-teamclaude codex-config --install    # or write it to ~/.codex/config.toml (--uninstall to remove)
-```
-
-It goes to `$CODEX_HOME/config.toml` when `CODEX_HOME` is set. The entry is two marked blocks, `model_provider = "teamclaude"` above the first table and the `[model_providers.teamclaude]` table at the end; nothing else in the file is touched, `--install` again rewrites them (after a port change, say), and `--uninstall` removes exactly them. A file that already sets `model_provider`, or defines a `teamclaude` provider of its own, is left unchanged and the command says which line is in the way.
-
-Unlike the `claude` alias, this reaches Codex however it is started, its shared background server included, since that server reads the same file. It also means Codex has no other route while the entry is there: with the proxy down, every Codex session fails until it is back or the entry is removed. Sessions already open keep the config they started with; restart them, and the background server (`codex app-server daemon restart`), to move them.
-
 ## Command reference
 
 ```bash
@@ -316,13 +266,11 @@ teamclaude server            # Start the proxy (--headless for plain logs)
 teamclaude run               # Run Claude Code through the proxy
 teamclaude env               # Print export lines for routing claude yourself
 teamclaude alias             # Print/install a `claude` alias that routes via the proxy
-teamclaude codex-config      # Print/install the Codex config entry that routes codex via the proxy
 teamclaude accounts          # List accounts with subscription tier and token status
 teamclaude status            # Show live proxy status (requires running server)
 teamclaude attach            # Open the live dashboard against a running server
 teamclaude dashboard         # Open the web dashboard in the browser (needs server)
 teamclaude service install   # Run the proxy as a login service (uninstall/status/print)
-teamclaude encryption setup  # Encrypt the config's credentials under a stored key (status/on/off)
 teamclaude switch [name]     # Prefer an account; no name lists them (needs server)
 teamclaude statusline        # Claude Code status line: account, usage, move advice
 teamclaude stop-hook         # Claude Code Stop hook: notice when move advice applies
@@ -415,8 +363,6 @@ curl -X POST http://localhost:3456/teamclaude/undrain -H "x-api-key: $KEY"
 
 `GET /teamclaude/dashboard` serves a self-contained HTML page rendering the same data as `teamclaude status`: per-account quota bars (session and weekly, plus one bar per model-scoped weekly bucket upstream reports), rotation state, and active sessions — refreshed every few seconds.
 
-**Serving now**, at the top, says which account is serving which model: one row per model an account answered with in the last 15 minutes, its accounts newest first. A model standing in for another under [`modelFallback`](routing.md#model-fallback) says so (`Opus 5.5 for Fable 5.2 requests`), and the accounts doing it are marked, as is the model badge on their cards. Under the table, each `modelFallback` rule is spelled out with whether it is in use now. Only a reply that served the request counts: an account that refused a model is not listed under it.
-
 `teamclaude dashboard` opens this page in the system browser against a running server (it starts none; use `teamclaude server` or `teamclaude service install` for that). The page's **Reload config** and **Probe quotas** buttons mirror the corresponding TUI actions without spending message quota. The **Theme** button cycles system → light → dark; the choice is kept in the browser's localStorage, and "system" follows the browser's `prefers-color-scheme`.
 
 With `proxy.usageDimensions` configured, each dimension gets its own sortable table. With `proxy.sessionDetail` on, a per-conversation table shows each conversation's session, client, project, serving accounts, and what it actually spent per weekly bucket — cache reads and cache creation included — filterable by project or client. A client session that fans out to subagents is one row per agent: the rows carry the same **Session** and are told apart by **Conv**, a short digest of the conversation each one is (see [Session-aware routing](routing.md#session-aware-routing)). That table is off by default; see [Configuration](configuration.md#usage-dimensions).
@@ -441,7 +387,7 @@ The three routes behind it take the proxy key (or the loopback exemption), never
 - `POST /teamclaude/login/finish` with `{"id": "<id>", "code": "<pasted code>"}` answers `200` with `{"ok": true, "account": "<name>", "action": "added" | "updated"}`. `400` is a paste that cannot be used, and `409` a finish already running for that id or, for a sign-in started with `account`, a sign-in to another account or organization: all of them leave the sign-in waiting. That last `409` saved nothing, and since its code is spent it carries the new `url` and `expiresAt` the sign-in now waits on, under the same id. `404` means no sign-in is waiting under that id (it expired, was replaced or cancelled, or has finished), and `502` that the token exchange or the save failed after the code was taken; either way that sign-in is over, so start another. A sign-in that added or updated an account is logged, and so is one that failed after its code was taken, without the code or the tokens.
 - `POST /teamclaude/login/cancel` with `{"id": "<id>"}` ends the sign-in waiting under that id and answers `{"ok": true, "cancelled": true}`, or `"cancelled": false` when none was.
 
-A card whose badge counts a banked reset (`1 reset credit`, `1 Fable reset`) also has a **spend reset** button. The click sends `POST /teamclaude/resets/read` for that account: one fresh read, or the server's last reading when it read less than two minutes ago, in which case the page says so and how long until a fresh read is allowed. Under the card the page then shows what the TUI's resets panel (**m**, an account, **Resets**) shows: how old the reading is, whether the account is at a limit, any hold, and each grant with the resets it has left, the windows it clears and when it expires. A grant the server reports as blocked is listed with the reason and cannot be chosen. With one grant that can be spent the page goes straight to the confirmation; with several you choose one first. The confirmation names the account, the grant and the windows the spend clears (a Fable reset clears the Fable weekly and not the weekly limit the other models share), repeats the server's warnings about spending it now, and says that a spend cannot be undone. Only **Spend it** sends `POST /teamclaude/resets/redeem` with `{"account", "grantId"}`. The page never sends `"force": true`, so in the hour after a claim the server refuses another and the page shows its message. The result appears above the card: what was cleared and how many resets are left, or the server's reason. The button is not drawn for a `proxy.clientKeys` key. The routes are described under [Reading and spending a reset over the control API](accounts.md#reading-and-spending-a-reset-over-the-control-api).
+A card whose badge counts a banked reset (`1 reset credit`, `1 Fable reset`) also has a **spend reset** button. The click sends `POST /teamclaude/resets/read` for that account: one fresh read, or the server's last reading when it read less than two minutes ago, in which case the page says so and how long until a fresh read is allowed. Under the card the page then shows what the TUI's resets panel (**r**) shows: how old the reading is, whether the account is at a limit, any hold, and each grant with the resets it has left, the windows it clears and when it expires. A grant the server reports as blocked is listed with the reason and cannot be chosen. With one grant that can be spent the page goes straight to the confirmation; with several you choose one first. The confirmation names the account, the grant and the windows the spend clears (a Fable reset clears the Fable weekly and not the weekly limit the other models share), repeats the server's warnings about spending it now, and says that a spend cannot be undone. Only **Spend it** sends `POST /teamclaude/resets/redeem` with `{"account", "grantId"}`. The page never sends `"force": true`, so in the hour after a claim the server refuses another and the page shows its message. The result appears above the card: what was cleared and how many resets are left, or the server's reason. The button is not drawn for a `proxy.clientKeys` key. The routes are described under [Reading and spending a reset over the control API](accounts.md#reading-and-spending-a-reset-over-the-control-api).
 
 The page knows which controls to hide from `caller` in `/teamclaude/status`: `{ "kind": "operator" | "client", "client": <client-key name or null>, "refused": [<paths>] }`. `refused` lists the control endpoints this key would get a 403 from, read from the same table the server's check uses, so the page and the server cannot disagree; it is empty for the shared proxy key and for a key-less loopback caller.
 
@@ -489,7 +435,7 @@ Two routes are served:
 - `GET /v0/management/auth-files` lists the Claude and Codex subscription accounts as `{ "observed_at", "files": [{ id, auth_index, name, provider, email, status, disabled }] }`, in the fleet's own order. `auth_index` is the account's config entry id, and `status` is `error` for an account whose login was rejected. API-key and third-party backend accounts have no subscription usage and are not listed. CLIProxyAPI's query parameters work as they do there: `name` (an id or a name) and `auth_index` narrow the list, and `page` / `page_size` (default 50) page it, adding `total`, `page`, `page_size` and `has_more`; a paging value that is not a positive whole number is a 400.
 - `POST /v0/management/api-call` with `{ "auth_index", "method": "GET", "url" }` answers two URLs: `https://api.anthropic.com/api/oauth/usage` for a Claude account and `https://chatgpt.com/backend-api/wham/usage` for a Codex one. The reply is CLIProxyAPI's envelope, `{ "status_code": 200, "header": {…}, "body": "<json>" }`, with the body in the provider's own shape: `five_hour`, `seven_day` and `weekly_scoped` limits on a 0–100 scale with ISO-8601 reset times for Claude, `rate_limit.primary_window` / `secondary_window` with `used_percent` and epoch-second `reset_at` for Codex.
 
-Unlike CLIProxyAPI, `api-call` relays nothing. The answer is built from the quota the server already tracks; no request goes upstream, no credential is read, and the request's `header` and `data` (including any `$TOKEN$` placeholder) are ignored. Any other URL or method is refused with 403. Codex reset credits are not offered: their list and consume URLs, and `POST /v0/management/reset-quota`, answer 501, because spending a credit is irreversible. Press **m** on the local TUI main screen, choose the account and open **Resets** for a manual spend, or use the server's own [`autoRedeemResets`](quota.md) policy for automatic spending.
+Unlike CLIProxyAPI, `api-call` relays nothing. The answer is built from the quota the server already tracks; no request goes upstream, no credential is read, and the request's `header` and `data` (including any `$TOKEN$` placeholder) are ignored. Any other URL or method is refused with 403. Codex reset credits are not offered: their list and consume URLs, and `POST /v0/management/reset-quota`, answer 501, because spending a credit is irreversible. Press **r** on the local TUI main screen, then choose the account for a manual spend, or use the server's own [`autoRedeemResets`](quota.md) policy for automatic spending.
 
 The readings are as fresh as the server's: an account in use is read off every response, an idle one only by the [quota probe](quota.md#quota-probe), which is off by default. Turn the probe on for current numbers on idle accounts. Three cases are reported the way the provider would report them, so a dashboard can tell them apart:
 
@@ -509,42 +455,9 @@ The gates are the ones every other route passes, plus the MCP endpoint's rule fo
 
 Each request forwarded to an account becomes one row: when, which consumer, model and account, the input, cache-read, cache-write and output tokens, and the status. A request the pool could not serve is a row too, with status `429` and the account `(unknown)`. Calls that go straight to the client's own login (its identity and control-plane calls, token refreshes), plain forward-proxy traffic and WebSocket channels are not recorded, and neither are the telemetry batches the activity log hides (`eventLogging`). A `GET` that the [scope-denial retry](routing.md#token-scope-denials) passes on to the client's login is, under the account `(unknown)` with no tokens. A consumer is a `proxy.clientKeys` name, so give each of your machines and integrations its own key to tell them apart. Traffic without a named key is booked as `(shared)` (`proxy.apiKey`), `(local)` (a key-exempt caller on the proxy's own machine) or `(open)` (a proxy with no key at all). Accounts are booked by name. Nothing of a request's content is stored.
 
-`GET /teamclaude/usage?window=5h|24h|7d|30d` answers with `totals` and the same measures per consumer (`callers`), per consumer and model (`callerModels`), per model (`models`) and per account (`accounts`): `requests`, `tokens`, `input`, `cacheRead`, `cacheWrite`, `output`, `refusals` (requests answered `429`) and `capped` (requests refused by a [weekly key limit](#weekly-spending-limit-per-client-key)). `5h` is read from the raw rows; `24h`, `7d` and `30d` from an hourly rollup, snapped to whole hours, with `since` and `until` saying what the window covers. Any other window is a 400. The route sits behind the same gates as `/teamclaude/status`.
+`GET /teamclaude/usage?window=5h|7d|30d` answers with `totals` and the same measures per consumer (`callers`), per consumer and model (`callerModels`), per model (`models`) and per account (`accounts`): `requests`, `tokens`, `input`, `cacheRead`, `cacheWrite`, `output`, and `refusals` (requests answered `429`). `5h` is read from the raw rows; `7d` and `30d` from an hourly rollup, snapped to whole hours, with `since` and `until` saying what the window covers. Any other window is a 400. The route sits behind the same gates as `/teamclaude/status`.
 
 The file sits beside the config, named after it: `config.usage.db` for `config.json`, and like the config it is readable by its owner only. Raw rows are kept 90 days and the hourly rollup 400 days, pruned once a day. History never fails or delays a request. A row that cannot be written, a locked file included, is logged and skipped. A file that cannot be opened at start turns history off, says so in the log, and the route then answers `available: false`; a file found corrupt at start is moved aside and a new one started instead. History needs `node:sqlite`: Node 22.13 or later, or 22.5 to 22.12 started with `--experimental-sqlite`. On an older Node the route answers `available: false` the same way.
-
-### Session and request ids
-
-Two sessions that share one client key look alike in the rows above: same consumer, often the same model and account. To tell them apart, history can also store two ids on each raw row. This is a second opt-in, off by default:
-
-```json
-{ "proxy": { "usageHistory": true, "usageHistorySessions": true } }
-```
-
-- `session_id` is the session the request belonged to: the `x-claude-code-session-id` header Claude Code sends (or the Codex CLI's `session-id`), when it is 1 to 128 letters, digits, `.`, `_` and `-`. Otherwise it is empty.
-- `request_id` is the upstream's `request-id` response header for the response the client received, when that response came from the upstream and carried one in the same shape. After a failover or a retry it is the last attempt's. A request the proxy answered itself, such as a pool-exhausted `429` or a weekly-limit `403`, has none.
-
-Together they let a local reader group a session's requests with the account that served each one, including after the session changed accounts, and match a row to the transcript entry with the same request id. With the setting off, or on a row written before it was turned on, both columns are empty (`NULL`). Only the raw rows carry them: the hourly rollup and `GET /teamclaude/usage` are unchanged, and the ids are kept as long as the raw rows, 90 days.
-
-The ids are not sent anywhere. They stay in the same local database file, which only its owner can read, and nothing serves them over HTTP; read them from the file directly, for example with `sqlite3 config.usage.db "SELECT ts, session_id, request_id FROM usage"`. Account names are in the `dim` table, joined on `account_id`.
-
-The first start of this version adds the two columns to an existing file, whether or not the setting is on. An older release then finds the file at a version it does not know and turns history off rather than write to it.
-
-## Weekly spending limit per client key
-
-A `proxy.clientKeys` entry can carry `weeklyUsd`, a limit on what that key may spend in a week. It is meant for one of your own agents that runs unattended: a loop that goes wrong stops at the figure instead of using up the week of every account.
-
-```json
-{ "proxy": { "clientKeys": [{ "name": "nightly-agent", "key": "tc-…", "scope": "inference", "weeklyUsd": 200 }] } }
-```
-
-The spend is an estimate at API list prices, from the usage block of each reply the pool serves the key, priced with the same table as the [prepaid-credit estimate](quota.md#prepaid-api-credit) at the model the account was sent (after its `modelMap`). A reply the table cannot price, such as an unknown model, Priority Tier or a Codex reply, is charged the highest rate the table has in each category, which can be many times its real list price, so such a key stops early; the log says so once per model and reason. A reply with no usage block costs nothing.
-
-The week starts Monday 00:00 UTC. Each request to the pool is checked before an account is chosen: a key at or over its figure gets `403` with a `permission_error` naming the limit, the spend and the reset time. (Not `429`, which Claude Code retries.) Requests already running when the key crosses the figure finish, so the spend can end above it by what they cost. Requests that do not go to the pool, such as the client's own login calls, and requests without a named key are not limited.
-
-`/teamclaude/status` lists each key with a limit under `clientLimits`, with `weeklyUsd`, `spentUsd`, `remainingUsd` and `resetsAt`, or `invalid: true` for a figure that cannot be read (also reported in the log when the config is loaded). With [usage history](#usage-history) on, the usage route counts refused requests under `capped`.
-
-The spend is kept in memory. With usage history on, a restart reads the current week back from the recorded rows. Rows written before this feature carry no cost, so the week of the upgrade starts low. Without usage history a restart starts the week from zero.
 
 ## Auto-update
 

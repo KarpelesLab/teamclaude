@@ -9,8 +9,7 @@
     "teamrouter": "src/index.js"
   },
   "files": [
-    "src/",
-    "claude-code/"
+    "src/"
   ],
   "scripts": {
     "start": "node src/index.js",

@@ -299,9 +299,9 @@ test('route ownership still binds the fallback', () => {
 });
 
 test('the provider partition still binds the fallback', () => {
-  // A request on the Codex path never lands on the Anthropic paid account,
-  // however spent the Codex fleet is. The other direction, and a Codex
-  // account's own opt-in, are in codex-credits.test.js.
+  // Only an Anthropic login can opt in, so the partition is tested from the
+  // other side: a request on the Codex path never lands on the Anthropic paid
+  // account, however spent the Codex fleet is.
   const am = spentFleet([oauth('codex', { provider: 'codex' }), oauth('paid', { allowExtraUsage: true })]);
   assert.equal(quietly(() => am.getActiveAccount(null, null, null, null, 'codex')), null);
 });
@@ -489,7 +489,7 @@ test('only a literal true opts in', () => {
   assert.equal(am.accounts[1].allowExtraUsage, true);
 });
 
-test('the opt-in is honoured on subscription logins only, and says so once', () => {
+test('the opt-in is honoured on Anthropic OAuth accounts only, and says so once', () => {
   const warned = [];
   const original = console.warn;
   console.warn = (...args) => warned.push(args.join(' '));
@@ -504,18 +504,17 @@ test('the opt-in is honoured on subscription logins only, and says so once', () 
   } finally {
     console.warn = original;
   }
-  assert.deepEqual(am.accounts.map(a => a.allowExtraUsage), [false, false, true, true]);
+  assert.deepEqual(am.accounts.map(a => a.allowExtraUsage), [false, false, false, true]);
   const ignored = warned.filter(l => l.includes('allowExtraUsage is ignored'));
-  assert.deepEqual(ignored.map(l => /Account "([^"]+)"/.exec(l)?.[1]), ['key', 'backend']);
-  // The accounts that can bill were not warned about.
-  assert.equal(ignored.some(l => l.includes('"paid"') || l.includes('"codex"')), false);
+  assert.deepEqual(ignored.map(l => /Account "([^"]+)"/.exec(l)?.[1]), ['key', 'backend', 'codex']);
+  // The one account that can bill was not warned about.
+  assert.equal(ignored.some(l => l.includes('"paid"')), false);
 });
 
 test('a reload cannot opt in an account the fallback cannot bill', async () => {
-  const backend = { upstream: 'https://api.example.com/anthropic' };
-  const config = [oauth('backend', backend), oauth('paid')];
+  const config = [oauth('codex', { provider: 'codex' }), oauth('paid')];
   const am = new AccountManager(config.map(c => ({ ...c })), 0.98);
-  const disk = [oauth('backend', { ...backend, allowExtraUsage: true }), oauth('paid', { allowExtraUsage: true })];
+  const disk = [oauth('codex', { provider: 'codex', allowExtraUsage: true }), oauth('paid', { allowExtraUsage: true })];
   await quietly(() => syncAccountsFromDisk({ accounts: disk }, { accounts: config }, am));
   assert.deepEqual(am.accounts.map(a => a.allowExtraUsage), [false, true]);
 });

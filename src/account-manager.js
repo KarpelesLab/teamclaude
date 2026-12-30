@@ -1,9 +1,9 @@
 import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
 import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
-import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider, canBillPastPlan } from './provider.js';
+import { providerOf, DEFAULT_PROVIDER, isSubscriptionAccount, canServeProvider } from './provider.js';
 import { refreshCodexToken } from './codex-auth.js';
-import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit, parseCodexCredits, codexCreditsSpendable } from './codex-quota.js';
+import { parseCodexQuota, parseCodexPlanType, parseCodexActiveLimit } from './codex-quota.js';
 import { sameIdentity, sameOrg, distinctAccounts } from './identity.js';
 import { weeklyBucketForModel, familyLabel, modelGlobMatches, modelFamily, gatingUtilization, resolveMaxUsage, spendCapReached, resolveSwitchThreshold, sanitizeSwitchThreshold, WEEKLY_BUCKET_KEYS, backendWindowsOver, backendWindowFor } from './model.js';
 import { SessionTracker } from './session-tracker.js';
@@ -165,10 +165,6 @@ const MAX_CODEX_MODEL_LIMITS = 32;
 const MODEL_DENIAL_COOLDOWNS_SECONDS = [5 * 60, 15 * 60, 60 * 60];
 // Also keyed by the model the client asked for.
 const MAX_MODEL_DENIALS = 32;
-// How long a Codex account's "no ChatGPT credits" reading keeps it out of the
-// paid fallback before a request may ask upstream again (see _paidUsageOff).
-const CODEX_NO_CREDITS_RECHECK_MS = 60 * 60_000;
-
 // How long an account sits out a model family its plan wants usage credits for
 // (see markFamilyRefused). A plan that does not include the family will not
 // start to soon, so it is asked again once a day. A spent included allowance
@@ -247,10 +243,6 @@ const PERSISTED_QUOTA_FIELDS = [
   // until something next reads the usage endpoint — and the row that says so is the
   // only place an operator sees one at all.
   'resetCredits',
-  // A Codex account's ChatGPT credit balance, `{ hasCredits, unlimited,
-  // balance, seenAt }`. Persisted for the reason above: it is what says
-  // whether the paid fallback has anything to bill on that account.
-  'codexCredits',
   // Until when a Claude reset attempt holds the whole Claude pool
   // (claude-resets.js): a bare timestamp, saved on every Claude account so a
   // restart minutes after a claim that may have landed does not spend a
@@ -395,7 +387,6 @@ const underOne = v => v != null && v < 1;
  * @typedef {object} CodexLearnedQuota
  * @property {string} [planType]  the Codex subscription tier
  * @property {{available: number, applicable: number|null, seenAt: number, expiresAt?: number|null, fable?: number, fableExpiresAt?: number|null}} [resetCredits]  free rate-limit reset credits (Codex) or banked usage-limit resets (Claude) held, when that was last seen, and when the soonest one lapses where the provider says (for Claude, the general and the Fable resets each dated apart)
- * @property {{hasCredits: boolean, unlimited: boolean, balance: number|null, seenAt: number}} [codexCredits]  the ChatGPT credits a Codex account holds, billed past its plan limits, and when that was last seen
  * @property {Record<string, {name: string, utilization: number, resetAt: number|null, seenAt: number}>} [codexModelBuckets]  model-scoped weekly buckets, keyed by slug
  * @property {Record<string, string>} [codexModelLimits]  which limit each model was last metered on, from `x-codex-active-limit`: a `codexModelBuckets` slug, or the name upstream gives the account-wide limit
  */
@@ -711,20 +702,20 @@ export function stormRampSettings(raw) {
 
 /**
  * Whether a config entry opts its account into the extra-usage fallback: a
- * literal `true`, on an account the fallback can actually bill: a subscription
- * login, Anthropic's or Codex's. Past its plan limits an Anthropic
- * subscription bills "extra usage" and a ChatGPT one draws on its credit
- * balance; an API key has no plan limit to serve past, and a third-party
- * backend (`upstream`) is metered by someone else. On either of those the
- * flag could only run the account into the 429 it was set to avoid, so it is
- * ignored — makeAccount says so once, since an operator who set it expects
- * something to happen.
+ * literal `true`, on an account the fallback can actually bill — an Anthropic
+ * OAuth login, drawn by the same line ensureTokenFresh draws before it touches
+ * a credential. "Extra usage" is a feature of Anthropic's subscription plans:
+ * an API key has no plan limit to serve past, a third-party backend
+ * (`upstream`) is metered by someone else, and a Codex login belongs to
+ * another provider's plan. On any of those the flag could only run the
+ * account into the 429 it was set to avoid, so it is ignored — makeAccount
+ * says so once, since an operator who set it expects something to happen.
  * Shared with sync-accounts.js so a reload reads the flag as startup did.
  *
  * @param {Record<string, any>} acct
  */
 export function accountAllowsExtraUsage(acct) {
-  return acct.allowExtraUsage === true && canBillPastPlan(acct);
+  return acct.allowExtraUsage === true && acct.type === 'oauth' && !acct.upstream && providerOf(acct) === DEFAULT_PROVIDER;
 }
 
 /**
@@ -817,10 +808,10 @@ function makeAccount(acct, index, listener = null) {
   // operator meant to spend, so silently doing nothing would be the one wrong
   // answer.
   if (acct.allowExtraUsage === true && !accountAllowsExtraUsage(acct)) {
-    console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": allowExtraUsage is ignored — only an Anthropic or Codex OAuth account can serve on extra usage`);
+    console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": allowExtraUsage is ignored — only an Anthropic OAuth account can serve on extra usage`);
   }
   if (acct.preferExtraUsage === true && !accountAllowsExtraUsage(acct)) {
-    console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": preferExtraUsage is ignored: set allowExtraUsage: true on an Anthropic or Codex OAuth account`);
+    console.warn(`[TeamClaude] Account "${safeLine(acct.name, 64)}": preferExtraUsage is ignored: set allowExtraUsage: true on an Anthropic OAuth account`);
   }
   return {
     index,
@@ -873,11 +864,10 @@ function makeAccount(acct, index, listener = null) {
     // PREFERENCE like the fleet setting, not the hard cap maxUsage is. See
     // thresholdFor() for the resolution order.
     switchThreshold: accountSwitchThreshold(acct),
-    // Opt-in: this account can be billed past its plan limits upstream
-    // (Anthropic "extra usage", or a ChatGPT credit balance on a Codex login),
-    // and the operator allows the proxy to lean on that once every account is
-    // past its quota. Strictly `true`, so a stray truthy value in a
-    // hand-edited config cannot start billing, and subscription logins only
+    // Opt-in: this account has Anthropic "extra usage" (paid overage) turned on
+    // upstream, and the operator allows the proxy to lean on it once every
+    // account is past its quota. Strictly `true`, so a stray truthy value in a
+    // hand-edited config cannot start billing, and Anthropic OAuth logins only
     // (see accountAllowsExtraUsage). See _pickFallback.
     allowExtraUsage: accountAllowsExtraUsage(acct),
     preferExtraUsage: accountAllowsExtraUsage(acct) && acct.preferExtraUsage === true,
@@ -908,11 +898,6 @@ function makeAccount(acct, index, listener = null) {
     // reset redeemer has had its turn (server.js, the no-account branch). A pin
     // still reaches it directly. Only a literal `true` opts in.
     afterResets: acct.afterResets === true,
-    // Served by the managed local oxinfer instance (accounts[].localAI, see
-    // local-ai.js): the server fills in its address and key per request.
-    // Opt-in by construction: it serves only the models its `modelMap` or a
-    // route names it for (see _localAIClaims), never a request by default.
-    localAI: acct.localAI === true,
     upstream: acct.upstream || null,
     modelMap: acct.modelMap || null,
     // Fields to drop from request bodies for this account (third-party upstreams
@@ -990,10 +975,6 @@ function makeAccount(acct, index, listener = null) {
     // subscriptionLost: it is a fact about the plan, not a passing observation.
     familyRefusals: /** @type {Record<string, FamilyRefusal>} */ (Object.create(null)),
     familyRefusalEpoch: 0,
-    // Model families this account's upstream throttled, by family, each with
-    // the time the hold ends (see throttleFamily). Ephemeral: a rate limit a
-    // moment ago says nothing after a restart.
-    familyThrottles: /** @type {Record<string, number>} */ (Object.create(null)),
     // The account's own routing proxy could not be reached (see
     // markRoutingFailed). Ephemeral for the same reason: a live observation.
     routingFailedUntil: /** @type {number|null} */ (null),
@@ -2133,47 +2114,6 @@ export class AccountManager {
       armedAt, epoch: ++account.familyRefusalEpoch,
     };
     return until;
-  }
-
-  /** Keep an account out of rotation for one model family for a while, after
-   * its upstream rate-limited a request of that family. For a backend that
-   * limits each model apart (Amazon Bedrock's quotas are per model): the 429
-   * says nothing about the account's other models, so holding the whole
-   * account (markRateLimited) would bar those too. Lapses by itself; a later
-   * throttle extends the hold, never shortens it. Returns when it ends, or
-   * null when there is nothing to hold.
-   * @param {number} index
-   * @param {string|null} model  the throttled model
-   * @param {number} seconds */
-  throttleFamily(index, model, seconds) {
-    const account = this.accounts[index];
-    if (!account || !model || !Number.isFinite(seconds) || seconds <= 0) return null;
-    const family = modelFamily(model);
-    const key = family === 'other' ? safeLine(model, 64) : family;
-    const records = (account.familyThrottles ??= Object.create(null));
-    if (!(key in records) && Object.keys(records).length >= MAX_FAMILY_REFUSALS) return null;
-    const until = Math.max(records[key] || 0, Date.now() + seconds * 1000);
-    records[key] = until;
-    const label = family === 'other' ? key : familyLabel(family);
-    console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limited for ${label} for ${Math.ceil(seconds)}s; its other models are unaffected`);
-    return until;
-  }
-
-  /** True while `account` sits out `model`'s family after a throttle (see
-   * throttleFamily). Expiry is consumed lazily.
-   * @param {Record<string, any>|undefined} account
-   * @param {string|null} model
-   * @param {number} [now] */
-  _familyThrottled(account, model, now = Date.now()) {
-    const records = account?.familyThrottles;
-    if (!records || !model) return false;
-    const family = modelFamily(model);
-    const key = family === 'other' ? safeLine(model, 64) : family;
-    const until = records[key];
-    if (!until) return false;
-    if (now < until) return true;
-    delete records[key];
-    return false;
   }
 
   /** Move existing holds to the back of the re-check order without extending them.
@@ -4401,7 +4341,6 @@ export class AccountManager {
       // Same for routing/ownership: a probe for a routed or owned model must not
       // land on an ineligible account (it would just reject the unknown model id).
       if (model && !this._routeAllows(account, model)) continue;
-      if (account.localAI && !this._localAIClaims(account, model)) continue;
       const priority = account.priority || 0;
       const usage = this._maxUtilization(account, model);
       if (priority < bestPriority ||
@@ -4531,9 +4470,8 @@ export class AccountManager {
    * counts as unable to serve, so the tiers are chosen among the rest. Route
    * ownership is checked separately because unavailableReason reaches it only
    * after `quota`. A paid candidate whose usage probe has positively said
-   * overage is off (`spend.enabled === false`, or a Codex account whose credits
-   * reading says it holds none) is skipped — it would only 429; unknown spend
-   * is left for upstream to decide.
+   * overage is off (`spend.enabled === false`) is skipped — it would only 429;
+   * unknown spend is left for upstream to decide.
    *
    * Within a tier, the same order the probe uses: priority, then the least
    * utilized — the most free quota left, or the least deep into overage and
@@ -4646,31 +4584,8 @@ export class AccountManager {
     // can read as `quota` here; the verdict itself decides the tier, because
     // upstream has said the next request 429s whatever the counters say.
     if (this._maxUtilization(account, model) < 1 && account.quota.unifiedStatus !== 'rejected') return 'free';
-    if (!account.allowExtraUsage || this._paidUsageOff(account)) return null;
+    if (!account.allowExtraUsage || account.quota.spend?.enabled === false) return null;
     return 'paid';
-  }
-
-  /**
-   * Whether upstream has positively said this account cannot be billed past
-   * its plan limits: extra usage off on an Anthropic subscription, or no
-   * ChatGPT credits on a Codex one. Such an account would only 429. Unknown is
-   * not "off": with no reading the request is left for upstream to decide.
-   *
-   * A Codex "none" binds only while it is recent. Nothing refreshes it on a
-   * spent account that serves no request (the usage probe is off by default),
-   * so held for good it would keep out an account whose owner has since
-   * bought credits, until the window reset. Past CODEX_NO_CREDITS_RECHECK_MS
-   * it reads as unknown: one request asks upstream, and its answer, a refusal
-   * included, carries a new reading.
-   * @param {Record<string, any>} account
-   * @returns {boolean} */
-  _paidUsageOff(account) {
-    if (providerOf(account) === 'codex') {
-      const credits = /** @type {CodexLearnedQuota} */ (account.quota).codexCredits;
-      return !!credits && !codexCreditsSpendable(credits)
-        && Date.now() - credits.seenAt < CODEX_NO_CREDITS_RECHECK_MS;
-    }
-    return account.quota.spend?.enabled === false;
   }
 
   /**
@@ -4702,7 +4617,7 @@ export class AccountManager {
    *
    * Returns one of: 'disabled', 'spend-capped', 'capped', 'throttled', 'error',
    * 'entitlement', 'model-unsupported', 'credits-required', 'exhausted', 'upstream-rejected', 'quota',
-   * 'route', 'local-only', 'routing', 'credential', 'billing', 'advisor-capped', 'advisor-quota',
+   * 'route', 'routing', 'credential', 'billing', 'advisor-capped', 'advisor-quota',
    * 'advisor-route', 'advisor-stripped', 'cordoned'.
    * @param {Record<string, any>|undefined} account
    * @param {string|null} [model]
@@ -4768,10 +4683,6 @@ export class AccountManager {
       console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" rate limit expired, marking active${still ? ` (still barred by its ${still} quota${until})` : ''}`);
     }
 
-    // Its upstream throttled this model's family a moment ago (throttleFamily):
-    // out for that family alone, until the hold ends.
-    if (this._familyThrottled(account, model)) return 'throttled';
-
     if (account.status === 'exhausted') return 'exhausted';
     if (account.status === 'error') return 'error';
     // Model-scoped: _isNearQuota checks the shared 5h bucket plus only the weekly
@@ -4791,9 +4702,6 @@ export class AccountManager {
     // an exclusive set of accounts; failing that, a per-account `models` claim
     // restricts an owned model to its owners. Either way an account not eligible
     // for this model is skipped so the request never lands somewhere it can't run.
-    // A local-AI account serves only what its modelMap or a route sends it,
-    // and a request with no model is never that; a pin still reaches it.
-    if (account.localAI && !named && !this._localAIClaims(account, model)) return 'local-only';
     if (model && !named && !this._routeAllows(account, model)) return 'route';
 
     // An advisor request additionally needs the account to serve the ADVISOR's
@@ -6203,7 +6111,6 @@ export class AccountManager {
    * route — or a route that lists no accounts — it falls back to the per-account
    * `models` ownership claim (deprecated — use `routes` instead). */
   _routeAllows(account, model) {
-    if (account.localAI && !this._localAIClaims(account, model)) return false;
     const route = this._routeForModel(model);
     if (route && route.accounts.length) {
       return route.accounts.includes(account.name) || route.accounts.includes(String(account.index));
@@ -6211,37 +6118,13 @@ export class AccountManager {
     return this._accountOwnsModel(account, model);
   }
 
-  /**
-   * Whether a local-AI account (accounts[].localAI) is asked for `model`:
-   * the first route matching the model lists it by name or index, or, with no
-   * such route listing accounts, its `modelMap` maps the model. A request
-   * that names no model is never one. This is what keeps the local instance
-   * opt-in: nothing reaches it that the operator did not send there.
-   * @param {Record<string, any>} account
-   * @param {string|null|undefined} model
-   * @returns {boolean}
-   */
-  _localAIClaims(account, model) {
-    if (!model) return false;
-    const route = this._routeForModel(model);
-    if (route && route.accounts.length) {
-      return route.accounts.includes(account.name) || route.accounts.includes(String(account.index));
-    }
-    return !!(account.modelMap && Object.hasOwn(account.modelMap, model) && typeof account.modelMap[model] === 'string');
-  }
-
   /** @deprecated Use `routes` with an `accounts` list instead.
-   *  Returns true if no account claims model ownership, or this account does.
-   *  A local-AI account's `modelMap` claims the models it maps the same way:
-   *  a model mapped to the local instance is served there, not by the fleet. */
+   *  Returns true if no account claims model ownership, or this account does. */
   _accountOwnsModel(account, model) {
-    const claims = (/** @type {Record<string, any>} */ a) => !!(
-      (a.models && a.models.some((/** @type {string} */ m) => modelMatches(m, model)))
-      || (a.localAI && model && a.modelMap && Object.hasOwn(a.modelMap, model) && typeof a.modelMap[model] === 'string'));
     for (const a of this.accounts) {
-      if (claims(a)) {
+      if (a.models && a.models.some(m => modelMatches(m, model))) {
         // Some other account owns this model — this account must own it too.
-        return claims(account);
+        return !!(account.models && account.models.some(m => modelMatches(m, model)));
       }
     }
     return true; // no one claims ownership → any account is fine
@@ -7142,7 +7025,6 @@ export class AccountManager {
       // A routed/owned model must not fall back to an ineligible account —
       // neither the executor's nor an advisor's.
       if (model && !this._routeAllows(account, model)) continue;
-      if (account.localAI && !this._localAIClaims(account, model)) continue;
       if (this._advisorOn(account, advisorModel) && !this._routeAllows(account, advisorModel)) continue;
       // Nor one at its cap (or over its spend cap): a lapsed throttle would
       // otherwise read as the soonest reset and hand a capped account the
@@ -7192,7 +7074,6 @@ export class AccountManager {
     // stripped and bounded here rather than trusted from a third-party upstream.
     const plan = parseCodexPlanType(headers);
     if (plan) this._setPlanType(account, plan);
-    this._noteCodexCredits(account, parseCodexCredits(headers));
 
     // Which limit metered this model. The response names it and nothing else
     // does: the buckets say what each limit has left, not which models draw on
@@ -7276,31 +7157,23 @@ export class AccountManager {
 
   // `httpStatus` is the upstream response's status where the caller has one;
   // only the session-window inference reads it (see noteSessionWindow below).
-  updateQuota(accountIndex, headers, model = null, httpStatus = null, { movedFrom = null } = {}) {
+  updateQuota(accountIndex, headers, model = null, httpStatus = null) {
     const account = this.accounts[accountIndex];
     if (!account) return;
 
     // Which models this account served, and when each was last seen, so the
     // dashboard can say what an account is busy with right now. The model is
     // client-supplied, so it is stripped like every other rendered string, and
-    // the table keeps only the most recently seen few. A reply that refused the
-    // request served nothing: an account a plan bars from a model would
-    // otherwise read as busy with it.
+    // the table keeps only the most recently seen few.
     const modelName = typeof model === 'string' ? safeLine(model, 64) : '';
-    const served = httpStatus == null || (httpStatus >= 200 && httpStatus < 300);
-    if (modelName && served) {
+    if (modelName) {
       // `usage` is built without the table (see makeAccount), so it is added
       // here on first sight.
       const usage = /** @type {Record<string, any>} */ (account.usage);
-      const now = Date.now();
-      /** @type {(table: Record<string, any>|undefined, value: any, at: (v: any) => number) => Record<string, any>} */
-      const remember = (table, value, at) => Object.fromEntries(
-        Object.entries({ ...(table || {}), [modelName]: value }).sort((a, b) => at(b[1]) - at(a[1])).slice(0, MAX_RECENT_MODELS));
-      usage.recentModels = remember(usage.recentModels, now, v => v);
-      // The model the client asked for, when `modelFallback` moved the request
-      // here (model-fallback.js): the account is serving one family as another.
-      const asked = typeof movedFrom === 'string' ? safeLine(movedFrom, 64) : '';
-      if (asked && asked !== modelName) usage.recentMoved = remember(usage.recentMoved, { from: asked, at: now }, v => v?.at ?? 0);
+      /** @type {Record<string, number>} */
+      const seen = { ...(usage.recentModels || {}), [modelName]: Date.now() };
+      usage.recentModels = Object.fromEntries(
+        Object.entries(seen).sort((a, b) => b[1] - a[1]).slice(0, MAX_RECENT_MODELS));
     }
 
     // Codex reports the same information under its own header names, so it is
@@ -7881,38 +7754,6 @@ export class AccountManager {
     }
   }
 
-  /**
-   * Record the ChatGPT credits a Codex account holds, from a response's
-   * headers or the usage probe. A reading that states none leaves the last
-   * one alone, stamped with its age. Announced when the account starts or
-   * stops being billable past its plan limits: that is what decides whether
-   * the paid fallback (accounts[].allowExtraUsage) can use it.
-   * @param {Record<string, any>} account
-   * @param {import('./codex-quota.js').CodexCredits|null|undefined} credits
-   */
-  _noteCodexCredits(account, credits) {
-    if (!credits || typeof credits !== 'object') return;
-    /** @type {typeof account.quota & CodexLearnedQuota} */
-    const q = account.quota;
-    const was = q.codexCredits;
-    q.codexCredits = {
-      hasCredits: credits.hasCredits === true,
-      unlimited: credits.unlimited === true,
-      balance: Number.isFinite(credits.balance) ? credits.balance : null,
-      seenAt: Date.now(),
-    };
-    const can = codexCreditsSpendable(q.codexCredits);
-    if (can === codexCreditsSpendable(was)) return;
-    const name = safeLine(account.name, 64);
-    if (can) {
-      const held = q.codexCredits.unlimited ? 'unlimited ChatGPT credits'
-        : q.codexCredits.balance != null ? `${q.codexCredits.balance} ChatGPT credits` : 'ChatGPT credits';
-      console.log(`[TeamClaude] Account "${name}" holds ${held}: upstream bills them past its plan limits${account.allowExtraUsage ? '' : ' (not used by the proxy without allowExtraUsage)'}`);
-    } else if (was) {
-      console.log(`[TeamClaude] Account "${name}" has no ChatGPT credits left`);
-    }
-  }
-
   /** Apply a read-only Codex `/wham/usage` reading without counting traffic. */
   applyCodexUsageData(accountIndex, usage) {
     const account = this.accounts[accountIndex];
@@ -7943,7 +7784,6 @@ export class AccountManager {
     // credits leaves the last reading alone rather than blanking it, so the
     // age is the only thing that says how much the number is worth.
     if (usage.resetCredits) q.resetCredits = { ...usage.resetCredits, seenAt: Date.now() };
-    this._noteCodexCredits(account, usage.credits);
     if (Array.isArray(usage.modelBuckets)) {
       q.codexModelBuckets = Object.fromEntries(usage.modelBuckets.slice(0, MAX_CODEX_MODEL_BUCKETS)
         .filter(bucket => bucket?.slug)
@@ -8801,7 +8641,6 @@ export class AccountManager {
         // A last-resort account, held back from automatic selection until the
         // rest of the pool is dry and the reset redeemer has had its turn.
         afterResets: a.afterResets === true,
-        localAI: a.localAI === true,
         // True while this account is the extra-usage fallback — serving past
         // its quota and billing for it. The one state `unavailable` alone
         // cannot tell apart from an account that is simply out.

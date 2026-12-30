@@ -85,21 +85,6 @@ export function isSubscriptionAccount(account) {
 }
 
 /**
- * Whether upstream can bill `account` past its plan limits: a subscription
- * login, Anthropic's ("extra usage") or Codex's (ChatGPT credits). An API key
- * has no plan limit to serve past, and a third-party backend (`upstream`) is
- * metered by someone else. Says nothing about the operator's opt-in
- * (`allowExtraUsage`); works on a config entry and on a manager account alike.
- *
- * @param {Record<string, any>|null|undefined} account
- */
-export function canBillPastPlan(account) {
-  if (account?.type !== 'oauth' || account.upstream) return false;
-  const provider = providerOf(account);
-  return provider === DEFAULT_PROVIDER || provider === 'codex';
-}
-
-/**
  * Whether `account` is a candidate for a request arriving on `provider`'s path.
  *
  * The partition above, stated as the predicate rather than as its complement,
@@ -226,10 +211,6 @@ export function applyAuthHeaders(headers, account) {
   }
 }
 
-/** Where a local-AI account lives, for the questions asked of its upstream
- * before a request is sent (is it Anthropic? is it loopback?). */
-export const LOCAL_AI_UPSTREAM = 'http://127.0.0.1';
-
 /**
  * Upstream base URL for an account: its own override first, then the
  * provider's default, then the configured Anthropic upstream.
@@ -240,10 +221,6 @@ export const LOCAL_AI_UPSTREAM = 'http://127.0.0.1';
  * traffic to an Anthropic host.
  */
 export function upstreamFor(account, configuredUpstream) {
-  // A local-AI account is served by the managed oxinfer instance on loopback;
-  // the request path puts its real address in (server.js forwardRequest), so
-  // this only answers where it lives: never the fleet upstream.
-  if (account?.localAI) return LOCAL_AI_UPSTREAM;
   if (account?.upstream) return account.upstream;
   const provider = providerOf(account);
   if (provider !== DEFAULT_PROVIDER) return PROVIDERS[provider].upstream;
@@ -285,7 +262,6 @@ export function defaultHeadersTimeoutFor(account) {
  * @param {any} account
  */
 export function isLocalUpstream(account) {
-  if (account?.localAI) return true;
   if (!account?.upstream) return false;
   let hostname;
   try { hostname = new URL(account.upstream).hostname; }

@@ -269,44 +269,6 @@ teamclaude route rm fable
 
 **Manual per-route switching (TUI).** Press **`s`** to switch accounts, then **`←`**/**`→`** (or **`Tab`**) to choose *what* you're switching: the global **default** account, or a specific **route**. Pick an account with `↑`/`↓` and **`Enter`** to pin that route to it; `Enter` again on the current pin clears it. Pins are a **runtime preference** — not saved to config — and routing **falls back** to normal best-available selection whenever the pinned account is throttled or over quota, so a pin never stalls requests.
 
-## Model fallback
-
-A family with a weekly bucket of its own (Fable) can run out while the same accounts still serve every other model. The request then gets the [synthetic 429](#the-two-kinds-of-429) or the [hold](quota.md#hold-on-exhaustion) until that family's reset, which can be days away, and Claude Code waits with it: its own `fallbackModel` does not cover a 429. `modelFallback` names a model to serve the family's requests on in the meantime:
-
-```json
-"modelFallback": { "fable": "claude-opus-5-5" }
-```
-
-Keys are families (`fable`, `opus`, `sonnet`, `haiku`). Off unless set. When no account can serve a request of that family, the proxy rewrites the request's `model` to the fallback and selects an account again, as for any request on that model. It does so after a [banked reset](quota.md) was offered to the redeemer and after the [`afterResets`](configuration.md#fields) reserve had its turn, and before any wait or hold. If the fallback model cannot be served either (the shared weekly or the 5-hour bucket is what bars the accounts), the request keeps its model and its ordinary wait. A [pinned](#pin-a-session-to-one-account) request is never moved.
-
-By default every account is spent on the family first, metered API keys included. To fall back sooner, give the rule a priority bound:
-
-```json
-"modelFallback": { "fable": { "to": "claude-opus-5-5", "maxPriority": 0 } }
-```
-
-The family is then served only by accounts whose `priority` is `maxPriority` or better (lower). Once none of those can serve it, a request falls back as it arrives, and the fallback model is selected across the whole pool as usual. The bound is read when a request arrives: a [failover hop](#one-failover-hop-on-a-rate-limit) taken after an upstream 429 may still land on an account past it.
-
-Three more keys refine a rule. Each is off unless it is literally `true`:
-
-```json
-"modelFallback": { "fable": { "to": "claude-opus-5-5", "maxPriority": 2, "resetFirst": true, "ownOnLastResort": true, "advisor": true } }
-```
-
-**`resetFirst`: the family's own reset before the fallback.** A rule with `maxPriority` moves a request as it arrives, which is before the pool is dry and so before any [banked reset](quota.md) is offered. With `resetFirst`, a request about to fall back first has a reset offered that clears the family's bucket and nothing else (a Fable reset), on an account within the bound whose last reading shows one. A reset that lands keeps the request, and the conversations that fell back, on the family. A reset that also clears the shared weekly is not spent here: it stays for a pool that cannot serve the fallback model either, where it is offered as before. Needs [`autoRedeemResets`](configuration.md#fields), and applies its cooldowns: after one reset is spent the redeemer holds off for an hour, and requests fall back in the meantime. Only Fable has a reset of its own, so the key does nothing on another family's rule.
-
-**`ownOnLastResort`: a last-resort account serves the family itself.** An [`afterResets`](accounts.md#a-last-resort-after-the-resets) account is usually past `maxPriority`, so once it opens it is sent the fallback model like any other account past the bound. With `ownOnLastResort` it is sent the model the client asked for: the order becomes the family on the accounts within the bound, then the fallback model on every account but the last resort, then the banked resets, then the family again on the last resort. A request that already moved to the fallback model, and was then turned away on it, goes back to its own model as the reserve opens. A last-resort account the proxy knows cannot serve the family (a route leaves it out, or it has refused that family before) still gets the fallback model. One that rate-limits the family (a `429` on a request it was kept on) sits that family out for the `retry-after` it names (60 seconds when it names none, five minutes at most), and the request goes out on the fallback model instead, on that same account when nothing else has it: a backend such as Amazon Bedrock limits each model apart, so the account's other models are still its to serve. The family is tried there again once the hold has ended. A conversation served this way stays marked as fallen back, so it returns to the fallback model, or to the family, as soon as an account ahead of the reserve can serve either.
-
-**`advisor`: the advisor moves with the request.** Without it, an [advisor](#model-aware-routing) of the family that ran out stays in the moved request, and its calls fail on an account whose bucket for that family is spent, which is every account the fallback is for. With `advisor`, the advisor tool's `model` is rewritten to the fallback model as well, so advice goes on (the fallback model advising itself, which the API accepts for a model that may act as an advisor at all). This is an edit to `tools`, and the API binds each thinking block to the `tools` it was produced under: without more, the next request with the other advisor is refused with `400 … The block is bound to a different conversation`, in both directions. So every request of that family that carries an advisor of the family, moved or not, also sets `thinking.block_binding.prefix_mismatch_behavior` to `"drop_block"` and names the `thinking-binding-controls-…` beta, and the API drops the blocks it can no longer check instead of refusing the request. The cost is the reasoning of the turns served with the other advisor, once the conversation is back; it is paid only by a conversation that actually moved. The setting is added only where `thinking` is `adaptive` and says nothing of its own, and only on requests to Anthropic's own API: another backend, and an account that strips the advisor tool, are sent the request as before.
-
-**Coming back.** Every change of model rebuilds a conversation's prompt cache, so a conversation that fell back does not return for a sliver of quota under the [switch threshold](quota.md#switch-threshold). It returns once an account that may serve the family has spent less than `returnBelow` of the family's bucket (default `0.5`, so in practice after a reset). Conversations that never fell back use whatever is left. When a window resets, the conversations on the fallback all return together and may spend it together.
-
-**What the client sees.** The response is the fallback model's, with its own `model`, and carries `x-teamclaude-model-fallback: <requested>; to=<served>`. The log says when a family starts being served on its fallback and when it is back. Usage is recorded and priced as the model that served.
-
-**What is not rewritten.** Only `model`, unless the rule says `advisor`. Earlier turns keep their thinking blocks: the API leaves out the ones the fallback model cannot read and reads them again when the conversation is back on the model that wrote them, so removing them would lose them for good. An [advisor](#model-aware-routing) of the family that ran out stays in the request, and stops deciding which account serves it, as when no account can serve a request's advisor.
-
-**Seeing it.** `GET /teamclaude/status` lists the rules under `modelFallback`, each with `active` (the family is being served on its fallback now) and `conversations` (how many are on it). Each account's `usage.recentModels` holds the models it answered with and when, and `usage.recentMoved` the model a moved request had asked for. The [browser dashboard](usage.md#status-dashboard-browser) draws both as **Serving now**.
-
 ## Session-aware routing
 
 TeamClaude always tracks running Claude Code traffic by the `x-claude-code-session-id` header, narrowed to the **conversation** within it (see below) — the TUI header and `teamclaude status` show how many are **active** (a request in flight right now, or seen in the last ~2 min) and **known** (seen in the last hour; a conversation is forgotten after an hour idle, the maximum prompt-cache extension window). A long streaming request keeps its conversation active and non-expirable for its whole duration, so a multi-minute completion still counts as load. A client session that fans out to subagents is several conversations and counts as several, which is what its load on the fleet actually is. This is passive: it observes, it doesn't change routing.
